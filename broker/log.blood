@@ -1,0 +1,42 @@
+/// Structured log lines on stderr in logfmt: `ts=... level=info msg="..." key=value ...`.
+namespace arteria
+
+priv fn needs_quotes(v: str) -> bool {
+    if v.is_empty() { return true }
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c <= ' ' || c == '=' || c == '"' || c == '\\' || c >= 127 { return true }
+    }
+    false
+}
+
+priv fn push_value(mut out: str, v: str) {
+    if !needs_quotes(v) {
+        out.push(v)
+        return
+    }
+    out.push("\"")
+    out.push(v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n").replace("\r", "\\r"))
+    out.push("\"")
+}
+
+/// One logfmt line, without the newline.
+pub fn logfmt(ts: str, e: LogEvent) -> str {
+    let out = "ts=$ts level=${e.level} msg="
+    push_value(mut out, e.msg)
+    for f in e.fields {
+        out.push(" ")
+        out.push(f.0)
+        out.push("=")
+        push_value(mut out, f.1)
+    }
+    out
+}
+
+pub fn log_event(e: LogEvent) needs { std.sys.Stdio, std.sys.Clock } {
+    std.sys.Stdio.eprintln(logfmt(std.time.format_rfc3339(std.sys.Clock.wall()), e))
+}
+
+pub fn log_info(msg: str, fields: Vec<(str, str)>) needs { std.sys.Stdio, std.sys.Clock } {
+    log_event(LogEvent { level: "info", msg: msg.clone(), fields: fields.clone() })
+}

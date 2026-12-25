@@ -427,3 +427,6 @@ FodyWeavers.xsd
 
 ## Blood
 .blood/
+
+# Container build input
+deploy/arteria

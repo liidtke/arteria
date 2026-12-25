@@ -1,0 +1,347 @@
+/// What the admin API and `arteria ctl` ask of the broker: state as JSON, Prometheus metrics,
+/// peeking at stored messages, redriving and purging dead letters, and snapshots.
+namespace arteria
+
+@derive(Eq, Show)
+pub struct AdminError {
+    /// HTTP status to answer with.
+    pub status: u16,
+    pub text: str,
+}
+
+priv fn admin_err(status: u16, text: str) -> AdminError {
+    AdminError { status, text: text.clone() }
+}
+
+@derive(std.Json, Eq, Show)
+pub struct TopicInfo {
+    pub name: str,
+    pub partitions: u16,
+    /// Records stored now, over all partitions.
+    pub messages: u64,
+    pub bytes: u64,
+    pub max_bytes: u64,
+    pub max_age_ms: u64,
+    pub published: u64,
+    pub expired: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct SubscriptionInfo {
+    pub name: str,
+    pub topics: Vec<str>,
+    pub mode: str,
+    pub max_attempts: u16,
+    /// Messages stored and not done.
+    pub lag: u64,
+    pub in_flight: u64,
+    pub retrying: u64,
+    pub consumers: u64,
+    pub delivered: u64,
+    pub dead_lettered: u64,
+    /// Dead letters not redriven or purged yet.
+    pub dead_letters: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct HeaderInfo {
+    pub key: str,
+    pub value: str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct RecordInfo {
+    pub partition: u16,
+    pub offset: u64,
+    pub timestamp_ms: u64,
+    /// The message id as a UUID.
+    pub id: str,
+    pub key: str,
+    pub headers: Vec<HeaderInfo>,
+    /// The body as text when it is UTF-8, else empty with `body_hex` set.
+    pub body: str,
+    @std.Json(omit_empty)
+    pub body_hex: str = "",
+}
+
+priv fn uuid_of(id: arteria.wire.Id) -> str {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u64_be(id.hi)
+    raw.push_u64_be(id.lo)
+    let h = std.enc.hex_str(raw)
+    "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
+}
+
+pub fn Broker.topic_infos(b: Broker) -> Vec<TopicInfo> {
+    let out: Vec<TopicInfo> = []
+    for i in 0..b.topics.len() {
+        let s = b.topic_specs.get_view(i) ?? continue
+        out.push(TopicInfo {
+            name: s.name.clone(),
+            partitions: s.partitions,
+            messages: b.stored(s.name),
+            bytes: b.topics[i].bytes(),
+            max_bytes: s.max_bytes,
+            max_age_ms: s.max_age_ms,
+            published: b.published[i],
+            expired: b.expired[i],
+        })
+    }
+    out
+}
+
+priv fn dlq_pending(b: Broker, si: u64) -> u64 {
+    let .Some(ti) = b.topic_index.lookup(dlq_name(b.subs[si].spec.name)) else { return 0 }
+    let end = b.topics[ti].next_offset(0)
+    let floor = std.num.max(b.subs[si].dlq_floor, b.topics[ti].start(0))
+    if end > floor { end - floor } else { 0 }
+}
+
+pub fn Broker.subscription_infos(b: Broker) -> Vec<SubscriptionInfo> {
+    let out: Vec<SubscriptionInfo> = []
+    for si in 0..b.subs.len() {
+        let e = b.subs.get_view(si) ?? continue
+        out.push(SubscriptionInfo {
+            name: e.spec.name.clone(),
+            topics: e.spec.topics.clone(),
+            mode: e.spec.mode.clone(),
+            max_attempts: e.spec.max_attempts,
+            lag: b.lag(e.spec.name),
+            in_flight: e.sub.in_flight(),
+            retrying: e.sub.retrying(),
+            consumers: e.sub.consumer_count(),
+            delivered: e.delivered,
+            dead_lettered: e.dead,
+            dead_letters: dlq_pending(b, si),
+        })
+    }
+    out
+}
+
+priv fn record_info(partition: u16, r: arteria.store.Record) -> RecordInfo {
+    let headers: Vec<HeaderInfo> = [HeaderInfo { key: h.key.clone(), value: h.value.clone() } for h in r.headers]
+    let text = std.bytes.is_valid_utf8(r.body)
+    RecordInfo {
+        partition,
+        offset: r.offset,
+        timestamp_ms: r.timestamp_ms,
+        id: uuid_of(r.id),
+        key: r.key.clone(),
+        headers,
+        body: if text { std.text.from_utf8_lossy(r.body) } else { "" },
+        body_hex: if text { "" } else { std.enc.hex_str(r.body) },
+    }
+}
+
+/// Up to `count` (at most 1000) records of `topic`'s `partition` from offset `from`; with
+/// `.None`, from the oldest kept one (for a dead letter topic, the oldest not redriven or purged).
+pub fn Broker.peek(b: Broker, topic: str, partition: u16, from: Option<u64>, count: u64) -> Vec<RecordInfo> needs { std.sys.Fs } fails { AdminError } {
+    let .Some(ti) = b.topic_index.lookup(topic) else { fail admin_err(404, "no topic $topic") }
+    if partition >= b.topics[ti].partitions() { fail admin_err(404, "topic $topic has no partition $partition") }
+    let start = b.topics[ti].start(partition)
+    let first = match from {
+        .Some(o) => o,
+        .None => std.num.max(start, dlq_floor_of(b, topic) ?? 0),
+    }
+    let n = std.num.min(count, 1000)
+    let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(partition, std.num.max(first, start), n, 0)
+    let records = match move got {
+        .Ok(rs) => rs,
+        .Err(e) => fail admin_err(500, std.text.show(e)),
+    }
+    [record_info(partition, r) for r in records]
+}
+
+priv fn sub_named(b: Broker, name: str) -> u64 fails { AdminError } {
+    b.sub_index.lookup(name) ?? fail admin_err(404, "no subscription $name")
+}
+
+/// Headers of a redriven message: the original ones without the dead letter `x-` headers,
+/// plus where it came from.
+priv fn redriven_headers(r: arteria.store.Record, now_ms: u64) -> Vec<arteria.wire.Header> {
+    let hs: Vec<arteria.wire.Header> = r.headers.filter { h => !h.key.starts_with("x-") }
+    hs.push(arteria.wire.Header { key: "x-redriven-at", value: "$now_ms" })
+    for h in r.headers {
+        if h.key == "x-topic" { hs.push(arteria.wire.Header { key: "x-original-topic", value: h.value.clone() }) }
+    }
+    hs
+}
+
+/// Copies dead letters of `subscription` to its `$redrive` topic, which only it reads, so the
+/// messages go to that subscription again and to no other. With an `offset`, only that one;
+/// otherwise every dead letter not redriven or purged yet, and the floor moves past them.
+/// Returns how many were copied.
+pub fn Broker.redrive(mut b: Broker, subscription: str, offset: Option<u64>, now_ms: u64) -> u64 needs { std.sys.Fs } fails { AdminError } {
+    let si = sub_named(b, subscription)?
+    let dlq = b.topic_index.lookup(dlq_name(subscription)) ?? fail admin_err(500, "no dead letter topic")
+    let target = b.topic_index.lookup(redrive_name(subscription)) ?? fail admin_err(500, "no redrive topic")
+    let floor = std.num.max(b.subs[si].dlq_floor, b.topics[dlq].start(0))
+    let end = b.topics[dlq].next_offset(0)
+    let (from, upto) = match offset {
+        .Some(o) => {
+            if o < floor || o >= end { fail admin_err(404, "offset $o is not a pending dead letter") }
+            (o, o + 1)
+        },
+        .None => (floor, end),
+    }
+    let copied = loop (at: u64 = from, n: u64 = 0) {
+        if at >= upto { break n }
+        let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[dlq].read_from(0, at, 256, 0)
+        let records = match move got {
+            .Ok(rs) => rs,
+            .Err(e) => fail admin_err(500, std.text.show(e)),
+        }
+        if records.is_empty() { break n }
+        let next = loop (k: u64 = 0, last: u64 = at, count: u64 = n) {
+            if k == records.len() || records[k].offset >= upto { break (last, count) }
+            let r = records.get_cloned(k) ?? break (last, count)
+            let m = arteria.wire.Message { topic: redrive_name(subscription), key: r.key.clone(), id: r.id, headers: redriven_headers(r, now_ms), body: r.body.clone() }
+            let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[target].append(now_ms, m)
+            if put is .Err(e) { fail admin_err(507, "cannot write the redrive topic: ${std.text.show(e)}") }
+            continue(k + 1, r.offset + 1, count + 1)
+        }
+        continue(next.0, next.1)
+    }
+    let synced: Result<(), arteria.store.Error> = try b.topics[target].sync()
+    if synced is .Err(e) { fail admin_err(500, "cannot sync the redrive topic: ${std.text.show(e)}") }
+    if offset.is_none() { set_dlq_floor(mut b, si, end)? }
+    note(mut b, "info", "dead letters redriven", [("subscription", subscription.clone()), ("count", "$copied")])
+    copied
+}
+
+priv fn set_dlq_floor(mut b: Broker, si: u64, floor: u64) needs { std.sys.Fs } fails { AdminError } {
+    let dir = sub_dir(b.cfg, b.subs[si].spec.name)
+    let wrote: Result<(), std.sys.IoError> = try write_dlq_floor(dir, floor)
+    if wrote is .Err(e) { fail admin_err(500, "cannot write dlq.floor: ${std.text.show(e.kind)}") }
+    b.subs[si].dlq_floor = floor
+}
+
+/// Drops every pending dead letter of `subscription`. Returns how many.
+pub fn Broker.purge(mut b: Broker, subscription: str) -> u64 needs { std.sys.Fs } fails { AdminError } {
+    let si = sub_named(b, subscription)?
+    let pending = dlq_pending(b, si)
+    let dlq = b.topic_index.lookup(dlq_name(subscription)) ?? fail admin_err(500, "no dead letter topic")
+    set_dlq_floor(mut b, si, b.topics[dlq].next_offset(0))?
+    note(mut b, "info", "dead letters purged", [("subscription", subscription.clone()), ("count", "$pending")])
+    pending
+}
+
+priv fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    let total = loop (i: u64 = 0, acc: u64 = 0) {
+        let entries = std.sys.Fs.list(from)?
+        if i == entries.len() { break acc }
+        let e = entries.get_cloned(i) ?? break acc
+        let src = std.path.join(from, e.name)
+        let dst = std.path.join(to, e.name)
+        let n = if e.kind == .Dir {
+            copy_tree(src, dst)?
+        } else if e.name.ends_with(".tmp") {
+            0
+        } else {
+            let bytes = std.sys.Fs.read(src)?
+            let fd = arteria.fsio.open(dst, .ReadWriteCreateTrunc)?
+            let wrote: Result<(), std.sys.IoError> = try {
+                arteria.fsio.write_all_at(fd, 0, bytes)?
+                arteria.fsio.sync(fd)?
+            }
+            arteria.fsio.close(fd)
+            if wrote is .Err(err) { fail err }
+            bytes.len()
+        }
+        continue(i + 1, acc + n)
+    }
+    arteria.fsio.sync_dir(to)?
+    total
+}
+
+/// Syncs everything, then copies the data directory to `<backup_dir>/arteria-<now_ms>`. The
+/// broker handles nothing else meanwhile, so the copy is consistent. Returns the copy's path.
+pub fn Broker.snapshot(mut b: Broker, now_ms: u64) -> str needs { std.sys.Fs } fails { AdminError } {
+    if b.cfg.backup_dir.is_empty() { fail admin_err(409, "backup_dir is not set in the config") }
+    for i in 0..b.topics.len() {
+        let r: Result<(), arteria.store.Error> = try b.topics[i].sync()
+        if r is .Err(e) { fail admin_err(500, "cannot sync ${b.topic_specs[i].name}: ${std.text.show(e)}") }
+    }
+    for e in mut b.subs {
+        let changes = e.sub.take_changes()
+        let r: Result<(), arteria.subs.StateError> = try {
+            if !changes.is_empty() { e.state.append(changes)? }
+            e.state.sync()?
+        }
+        if r is .Err(err) { fail admin_err(500, "cannot sync ${e.spec.name}: ${std.text.show(err)}") }
+    }
+    let to = std.path.join(b.cfg.backup_dir, "arteria-$now_ms")
+    let copied: Result<u64, std.sys.IoError> = try copy_tree(b.cfg.data_dir, to)
+    match copied {
+        .Ok(n) => {
+            note(mut b, "info", "snapshot written", [("path", to.clone()), ("bytes", "$n")])
+            to
+        },
+        .Err(e) => fail admin_err(500, "snapshot failed: ${std.text.show(e.kind)} ${e.path}"),
+    }
+}
+
+// ---- metrics ----
+
+priv fn label(v: str) -> str {
+    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
+}
+
+priv fn metric(mut out: str, name: str, kind: str, help: str) {
+    out.push("# HELP $name $help\n# TYPE $name $kind\n")
+}
+
+/// Prometheus text exposition (version 0.0.4) of the broker's counters and gauges.
+pub fn Broker.metrics(b: Broker, connections: u64) -> str {
+    let out = ""
+    metric(mut out, "arteria_connections", "gauge", "Open client connections.")
+    out.push("arteria_connections $connections\n")
+    let topics = b.topic_infos()
+    metric(mut out, "arteria_topic_messages", "gauge", "Records stored per topic.")
+    for t in topics {
+        out.push("arteria_topic_messages{topic=\"${label(t.name)}\"} ${t.messages}\n")
+    }
+    metric(mut out, "arteria_topic_bytes", "gauge", "Record bytes stored per topic.")
+    for t in topics {
+        out.push("arteria_topic_bytes{topic=\"${label(t.name)}\"} ${t.bytes}\n")
+    }
+    metric(mut out, "arteria_published_total", "counter", "Messages accepted per topic since start.")
+    for t in topics {
+        out.push("arteria_published_total{topic=\"${label(t.name)}\"} ${t.published}\n")
+    }
+    metric(mut out, "arteria_expired_total", "counter", "Records deleted by max_age since start, acked or not.")
+    for t in topics {
+        out.push("arteria_expired_total{topic=\"${label(t.name)}\"} ${t.expired}\n")
+    }
+    let subs = b.subscription_infos()
+    metric(mut out, "arteria_subscription_lag", "gauge", "Messages stored and not done per subscription.")
+    for s in subs {
+        out.push("arteria_subscription_lag{subscription=\"${label(s.name)}\"} ${s.lag}\n")
+    }
+    metric(mut out, "arteria_subscription_in_flight", "gauge", "Deliveries leased to consumers.")
+    for s in subs {
+        out.push("arteria_subscription_in_flight{subscription=\"${label(s.name)}\"} ${s.in_flight}\n")
+    }
+    metric(mut out, "arteria_subscription_retrying", "gauge", "Messages waiting for a retry.")
+    for s in subs {
+        out.push("arteria_subscription_retrying{subscription=\"${label(s.name)}\"} ${s.retrying}\n")
+    }
+    metric(mut out, "arteria_subscription_consumers", "gauge", "Connected consumers.")
+    for s in subs {
+        out.push("arteria_subscription_consumers{subscription=\"${label(s.name)}\"} ${s.consumers}\n")
+    }
+    metric(mut out, "arteria_delivered_total", "counter", "Deliveries since start, retries included.")
+    for s in subs {
+        out.push("arteria_delivered_total{subscription=\"${label(s.name)}\"} ${s.delivered}\n")
+    }
+    metric(mut out, "arteria_dead_lettered_total", "counter", "Messages dead-lettered since start.")
+    for s in subs {
+        out.push("arteria_dead_lettered_total{subscription=\"${label(s.name)}\"} ${s.dead_lettered}\n")
+    }
+    metric(mut out, "arteria_dead_letters", "gauge", "Dead letters not redriven or purged.")
+    for s in subs {
+        out.push("arteria_dead_letters{subscription=\"${label(s.name)}\"} ${s.dead_letters}\n")
+    }
+    out
+}

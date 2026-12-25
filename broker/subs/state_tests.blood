@@ -38,7 +38,7 @@ priv fn reloaded(dir: str) -> Sub needs { std.sys.Fs } fails { StateError } {
 }
 
 priv fn persist(mut st: State, mut sub: Sub) needs { std.sys.Fs } fails { StateError } {
-    st.set_streams_of(sub)
+    name_streams(mut st, sub)
     let ch = sub.take_changes()
     st.append(ch)?
 }

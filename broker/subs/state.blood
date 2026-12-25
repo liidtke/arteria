@@ -288,8 +288,8 @@ pub fn State.set_streams(mut st: State, move names: Vec<(str, u16)>) {
     st.names = names
 }
 
-/// Names a subscription's streams from the subscription itself.
-pub fn State.set_streams_of(mut st: State, sub: Sub) {
+/// Names a subscription's streams from the subscription itself (tests).
+priv fn name_streams(mut st: State, sub: Sub) {
     let names: Vec<(str, u16)> = []
     for i in 0..sub.stream_count() {
         names.push((sub.topic(i), sub.partition(i)))

@@ -1,0 +1,26 @@
+# Arteria broker image. Build the binary on the host first, then the image:
+#
+#   blood build arteria.main -o deploy/arteria
+#   podman build -t arteria -f deploy/Containerfile deploy
+#   podman run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
+#     -v arteria-data:/data -v ./arteria.toml:/etc/arteria/arteria.toml:ro arteria
+#
+# The binary links the host's glibc dynamically; a build on openSUSE Tumbleweed needs glibc
+# 2.42 or newer (cfgetispeed/cfgetospeed), so the base image is Tumbleweed too. Use a base with a
+# glibc at least as new as the build host's.
+FROM registry.opensuse.org/opensuse/tumbleweed:latest
+
+RUN useradd --system --no-create-home --home-dir /data arteria \
+  && mkdir -p /data /etc/arteria \
+  && chown arteria /data
+
+COPY arteria /usr/local/bin/arteria
+COPY container.toml /etc/arteria/arteria.toml
+
+USER arteria
+VOLUME /data
+EXPOSE 5680 5681
+ENV ARTERIA_CONFIG=/etc/arteria/arteria.toml
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/local/bin/arteria"]
+CMD ["serve"]

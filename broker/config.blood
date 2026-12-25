@@ -16,6 +16,8 @@ pub struct Token {
     pub consume: Vec<str> = [],
     /// Whether it may create topics and subscriptions.
     pub declare: bool = false,
+    /// Whether it may use the admin API (`/api/*`, `arteria ctl`).
+    pub admin: bool = false,
 }
 
 /// How publishes become durable before `CONFIRM`.
@@ -52,6 +54,11 @@ pub struct Config {
     pub port: u16 = DEFAULT_PORT,
     pub data_dir: str = "data",
     pub sync: SyncPolicy = SyncPolicy.Group,
+    /// IPv4 address and port of the admin HTTP server; empty `admin_addr` turns it off.
+    pub admin_addr: str = "127.0.0.1",
+    pub admin_port: u16 = 5681,
+    /// Where `arteria ctl snapshot` writes copies of the data directory; empty refuses snapshots.
+    pub backup_dir: str = "",
     pub tokens: Vec<Token> = [],
     /// Largest frame after `WELCOME`: a 1 MiB body plus room for its headers.
     pub max_frame: u32 = 1_114_112,
@@ -153,7 +160,7 @@ priv fn parse_token(t: toml.Value) -> Token fails { ConfigError } {
     let hex = string(t, "sha256", "")?
     let digest = std.enc.hex_decode_vec(hex) ?? fail bad("token $name: sha256 is not hex")
     if digest.len() != 32 { fail bad("token $name: sha256 must be 64 hex characters (arteria hash-token)") }
-    Token { name, digest, publish: strings(t, "publish")?, consume: strings(t, "consume")?, declare: t.get_bool("declare") ?? false }
+    Token { name, digest, publish: strings(t, "publish")?, consume: strings(t, "consume")?, declare: t.get_bool("declare") ?? false, admin: t.get_bool("admin") ?? false }
 }
 
 priv fn parse_mode(s: str, where: str) -> arteria.wire.Mode fails { ConfigError } {
@@ -176,16 +183,30 @@ priv fn parse_subscription(t: toml.Value) -> SubscriptionConfig fails { ConfigEr
     SubscriptionConfig { name, topics, mode: parse_mode(string(t, "mode", "shared")?, "subscription $name")?, retry }
 }
 
+/// `addr:port` split, for key `key`.
+priv fn address(text: str, key: str) -> (str, u16) fails { ConfigError } {
+    let colon = text.find(":") ?? fail bad("$key must be address:port")
+    let port = std.num.parse_u64(text[colon + 1..]) ?? 0
+    if port == 0 || port > 65535 { fail bad("$key port must be 1 to 65535") }
+    (text[0..colon].clone(), port.to_u16())
+}
+
 /// Parses `arteria.toml`. Unknown keys are not errors, so a newer file still loads.
 pub fn Config.parse(text: str) -> Config fails { ConfigError } {
     let doc = try { toml.parse(text)? } catch { toml.Error { line, col, msg, .. } => fail bad("line $line, column $col: $msg") }
     let cfg = Config {}
-    let listen = string(doc, "listen", "127.0.0.1:5680")?
-    let colon = listen.find(":") ?? fail bad("listen must be address:port")
-    cfg.addr = listen[0..colon].clone()
-    let port = std.num.parse_u64(listen[colon + 1..]) ?? 0
-    if port == 0 || port > 65535 { fail bad("listen port must be 1 to 65535") }
-    cfg.port = port.to_u16()
+    let (addr, port) = address(string(doc, "listen", "127.0.0.1:5680")?, "listen")?
+    cfg.addr = addr
+    cfg.port = port
+    let admin = string(doc, "admin_listen", "127.0.0.1:5681")?
+    if admin.is_empty() {
+        cfg.admin_addr = ""
+    } else {
+        let (aaddr, aport) = address(admin, "admin_listen")?
+        cfg.admin_addr = aaddr
+        cfg.admin_port = aport
+    }
+    cfg.backup_dir = string(doc, "backup_dir", "")?
     cfg.data_dir = string(doc, "data_dir", "data")?
     let sync = string(doc, "sync", "group")?
     cfg.sync = if sync == "group" { .Group } else if sync == "off" { .Off } else { fail bad("sync must be group or off") }

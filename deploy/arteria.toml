@@ -4,6 +4,13 @@
 # private network (WireGuard, or a TLS terminator in front).
 listen = "127.0.0.1:5680"
 
+# Admin HTTP: /health, /ready, /metrics (open) and /api/* for `arteria ctl` (an admin token).
+# An empty value turns it off. Keep it on localhost.
+admin_listen = "127.0.0.1:5681"
+
+# Where `arteria ctl snapshot` writes copies of data_dir. Empty refuses snapshots.
+backup_dir = ""
+
 # Where topics, subscription state and topology.json live.
 data_dir = "data"
 
@@ -29,13 +36,14 @@ segment_bytes = 67108864
 
 # One [[token]] per client. sha256 comes from `arteria hash-token <token>`.
 # publish and consume are lists of globs (`*` matches any run of characters).
-# declare lets the client create topics and subscriptions.
+# declare lets the client create topics and subscriptions; admin lets it use /api/* and ctl.
 [[token]]
 name = "works-app"
 sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"   # "secret": replace it
 publish = ["*"]
 consume = ["works-app"]
 declare = true
+admin = false
 
 # Topics and subscriptions can be declared here or by clients at run time.
 # [[topic]]

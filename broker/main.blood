@@ -1,8 +1,9 @@
 /// `arteria serve [CONFIG]` runs the broker with `CONFIG` (default `$ARTERIA_CONFIG`, else
-/// `arteria.toml`); `arteria hash-token TOKEN` prints the digest to put in a `[[token]]`.
+/// `arteria.toml`); `arteria hash-token TOKEN` prints the digest to put in a `[[token]]`;
+/// `arteria ctl ...` talks to the admin API (`ctl.blood`).
 namespace arteria
 
-priv const USAGE: str = "usage: arteria serve [CONFIG] | arteria hash-token TOKEN"
+priv const USAGE: str = "usage: arteria serve [CONFIG] | arteria hash-token TOKEN | arteria ctl COMMAND (arteria ctl help)"
 
 priv fn config_path(args: [str]) -> str needs { std.sys.Env } {
     if args.len() >= 2 { return args[1].clone() }
@@ -21,7 +22,6 @@ priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.
     if cfg.tokens.is_empty() {
         std.sys.Stdio.eprintln("arteria: $path has no [[token]]; every client will be refused")
     }
-    std.sys.Stdio.eprintln("arteria: data in ${cfg.data_dir}, listening on ${cfg.addr}:${cfg.port}")
     let failed = try {
         serve(cfg)?
         ""
@@ -29,10 +29,10 @@ priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.
         ServeError { text } => text,
     }
     if failed.is_empty() {
-        std.sys.Stdio.eprintln("arteria: stopped")
+        log_info("stopped", [])
         0
     } else {
-        std.sys.Stdio.eprintln("arteria: $failed")
+        log_event(LogEvent { level: "error", msg: "stopped", fields: [("error", failed)] })
         1
     }
 }
@@ -46,6 +46,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("${std.enc.hex_str(token_digest(args[1]))}\n"))
         return if written.is_ok() { 0 } else { 1 }
     }
+    if args[0] == "ctl" {
+        return ctl(args[1..])
+    }
     std.sys.Stdio.eprintln(USAGE)
     2
+}
+
+priv fn ctl(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let done: Result<str, CtlError> = try {
+        let a = parse_ctl(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))?
+        if a.command == "help" { fail CtlError { text: CTL_USAGE } }
+        run_ctl(a)?
+    }
+    match done {
+        .Ok(out) => {
+            let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(out))
+            if written.is_ok() { 0 } else { 1 }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria ctl: ${e.text}")
+            1
+        },
+    }
 }

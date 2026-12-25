@@ -296,6 +296,17 @@ Left for the Works integration: swap `UseRabbitMq` for `UseArteria` in both `con
 - Benchmarks for the targets in 3.8, kept as `blood bench` cases.
 - Done when Works runs a week on Arteria in development with no lost or stuck message, and `ctl` answers "what is stuck and why" without reading logs.
 
+Status: done except benchmarks (written separately, `bench/`).
+
+- Logs: logfmt on stderr (`broker/log.blood`) for connections, refused clients, declares, dead letters, expiry, retention and state failures, snapshots and refused admin requests.
+- Admin HTTP on `admin_listen` (default `127.0.0.1:5681`, empty turns it off), served by the same poll loop: `/health`, `/ready`, `/metrics` open; `/api/topics`, `/api/subscriptions`, `/api/peek`, `POST /api/redrive`, `/api/purge`, `/api/snapshot` need a token with `admin = true`. It is a small GET/POST-only HTTP/1.1 handler with query parameters and no bodies, not `pkg/http`, so the broker keeps one thread and one loop. `/ready` is always ready once the broker listens, since recovery finishes before it does; the disk watermark it was meant to report is still missing (6.3).
+- Metrics: connections; per topic messages, bytes, published and expired; per subscription lag, in flight, retrying, consumers, delivered, dead-lettered and pending dead letters.
+- Dead letters: each subscription keeps a dead letter floor in `subs/<name>/dlq.floor`. Redrive copies pending dead letters (or one offset) to `$redrive.<name>`, which only that subscription reads, without the `x-` headers and with `x-original-topic` and `x-redriven-at`; purge moves the floor; retention deletes `$dlq` segments below it.
+- Snapshot: syncs every topic and journal, then copies `data_dir` to `backup_dir/arteria-<ms>` with each file fsynced. The loop does nothing else meanwhile, so the copy is consistent; a copy opens as a broker data directory.
+- `arteria ctl` (`broker/ctl.blood`): status table, topics, subscriptions, peek, dlq, redrive, purge, snapshot.
+- Container: `deploy/Containerfile` copies the host-built binary into an openSUSE Tumbleweed image (the binary needs glibc 2.42 for `cfgetispeed`), runs as a system user with `/data` as a volume and stops on SIGTERM. Built and run once: health answered and the broker stopped cleanly with `podman stop`.
+- Tests: `broker/admin_tests.blood` (request parsing, open and protected routes, peek/redrive/purge with the floor surviving a restart, snapshot that reopens as a broker, logfmt, ctl argument mapping). Checked by hand against a running broker: `curl /metrics`, every `ctl` command, a refused token.
+
 ### Not in v1
 
 Replication or failover, native TLS (until `pkg/tls` is fit for production), scheduled or delayed publish, per-key concurrency inside `ordered` partitions, header-based filters, priorities, a web UI.

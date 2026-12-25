@@ -1,0 +1,146 @@
+namespace arteria
+
+/// `test_cfg()` plus an admin token "ops" and a backup directory.
+priv fn admin_cfg() -> Config {
+    let base = test_cfg()
+    let tokens = base.tokens.clone()
+    tokens.push(Token { name: "ops", digest: token_digest("ops").to_vec(), admin: true })
+    Config { tokens, backup_dir: "/backups", ..base }
+}
+
+priv fn get(mut b: Broker, path: str, token: str) -> HttpResponse needs { std.sys.Fs } {
+    let raw = std.bytes.of_str("GET $path HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $token\r\n\r\n")
+    let .Some(.Ok(r)) = parse_request(raw) else { return HttpResponse { status: 0, body: "unparsed" } }
+    b.http(r, 3, 1000)
+}
+
+priv fn post(mut b: Broker, path: str, token: str) -> HttpResponse needs { std.sys.Fs } {
+    let raw = std.bytes.of_str("POST $path HTTP/1.1\r\nAuthorization: Bearer $token\r\nContent-Length: 0\r\n\r\n")
+    let .Some(.Ok(r)) = parse_request(raw) else { return HttpResponse { status: 0, body: "unparsed" } }
+    b.http(r, 3, 1000)
+}
+
+test "requests parse, with percent-decoded query values and the bearer token" {
+    let raw = std.bytes.of_str("GET /api/peek?topic=%24dlq.works-a&count=5 HTTP/1.1\r\nauthorization: Bearer abc \r\n\r\n")
+    let .Some(.Ok(r)) = parse_request(raw) else { fail CtlError { text: "no request" } }
+    assert r.method == "GET" && r.path == "/api/peek" && r.bearer == "abc"
+    assert r.query == [("topic", "$$dlq.works-a"), ("count", "5")]
+    assert parse_request(std.bytes.of_str("GET / HTTP/1.1\r\n")) == .None
+    let bad = parse_request(std.bytes.of_str("nonsense\r\n\r\n"))
+    assert bad is .Some(.Err(_))
+    assert percent_decode("a%2Fb+c") == .Some("a/b c")
+    assert percent_decode("%2") == .None
+    assert percent_encode("$$dlq.a b") == "%24dlq.a%20b"
+}
+
+test "health, ready and metrics are open; the API needs an admin token" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        setup(mut b)
+        assert get(mut b, "/health", "").status == 200
+        assert get(mut b, "/ready", "").status == 200
+        let m = get(mut b, "/metrics", "")
+        assert m.status == 200
+        assert m.body.contains("arteria_connections 3")
+        assert m.body.contains("arteria_subscription_lag{subscription=\"works-a\"} 0")
+        assert get(mut b, "/api/topics", "").status == 401
+        assert get(mut b, "/api/topics", "a").status == 401
+        let t = get(mut b, "/api/topics", "ops")
+        assert t.status == 200 && t.body.contains("\"name\":\"T\"")
+        assert get(mut b, "/api/nope", "ops").status == 404
+        assert get(mut b, "/nope", "").status == 404
+        b.close()
+    }
+}
+
+test "dead letters can be peeked, redriven to their subscription only, and purged" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1), msg("T", 2)]), 0)
+        let _ = b.settle(0)
+        req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        let ds = deliveries(to(b.settle(0), 2))
+        assert ds.len() == 2
+        for d in ds {
+            req(mut b, 2, 0, 2, .Nack { tag: d.tag, action: .Dead, delay_ms: 0, reason: "bad input" }, 0)
+        }
+        let _ = b.settle(0)
+        let subs = get(mut b, "/api/subscriptions", "ops")
+        assert subs.body.contains("\"name\":\"works-a\"") && subs.body.contains("\"dead_letters\":2")
+        let peek = get(mut b, "/api/peek?topic=%24dlq.works-a", "ops")
+        assert peek.status == 200
+        assert peek.body.contains("\"x-reason\"") && peek.body.contains("bad input") && peek.body.contains("\"body\":\"m1\"")
+        // Redrive one by offset, then the rest.
+        let one = post(mut b, "/api/redrive?subscription=works-a&offset=0", "ops")
+        assert one.status == 200 && one.body.contains("\"count\":1")
+        let rest = post(mut b, "/api/redrive?subscription=works-a", "ops")
+        assert rest.body.contains("\"count\":2")
+        let again = deliveries(to(b.settle(10), 2))
+        assert again.len() == 3
+        for d in again {
+            assert d.topic == "$$redrive.works-a"
+            assert d.headers.filter { h => h.key == "x-original-topic" && h.value == "T" }.len() == 1
+        }
+        // works-b still has its own two messages and saw nothing redriven.
+        assert b.lag("works-b") == 2
+        assert get(mut b, "/api/subscriptions", "ops").body.contains("\"dead_letters\":0")
+        for d in again {
+            req(mut b, 2, 0, 3, .Nack { tag: d.tag, action: .Dead, delay_ms: 0, reason: "again" }, 10)
+        }
+        let _ = b.settle(10)
+        let purged = post(mut b, "/api/purge?subscription=works-a", "ops")
+        assert purged.body.contains("\"count\":3")
+        assert post(mut b, "/api/purge?subscription=nope", "ops").status == 404
+        b.close()
+        // The floor survives a restart.
+        let reopened = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        assert get(mut reopened, "/api/subscriptions", "ops").body.contains("\"dead_letters\":0")
+        reopened.close()
+    }
+}
+
+test "a snapshot copies the data directory into backup_dir" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
+        let _ = b.settle(0)
+        let r = post(mut b, "/api/snapshot", "ops")
+        assert r.status == 200 && r.body.contains("/backups/arteria-1000")
+        assert std.sys.Fs.exists("/backups/arteria-1000/topology.json")?
+        assert std.sys.Fs.exists("/backups/arteria-1000/topics/T/0/00000000000000000000.log")?
+        b.close()
+        let copy = Broker.open(Config { data_dir: "/backups/arteria-1000", ..admin_cfg() }, std.crypto.SipKey.from_bytes([0; 16]))?
+        assert copy.stored("T") == 1
+        copy.close()
+        let off = Broker.open(Config { backup_dir: "", ..admin_cfg() }, std.crypto.SipKey.from_bytes([0; 16]))?
+        assert post(mut off, "/api/snapshot", "ops").status == 409
+        off.close()
+    }
+}
+
+test "log lines are logfmt with quoted values where needed" {
+    let line = logfmt("2026-12-25T00:00:00Z", LogEvent { level: "warn", msg: "dead-lettered", fields: [("subscription", "works-a"), ("reason", "say \"no\"")] })
+    assert line == "ts=2026-12-25T00:00:00Z level=warn msg=dead-lettered subscription=works-a reason=\"say \\\"no\\\"\""
+    assert logfmt("t", LogEvent { level: "info", msg: "two words" }) == "ts=t level=info msg=\"two words\""
+}
+
+test "ctl arguments map to admin requests" {
+    let args: Vec<str> = ["--token", "ops", "dlq", "works-a", "--count", "3"]
+    let a = parse_ctl(args, .None, .None)?
+    assert a.admin == "127.0.0.1:5681" && a.token == "ops"
+    assert ctl_request(a)? == ("GET", "/api/peek?topic=%24dlq.works-a&count=3")
+    let r: Vec<str> = ["redrive", "works-a", "--offset", "4"]
+    assert ctl_request(parse_ctl(r, .Some("10.0.0.1:9"), .None)?)? == ("POST", "/api/redrive?subscription=works-a&offset=4")
+    let none: Vec<str> = []
+    let refused = try {
+        let _ = parse_ctl(none, .None, .None)?
+        false
+    } catch {
+        CtlError { .. } => true,
+    }
+    assert refused
+    let table = status_table([TopicInfo { name: "T", partitions: 2, messages: 5, bytes: 100, max_bytes: 0, max_age_ms: 0, published: 5, expired: 0 }], [])
+    assert table.contains("T") && table.contains("SUBSCRIPTION")
+}

@@ -151,7 +151,6 @@ test "ordered partitions spread over consumers and move only between deliveries"
     let first = sub.pump(0, mut tag)
     assert first.len() == 2
     sub.attach(2, 10)
-    assert sub.owner(1) == .Some(2)
     // Partition 1 is still held by consumer 1, so it does not move yet.
     assert sub.pump(0, mut tag).is_empty()
     assert sub.ack(first[1].tag, 1)

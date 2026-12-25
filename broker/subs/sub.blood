@@ -405,14 +405,6 @@ priv fn sorted_consumers(sub: Sub) -> Vec<u64> {
     ids
 }
 
-/// In ordered mode, the consumer that owns `stream`: streams spread round-robin over the
-/// consumers in id order.
-pub fn Sub.owner(sub: Sub, stream: u64) -> Option<u64> {
-    let ids = sorted_consumers(sub)
-    if ids.is_empty() { return .None }
-    .Some(ids[stream % ids.len()])
-}
-
 /// Hands out every delivery the consumers have credit for. Tags come from `next_tag`, which the
 /// broker shares across subscriptions so a connection never sees one twice.
 pub fn Sub.pump(mut sub: Sub, now_ms: u64, mut next_tag: u64) -> Vec<Assign> {

@@ -1,0 +1,177 @@
+/// `arteria ctl`: the admin API from the command line.
+///
+///   arteria ctl [--admin ADDR:PORT] [--token TOKEN] COMMAND
+///     status                         topics and subscriptions with lag, in flight, retrying, dead letters
+///     topics | subscriptions         the same as JSON
+///     peek TOPIC [--partition N] [--from N] [--count N]
+///     dlq SUBSCRIPTION [--count N]   pending dead letters
+///     redrive SUBSCRIPTION [--offset N]
+///     purge SUBSCRIPTION
+///     snapshot                       copy the data directory to backup_dir
+///
+/// `--admin` defaults to `$ARTERIA_ADMIN`, else `127.0.0.1:5681`; `--token` to
+/// `$ARTERIA_ADMIN_TOKEN`.
+namespace arteria
+
+pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT] [--token TOKEN] status | topics | subscriptions | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | snapshot"
+
+@derive(Eq, Show)
+pub struct CtlError {
+    pub text: str,
+}
+
+priv fn ctl_err(text: str) -> CtlError {
+    CtlError { text: text.clone() }
+}
+
+/// A parsed `ctl` command line.
+@derive(Eq, Show)
+pub struct CtlArgs {
+    pub admin: str,
+    pub token: str,
+    pub command: str,
+    pub positional: Vec<str> = [],
+    pub options: Vec<(str, str)> = [],
+}
+
+pub fn parse_ctl(args: [str], env_admin: Option<str>, env_token: Option<str>) -> CtlArgs fails { CtlError } {
+    let admin: str = (env_admin ?? "127.0.0.1:5681").clone()
+    let token: str = (env_token ?? "").clone()
+    let out = CtlArgs { admin, token, command: "" }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.starts_with("--") {
+            if i + 1 >= args.len() { fail ctl_err("$a needs a value") }
+            let v = args[i + 1].clone()
+            if a == "--admin" { out.admin = v } else if a == "--token" { out.token = v } else { out.options.push((a[2..].clone(), v)) }
+            i += 2
+        } else {
+            if out.command.is_empty() { out.command = a } else { out.positional.push(a) }
+            i += 1
+        }
+    }
+    if out.command.is_empty() { fail ctl_err(CTL_USAGE) }
+    out
+}
+
+priv fn option(a: CtlArgs, key: str) -> Option<str> {
+    for o in a.options {
+        if o.0 == key { return .Some(o.1.clone()) }
+    }
+    .None
+}
+
+priv fn arg(a: CtlArgs, what: str) -> str fails { CtlError } {
+    a.positional.get_cloned(0) ?? fail ctl_err("${a.command} needs a $what")
+}
+
+/// `s` with every byte outside `[A-Za-z0-9._-]` as `%XX`.
+pub fn percent_encode(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if plain {
+            let one: Vec<u8> = [c]
+            out.push(std.text.from_utf8(one) ?? "")
+        } else {
+            let hex = std.enc.hex_str_in([c], .Upper)
+            out.push("%$hex")
+        }
+    }
+    out
+}
+
+priv fn query(pairs: [(str, Option<str>)]) -> str {
+    let parts: Vec<str> = []
+    for p in pairs {
+        if p.1 is .Some(v) { parts.push("${p.0}=${percent_encode(v)}") }
+    }
+    if parts.is_empty() { "" } else { "?${std.text.join(parts, "&")}" }
+}
+
+/// The HTTP request for a command: method and target.
+pub fn ctl_request(a: CtlArgs) -> (str, str) fails { CtlError } {
+    let c = a.command
+    if c == "status" || c == "subscriptions" { return ("GET", "/api/subscriptions") }
+    if c == "topics" { return ("GET", "/api/topics") }
+    if c == "peek" {
+        let pairs: Vec<(str, Option<str>)> = [("topic", .Some(arg(a, "topic")?)), ("partition", option(a, "partition")), ("from", option(a, "from")), ("count", option(a, "count"))]
+        return ("GET", "/api/peek${query(pairs)}")
+    }
+    if c == "dlq" {
+        let pairs: Vec<(str, Option<str>)> = [("topic", .Some("$$dlq.${arg(a, "subscription")?}")), ("count", option(a, "count"))]
+        return ("GET", "/api/peek${query(pairs)}")
+    }
+    if c == "redrive" {
+        let pairs: Vec<(str, Option<str>)> = [("subscription", .Some(arg(a, "subscription")?)), ("offset", option(a, "offset"))]
+        return ("POST", "/api/redrive${query(pairs)}")
+    }
+    if c == "purge" {
+        let pairs: Vec<(str, Option<str>)> = [("subscription", .Some(arg(a, "subscription")?))]
+        return ("POST", "/api/purge${query(pairs)}")
+    }
+    if c == "snapshot" { return ("POST", "/api/snapshot") }
+    fail ctl_err("unknown command ${c}\n$CTL_USAGE")
+}
+
+/// Status code and body of one HTTP exchange with the admin server.
+priv fn exchange(a: CtlArgs, method: str, target: str) -> (u16, str) needs { std.sys.Net } fails { CtlError } {
+    let admin = a.admin
+    let token = a.token
+    let addr = std.sys.SocketAddr.parse(admin) ?? fail ctl_err("--admin must be IP:PORT, not $admin")
+    let fd = try { std.sys.Net.connect(addr, .None)? } catch { e => fail ctl_err("cannot reach the admin server at $admin: ${std.text.show(e.kind)}") }
+    defer std.sys.Net.close_quiet(move fd)
+    let auth = if token.is_empty() { "" } else { "Authorization: Bearer $token\r\n" }
+    let req = "$method $target HTTP/1.1\r\nHost: $admin\r\n${auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    let got = std.bytes.Bytes.new()
+    let read: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req))?
+        loop {
+            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
+            continue
+        }
+    }
+    if read is .Err(e) { fail ctl_err("admin request failed: ${std.text.show(e.kind)}") }
+    let text = std.text.from_utf8_lossy(got)
+    let head_end = (try text.find("\r\n\r\n")).ok() ?? fail ctl_err("the admin server sent no HTTP response")
+    let status_line = text[0..head_end].clone().split("\r\n")[0].clone()
+    let parts = status_line.split(" ")
+    let status = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0
+    (status.to_u16(), text[head_end + 4..].clone())
+}
+
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    if s.len() < width { out.push(std.text.repeat(" ", width - s.len())) }
+    out
+}
+
+/// The `status` table.
+pub fn status_table(topics: [TopicInfo], subs: [SubscriptionInfo]) -> str {
+    let out = "${pad("TOPIC", 40)} ${pad("PARTITIONS", 10)} ${pad("MESSAGES", 10)} BYTES\n"
+    for t in topics {
+        if t.name.starts_with("$$") { continue }
+        out.push("${pad(t.name, 40)} ${pad("${t.partitions}", 10)} ${pad("${t.messages}", 10)} ${t.bytes}\n")
+    }
+    out.push("\n${pad("SUBSCRIPTION", 40)} ${pad("MODE", 8)} ${pad("LAG", 8)} ${pad("IN_FLIGHT", 9)} ${pad("RETRYING", 8)} ${pad("CONSUMERS", 9)} DEAD_LETTERS\n")
+    for s in subs {
+        out.push("${pad(s.name, 40)} ${pad(s.mode, 8)} ${pad("${s.lag}", 8)} ${pad("${s.in_flight}", 9)} ${pad("${s.retrying}", 8)} ${pad("${s.consumers}", 9)} ${s.dead_letters}\n")
+    }
+    out
+}
+
+/// Runs one `ctl` command and returns what to print.
+pub fn run_ctl(a: CtlArgs) -> str needs { std.sys.Net } fails { CtlError } {
+    let (method, target) = ctl_request(a)?
+    let (status, body) = exchange(a, method, target)?
+    if status != 200 { fail ctl_err("admin server answered $status: ${body.trim()}") }
+    if a.command == "status" {
+        let (_, topics_body) = exchange(a, "GET", "/api/topics")?
+        let subs = try { std.json.decode<Vec<SubscriptionInfo>>(body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
+        let topics = try { std.json.decode<Vec<TopicInfo>>(topics_body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
+        return status_table(topics, subs)
+    }
+    try { "${std.json.format_pretty(body.trim())?}\n" } catch { std.json.Bad { .. } => body }
+}

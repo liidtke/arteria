@@ -249,7 +249,8 @@ pub fn Log.bytes(log: Log) -> u64 {
     log.bytes
 }
 
-pub fn Log.segment_count(log: Log) -> u64 {
+/// Segment files in the partition (tests).
+priv fn segment_count(log: Log) -> u64 {
     log.segments.len()
 }
 
@@ -372,12 +373,6 @@ pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> V
         si += 1
     }
     out
-}
-
-/// The record at `offset`, or `.None` when it is not stored.
-pub fn Log.read(log: Log, offset: u64) -> Option<Record> needs { std.sys.Fs } fails { Error } {
-    let got = log.read_from(offset, 1, 0)?
-    got.get_cloned(0)
 }
 
 // ---- retention ----

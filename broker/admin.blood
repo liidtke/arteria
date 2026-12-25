@@ -1,0 +1,195 @@
+/// The admin HTTP server's requests and answers, without sockets. One request per connection,
+/// no bodies: parameters go in the query string. `/health`, `/ready` and `/metrics` are open
+/// (the server listens on localhost by default); `/api/*` needs `Authorization: Bearer <token>`
+/// of a token with `admin = true`.
+namespace arteria
+
+/// The largest request the admin server reads.
+pub const MAX_ADMIN_REQUEST: u64 = 16_384
+
+@derive(Eq, Show)
+pub struct HttpRequest {
+    pub method: str,
+    pub path: str,
+    pub query: Vec<(str, str)> = [],
+    /// The bearer token, or empty.
+    pub bearer: str = "",
+}
+
+@derive(Eq, Show)
+pub struct HttpResponse {
+    pub status: u16,
+    pub content_type: str = "text/plain; charset=utf-8",
+    pub body: str,
+}
+
+priv fn find_in(s: str, pat: str) -> Option<u64> {
+    (try s.find(pat)).ok()
+}
+
+priv fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
+}
+
+/// `%XX` and `+` decoded; `.None` when the result is not UTF-8 or an escape is cut short.
+pub fn percent_decode(s: str) -> Option<str> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '%' {
+            if i + 2 >= s.len() { return .None }
+            let hi = hex_value(s.byte(i + 1)) ?? return .None
+            let lo = hex_value(s.byte(i + 2)) ?? return .None
+            out.push(hi * 16 + lo)
+            i += 3
+        } else {
+            out.push(if c == '+' { ' ' } else { c })
+            i += 1
+        }
+    }
+    (try std.text.from_utf8(out)).ok()
+}
+
+priv fn parse_query(q: str) -> Option<Vec<(str, str)>> {
+    let out: Vec<(str, str)> = []
+    if q.is_empty() { return .Some(out) }
+    for part in q.split("&") {
+        if part.is_empty() { continue }
+        let (k, v) = if find_in(part, "=") is .Some(eq) { (part[0..eq].clone(), part[eq + 1..].clone()) } else { (part.clone(), "") }
+        let key = percent_decode(k) ?? return .None
+        let value = percent_decode(v) ?? return .None
+        out.push((key, value))
+    }
+    .Some(out)
+}
+
+/// The request at the start of `raw`, `.Some(.Err(..))` when it is malformed, or `.None` while
+/// its head has not all arrived.
+pub fn parse_request(raw: [u8]) -> Option<Result<HttpRequest, str>> {
+    let text = std.text.from_utf8_lossy(raw)
+    let .Some(end) = find_in(text, "\r\n\r\n") else {
+        if raw.len() >= MAX_ADMIN_REQUEST { return .Some(.Err("request too large")) }
+        return .None
+    }
+    let head: str = text[0..end].clone()
+    let lines = head.split("\r\n")
+    let first = lines.get_cloned(0) ?? ""
+    let parts = first.split(" ")
+    if parts.len() != 3 || !parts[2].starts_with("HTTP/1.") { return .Some(.Err("bad request line")) }
+    let target = parts[1].clone()
+    let mark = find_in(target, "?") ?? target.len()
+    let path: str = target[0..mark].clone()
+    let q: str = if mark < target.len() { target[mark + 1..].clone() } else { "" }
+    let .Some(query) = parse_query(q) else { return .Some(.Err("bad query string")) }
+    let bearer = loop (i: u64 = 1) {
+        if i >= lines.len() { break "" }
+        let line = lines[i].clone()
+        if find_in(line, ":") is .Some(colon) {
+            let name = std.text.ascii_lower_str(line[0..colon].trim())
+            let value = line[colon + 1..].trim()
+            if name == "authorization" && value.starts_with("Bearer ") { break value[7..].trim() }
+        }
+        continue(i + 1)
+    }
+    .Some(.Ok(HttpRequest { method: parts[0].clone(), path, query, bearer }))
+}
+
+priv fn param(req: HttpRequest, key: str) -> Option<str> {
+    for p in req.query {
+        if p.0 == key { return .Some(p.1.clone()) }
+    }
+    .None
+}
+
+priv fn number(req: HttpRequest, key: str) -> Option<u64> fails { AdminError } {
+    let .Some(v) = param(req, key) else { return .None }
+    .Some(std.num.parse_u64(v) ?? fail AdminError { status: 400, text: "$key must be a number" })
+}
+
+priv fn required(req: HttpRequest, key: str) -> str fails { AdminError } {
+    param(req, key) ?? fail AdminError { status: 400, text: "missing ?$key=" }
+}
+
+priv fn text(status: u16, body: str) -> HttpResponse {
+    HttpResponse { status, body: "$body\n" }
+}
+
+priv fn json(body: str) -> HttpResponse {
+    HttpResponse { status: 200, content_type: "application/json", body: "$body\n" }
+}
+
+@derive(std.Json, Copy)
+priv struct Count {
+    count: u64,
+}
+
+@derive(std.Json)
+priv struct Written {
+    path: str,
+}
+
+priv fn api(mut b: Broker, req: HttpRequest, now_ms: u64) -> HttpResponse needs { std.sys.Fs } fails { AdminError } {
+    let route = "${req.method} ${req.path}"
+    if route == "GET /api/topics" { return json(std.json.encode(b.topic_infos())) }
+    if route == "GET /api/subscriptions" { return json(std.json.encode(b.subscription_infos())) }
+    if route == "GET /api/peek" {
+        let topic = required(req, "topic")?
+        let partition = number(req, "partition")? ?? 0
+        if partition > 65535 { fail AdminError { status: 400, text: "partition is out of range" } }
+        let records = b.peek(topic, partition.to_u16(), number(req, "from")?, number(req, "count")? ?? 10)?
+        return json(std.json.encode(records))
+    }
+    if route == "POST /api/redrive" {
+        let n = b.redrive(required(req, "subscription")?, number(req, "offset")?, now_ms)?
+        return json(std.json.encode(Count { count: n }))
+    }
+    if route == "POST /api/purge" {
+        let n = b.purge(required(req, "subscription")?)?
+        return json(std.json.encode(Count { count: n }))
+    }
+    if route == "POST /api/snapshot" {
+        let path = b.snapshot(now_ms)?
+        return json(std.json.encode(Written { path }))
+    }
+    fail AdminError { status: 404, text: "no such endpoint: $route" }
+}
+
+/// Answers one admin request. `connections` is the number of open client connections.
+pub fn Broker.http(mut b: Broker, req: HttpRequest, connections: u64, now_ms: u64) -> HttpResponse needs { std.sys.Fs } {
+    if req.path == "/health" { return text(200, "ok") }
+    if req.path == "/ready" { return text(200, "ready") }
+    if req.path == "/metrics" {
+        return HttpResponse { status: 200, content_type: "text/plain; version=0.0.4; charset=utf-8", body: b.metrics(connections) }
+    }
+    if !req.path.starts_with("/api/") { return text(404, "not found") }
+    let allowed = if b.cfg.accepts(req.bearer) is .Some(i) { b.cfg.tokens[i].admin } else { false }
+    if req.bearer.is_empty() || !allowed {
+        note(mut b, "warn", "admin request refused", [("path", req.path.clone())])
+        return text(401, "an admin token is required (Authorization: Bearer <token>)")
+    }
+    try { api(mut b, req, now_ms)? } catch {
+        AdminError { status, text: t } => text(status, t),
+    }
+}
+
+priv fn reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        507 => "Insufficient Storage",
+        _ => "Internal Server Error",
+    }
+}
+
+/// The response as HTTP/1.1 bytes; the server closes the connection after it.
+pub fn HttpResponse.render(r: HttpResponse) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_str("HTTP/1.1 ${r.status} ${reason(r.status)}\r\nContent-Type: ${r.content_type}\r\nContent-Length: ${r.body.len()}\r\nConnection: close\r\n\r\n")
+    out.push_str(r.body)
+    out
+}

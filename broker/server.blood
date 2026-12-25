@@ -4,8 +4,9 @@
 /// then confirms and deliveries) and writes the replies.
 namespace arteria
 
-/// The listener's poll token. A client's token is its descriptor plus one, below `2^31`.
+/// The listeners' poll tokens. A connection's token is its descriptor plus one, below `2^31`.
 priv const LISTENER: u64 = 9223372036854775808
+priv const ADMIN_LISTENER: u64 = 9223372036854775807
 
 /// How long one `wait` may block, so timers run at least this often.
 priv const TICK_NS: u64 = 50_000_000
@@ -22,6 +23,14 @@ pub struct Server {
     priv next_id: u64,
     /// Whether some session has whole frames left in its inbox.
     priv backlog: bool,
+    /// Admin HTTP connections: request bytes in, response bytes out.
+    priv admin: Map<i32, AdminConn>,
+}
+
+priv struct AdminConn {
+    inbox: std.bytes.Bytes,
+    outbox: std.bytes.Bytes,
+    answered: bool,
 }
 
 /// What one socket call did.
@@ -112,6 +121,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 
 priv fn hang_up(mut srv: Server, mut poll: std.sys.Poller, fd: i32, id: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     srv.broker.disconnect(id, now_ms())
+    srv.broker.record(LogEvent { level: "info", msg: "connection closed", fields: [("conn", "$id")] })
     let _ = srv.fds.remove(id)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     close_fd(fd)
@@ -144,7 +154,14 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) nee
 
 /// Decodes what is in the session's inbox and hands the requests to the broker.
 priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.sys.Clock } {
+    let was = s.phase
     let requests = s.receive(srv.cfg, std.sys.Clock.now())
+    if was == .Greeting && s.phase == .Ready {
+        let token = srv.cfg.tokens.get_view(s.token) ?? return
+        srv.broker.record(LogEvent { level: "info", msg: "client connected", fields: [("conn", "${s.id}"), ("name", s.name.clone()), ("token", token.name.clone())] })
+    } else if was == .Greeting && s.phase == .Closing {
+        srv.broker.record(LogEvent { level: "warn", msg: "client refused", fields: [("conn", "${s.id}")] })
+    }
     let at = now_ms()
     for f in requests {
         srv.broker.handle(s.id, s.token, f, at)
@@ -176,11 +193,90 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
     }
 }
 
+priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let fd = std.os.into_raw(move client)
+        if srv.admin.len() >= 64 || !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+            close_fd(fd)
+        } else {
+            srv.admin.insert(fd, AdminConn { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), answered: false })
+        }
+        continue
+    }
+}
+
+priv fn close_admin(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+/// Reads an admin request, answers it once it is whole, and closes after the answer is out.
+priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    let .Some(c) = srv.admin.remove(fd) else { return }
+    if ev.error {
+        close_admin(mut poll, fd)
+        return
+    }
+    if !c.answered && ev.readable {
+        match read_some(fd, mut c.inbox) {
+            .Moved(_) => {},
+            .Blocked => {},
+            _ => {
+                close_admin(mut poll, fd)
+                return
+            },
+        }
+        match parse_request(c.inbox) {
+            .None => {},
+            .Some(.Ok(req)) => {
+                c.outbox = srv.broker.http(req, srv.conns.len(), now_ms()).render()
+                c.answered = true
+            },
+            .Some(.Err(why)) => {
+                c.outbox = HttpResponse { status: 400, body: "$why\n" }.render()
+                c.answered = true
+            },
+        }
+    }
+    if c.answered {
+        let sent: Step = loop (at: u64 = 0) {
+            if at == c.outbox.len() { break .Moved(at) }
+            match write_some(fd, c.outbox, at) {
+                .Moved(n) => continue(at + n),
+                .Blocked => break .Moved(at),
+                _ => break .Failed,
+            }
+        }
+        let .Moved(n) = sent else {
+            close_admin(mut poll, fd)
+            return
+        }
+        c.outbox.consume(n)
+        if c.outbox.is_empty() {
+            close_admin(mut poll, fd)
+            return
+        }
+        if !watch(mut poll, fd, std.sys.Interest.of(.Writable)) {
+            close_admin(mut poll, fd)
+            return
+        }
+    }
+    srv.admin.insert(fd, move c)
+}
+
 /// Settles the batch and writes every reply, delivery and timer frame.
 priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
     let outs = srv.broker.settle(now_ms())
-    for p in srv.broker.take_problems() {
-        std.sys.Stdio.eprintln("arteria: $p")
+    for e in srv.broker.take_events() {
+        log_event(e)
     }
     for o in move outs {
         let .Some(fd) = srv.fds.lookup(o.conn) else { continue }
@@ -218,9 +314,12 @@ priv fn drain_backlog(mut srv: Server) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Serves on raw `listener` until a stop signal or a failed wait. Returns the failure, if any.
-priv fn run(mut srv: Server, listener: i32, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
     if !watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable)) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
+    }
+    if admin is .Some(a) && !watch_token(mut poll, a, ADMIN_LISTENER, std.sys.Interest.of(.Readable)) {
+        return .Some(std.sys.io(std.sys.IoKind.Invalid, "admin listener"))
     }
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
@@ -232,8 +331,11 @@ priv fn run(mut srv: Server, listener: i32, mut poll: std.sys.Poller, signals: s
             for ev in ready {
                 if ev.token.raw == LISTENER {
                     accept_all(mut srv, mut poll, listener)
+                } else if ev.token.raw == ADMIN_LISTENER {
+                    if admin is .Some(a) { accept_admin(mut srv, mut poll, a) }
                 } else {
-                    on_client(mut srv, mut poll, (ev.token.raw - 1).to_i32(), ev)
+                    let fd = (ev.token.raw - 1).to_i32()
+                    if srv.admin.contains(fd) { on_admin(mut srv, mut poll, fd, ev) } else { on_client(mut srv, mut poll, fd, ev) }
                 }
             }
             settle(mut srv, mut poll)
@@ -278,6 +380,27 @@ pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.
     }
     let blocked: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
     let raw = std.os.into_raw(move listener)
+    let admin: Option<i32> = if cfg.admin_addr.is_empty() { .None } else {
+        let opened_admin: Result<i32, std.sys.IoError> = try {
+            let a = std.sys.SocketAddr.parse_ip(cfg.admin_addr, cfg.admin_port) ?? fail std.sys.io(std.sys.IoKind.Invalid, cfg.admin_addr)
+            let l = std.sys.Net.listen(a, std.sys.ListenOptions {})?
+            let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(l, true)
+            let r = std.os.into_raw(move l)
+            if nb is .Err(e) {
+                close_fd(r)
+                fail e
+            }
+            r
+        }
+        match opened_admin {
+            .Ok(r) => .Some(r),
+            .Err(e) => {
+                close_fd(raw)
+                broker.close()
+                fail ServeError { text: "cannot listen on admin ${cfg.admin_addr}:${cfg.admin_port}: ${std.text.show(e.kind)}" }
+            },
+        }
+    }
     let opened: Result<std.sys.Poller, std.sys.IoError> = try {
         if blocked is .Err(e) { fail e }
         std.sys.Poll.open()?
@@ -286,12 +409,14 @@ pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.
     match (move opened, move watcher) {
         (.Ok(q), .Ok(w)) => {
             let poll = q
-            let srv = Server { cfg: cfg.clone(), broker, conns: Map.new(), fds: Map.new(), next_id: 1, backlog: false }
-            let stopped = run(mut srv, raw, mut poll, w)
+            let srv = Server { cfg: cfg.clone(), broker, conns: Map.new(), fds: Map.new(), next_id: 1, backlog: false, admin: Map.new() }
+            log_info("listening", [("addr", "${cfg.addr}:${cfg.port}"), ("admin", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("data_dir", cfg.data_dir.clone())])
+            let stopped = run(mut srv, raw, admin, mut poll, w)
             settle(mut srv, mut poll)
             close_all(mut srv, mut poll)
             std.sys.Poll.close(mut poll) ?? ()
             close_fd(raw)
+            if admin is .Some(a) { close_fd(a) }
             std.sys.Signals.close(move w) ?? ()
             let Server { broker: b, .. } = move srv
             b.close()
@@ -301,6 +426,7 @@ pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.
             if move q is .Ok(p) { let pp = p; std.sys.Poll.close(mut pp) ?? () }
             if move w is .Ok(ww) { std.sys.Signals.close(move ww) ?? () }
             close_fd(raw)
+            if admin is .Some(a) { close_fd(a) }
             broker.close()
             fail ServeError { text: "cannot set up the poll queue or signal watcher" }
         },

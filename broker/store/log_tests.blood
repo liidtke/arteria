@@ -45,9 +45,9 @@ test "records round-trip and survive a reopen after sync" {
         log.close()
         let again = Log.open("/data/p0", Options {})?
         assert again.next_offset() == 10
-        let seven = again.read(7)?
-        assert seven is .Some(r) && is_put(r, 7)
-        assert again.read(10)? == .None
+        let seven = again.read_from(7, 1, 0)?
+        assert seven.len() == 1 && is_put(seven[0], 7)
+        assert again.read_from(10, 1, 0)?.is_empty()
         assert put(mut again, 10)? == 10
         again.close()
     }
@@ -60,7 +60,7 @@ test "segments roll and reads cross them" {
             let _ = put(mut log, i)?
         }
         log.sync()?
-        assert log.segment_count() > 3
+        assert segment_count(log) > 3
         let froms: Vec<u64> = [0, 1, 13, 29, 58, 59]
         for from in froms {
             let got = log.read_from(from, 1000, 0)?
@@ -99,21 +99,21 @@ test "release and expiry delete whole sealed segments only" {
             let _ = put(mut log, i)?
         }
         log.sync()?
-        let segments = log.segment_count()
+        let segments = segment_count(log)
         assert log.release_before(0)? == 0
         let dropped = log.release_before(20)?
         assert dropped > 0 && dropped <= 20
         assert log.start() == dropped
-        assert log.segment_count() < segments
+        assert segment_count(log) < segments
         assert log.read_from(log.start(), 1, 0)?.len() == 1
         assert log.read_from(log.start() - 1, 1, 0)?.is_empty()
         // Timestamps are 1000 + i: everything sealed is older than 1000 + 40.
         let _ = log.expire_before(1040)?
-        assert log.segment_count() == 1
+        assert segment_count(log) == 1
         assert log.next_offset() == 40
         log.close()
         let again = Log.open("/data/p0", small())?
-        assert again.segment_count() == 1
+        assert segment_count(again) == 1
         assert again.next_offset() == 40
         assert put(mut again, 40)? == 40
         again.close()
