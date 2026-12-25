@@ -44,6 +44,18 @@ pub struct SubscriptionInfo {
 }
 
 @derive(std.Json, Eq, Show)
+pub struct ClientInfo {
+    pub id: u64,
+    pub name: str,
+    pub token: str,
+    /// `greeting`, `ready` or `closing`.
+    pub state: str,
+    pub connected_ms: u64,
+    pub unconfirmed: u64,
+    pub subscriptions: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show)
 pub struct HeaderInfo {
     pub key: str,
     pub value: str,
@@ -116,6 +128,41 @@ pub fn Broker.subscription_infos(b: Broker) -> Vec<SubscriptionInfo> {
         })
     }
     out
+}
+
+/// Open client connections with what they are consuming.
+pub fn Broker.client_infos(b: Broker, now_ms: u64) -> Vec<ClientInfo> {
+    let out: Vec<ClientInfo> = []
+    for id in b.clients.keys_view() {
+        let e = b.clients.get_view(id) ?? continue
+        let subs: Vec<str> = []
+        for si in 0..b.subs.len() {
+            if consumes_on(b.subs[si].sub, e.id) { subs.push(b.subs[si].spec.name.clone()) }
+        }
+        out.push(ClientInfo {
+            id: e.id,
+            name: e.name.clone(),
+            token: e.token.clone(),
+            state: e.state.clone(),
+            connected_ms: now_ms - std.num.min(now_ms, e.since_ms),
+            unconfirmed: e.unconfirmed,
+            subscriptions: subs,
+        })
+    }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+/// Recent log entries, oldest first, filtered by exact level and a substring, at most `count`.
+pub fn Broker.log_entries(b: Broker, count: u64, level: str, grep: str) -> Vec<LogEntry> {
+    let matched: Vec<LogEntry> = []
+    for e in b.logs {
+        if !level.is_empty() && e.level != level { continue }
+        if !grep.is_empty() && !e.line.contains(grep) && !e.msg.contains(grep) { continue }
+        matched.push(e.clone())
+    }
+    let n = std.num.min(count, matched.len())
+    matched.slice(matched.len() - n, matched.len())
 }
 
 priv fn record_info(partition: u16, r: arteria.store.Record) -> RecordInfo {

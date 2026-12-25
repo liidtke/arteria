@@ -1,0 +1,114 @@
+namespace arteria
+
+priv fn sample_app() -> App {
+    let u = App { admin: "127.0.0.1:5681", token: "ops", width: 110, height: 34, connected: true, last_sample_ns: 1 }
+    let t0: Vec<TopicInfo> = [
+        TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 100, expired: 0 },
+        TopicInfo { name: "$$dlq.workers", partitions: 1, messages: 0, bytes: 0, max_bytes: 0, max_age_ms: 0, published: 9, expired: 0 },
+    ]
+    update_topics(mut u, t0.view_of(), 0)
+    let t1: Vec<TopicInfo> = [
+        TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 350, expired: 0 },
+        TopicInfo { name: "$$dlq.workers", partitions: 1, messages: 0, bytes: 0, max_bytes: 0, max_age_ms: 0, published: 9, expired: 0 },
+    ]
+    update_topics(mut u, t1.view_of(), 1000)
+    let s0: Vec<SubscriptionInfo> = [
+        SubscriptionInfo { name: "workers", topics: ["Orders"], mode: "shared", max_attempts: 5, lag: 12, in_flight: 3, retrying: 1, consumers: 2, delivered: 50, dead_lettered: 0, dead_letters: 1 },
+    ]
+    update_subs(mut u, s0.view_of(), 0)
+    let s1: Vec<SubscriptionInfo> = [
+        SubscriptionInfo { name: "workers", topics: ["Orders"], mode: "shared", max_attempts: 5, lag: 12, in_flight: 3, retrying: 1, consumers: 2, delivered: 150, dead_lettered: 0, dead_letters: 1 },
+    ]
+    update_subs(mut u, s1.view_of(), 1000)
+    u.clients = [ClientInfo { id: 7, name: "works-app", token: "app", state: "ready", connected_ms: 5000, unconfirmed: 0, subscriptions: ["workers"] }]
+    u.logs = [
+        LogEntry { seq: 1, ts_ms: 1000, level: "info", msg: "topic declared", line: "ts=2026-12-25T12:34:56Z level=info msg=\"topic declared\" topic=Orders" },
+        LogEntry { seq: 2, ts_ms: 2000, level: "warn", msg: "boom", line: "ts=2026-12-25T12:35:00Z level=warn msg=boom" },
+    ]
+    u
+}
+
+priv fn rendered(u: App, w: u64, h: u64) -> str {
+    let g = terminal.new_grid(w, h)
+    paint(mut g, u)
+    let out = ""
+    for r in 0..h {
+        for c in 0..w {
+            out.push(terminal.cell_text(g, c, r))
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "tui arguments take --admin and --token over the environment" {
+    let empty: Vec<str> = []
+    let a = parse_tui_args(empty, .Some("10.0.0.1:5681"), .Some("tok"))?
+    assert a.admin == "10.0.0.1:5681" && a.token == "tok"
+    let args: Vec<str> = ["--admin", "127.0.0.1:9000", "--token", "x"]
+    let b = parse_tui_args(args, .Some("10.0.0.1:5681"), .None)?
+    assert b.admin == "127.0.0.1:9000" && b.token == "x"
+    let bad: Vec<str> = ["--nope"]
+    let refused = try {
+        let _ = parse_tui_args(bad, .None, .None)?
+        false
+    } catch {
+        CtlError { .. } => true,
+    }
+    assert refused
+}
+
+test "tui rates come from cumulative counters and history is bounded" {
+    let u = sample_app()
+    assert u.topics.len() == 1 && u.topics[0].name == "Orders"
+    assert u.topics[0].rate == 250 && u.pub_rate == 250
+    assert u.subs.len() == 1 && u.subs[0].rate == 100 && u.del_rate == 100
+    let t: Vec<TopicInfo> = [TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 350, expired: 0 }]
+    for _ in 0..100 {
+        update_topics(mut u, t.view_of(), 1000)
+    }
+    assert u.topics[0].hist.len() == HISTORY
+    assert u.pub_hist.len() == HISTORY
+}
+
+test "tui paints every view, including graphs and the virtual command line" {
+    let u = sample_app()
+    // Overview: summary cards and both throughput charts.
+    let ov = rendered(u, 110, 34)
+    assert ov.contains("ARTERIA admin")
+    assert ov.contains("BROKER OVERVIEW") && ov.contains("CONNECTIONS 1") && ov.contains("PUBLISHED/S")
+    assert ov.contains("THROUGHPUT") && ov.contains("PUBLISHED  250/s") && ov.contains("DELIVERED  100/s")
+    // Topics and queues carry names, rates, sparklines and detail charts.
+    let topics = rendered(App { tab: .Topics, ..u.clone() }, 110, 34)
+    assert topics.contains("TOPICS · 1") && topics.contains("Orders") && topics.contains("TOPIC · Orders")
+    let queues = rendered(App { tab: .Queues, ..u.clone() }, 110, 34)
+    assert queues.contains("QUEUES · 1") && queues.contains("workers") && queues.contains("QUEUE · workers") && queues.contains("MSG/S")
+    // Clients, logs and the console input line.
+    let clients = rendered(App { tab: .Clients, ..u.clone() }, 110, 34)
+    assert clients.contains("CONNECTED CLIENTS · 1") && clients.contains("works-app") && clients.contains("ready") && clients.contains("workers")
+    let logs = rendered(App { tab: .Logs, ..u.clone() }, 110, 34)
+    assert logs.contains("LOGS · 2") && logs.contains("12:34:56") && logs.contains("topic declared") && logs.contains("boom")
+    let console = rendered(App { tab: .Console, console_input: "peek Orders --count 5", ..u.clone() }, 110, 34)
+    assert console.contains("CONSOLE · arteria ctl") && console.contains("arteria ctl › peek Orders --count 5")
+}
+
+test "charts draw partial-height bars without underflow" {
+    let p = palette()
+    let g = terminal.new_grid(40, 10)
+    // A shorter bar after a taller one exercises every partial cell level.
+    paint_chart(mut g, 1, 1, 4, 6, [100, 50, 25, 12], p.blue, p)
+    let bottom = terminal.cell_text(g, 1, 6)
+    assert bottom == "█" && terminal.cell_text(g, 2, 6) == "█"
+    // 25 of 100 over 6 rows is 12 units: one full bottom cell and four levels of the next.
+    let third = terminal.cell_text(g, 3, 5)
+    assert third == std.text.from_scalar(0x2584)
+    assert terminal.cell_text(g, 4, 6) == std.text.from_scalar(0x2585)
+}
+
+test "tui console quoting and wrapping" {
+    let words = split_words("peek \"Orders edge\" --count 5")
+    assert words == ["peek", "Orders edge", "--count", "5"]
+    let wrapped = wrap_text("abcdefghij", 8)
+    assert wrapped.len() == 2 && wrapped[0] == "abcdefgh" && wrapped[1] == "ij"
+    assert console_help().contains("redrive SUBSCRIPTION") && console_help().contains("snapshot")
+}

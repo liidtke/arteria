@@ -34,7 +34,7 @@ test "requests parse, with percent-decoded query values and the bearer token" {
 }
 
 test "health, ready and metrics are open; the API needs an admin token" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
         let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
         setup(mut b)
         assert get(mut b, "/health", "").status == 200
@@ -54,7 +54,7 @@ test "health, ready and metrics are open; the API needs an admin token" {
 }
 
 test "dead letters can be peeked, redriven to their subscription only, and purged" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
         let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
         setup(mut b)
         req(mut b, 1, 0, 1, .Publish([msg("T", 1), msg("T", 2)]), 0)
@@ -101,7 +101,7 @@ test "dead letters can be peeked, redriven to their subscription only, and purge
 }
 
 test "a snapshot copies the data directory into backup_dir" {
-    provide { std.sim.SimDisk, std.sys.SimFs } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
         let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
         setup(mut b)
         req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
@@ -117,6 +117,35 @@ test "a snapshot copies the data directory into backup_dir" {
         let off = Broker.open(Config { backup_dir: "", ..admin_cfg() }, std.crypto.SipKey.from_bytes([0; 16]))?
         assert post(mut off, "/api/snapshot", "ops").status == 409
         off.close()
+    }
+}
+
+test "admin clients and logs endpoints report sessions and recent log entries" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        setup(mut b)
+        req(mut b, 7, 0, 1, .Subscribe { subscription: "works-a", credit: 1 }, 900)
+        let _ = b.settle(900)
+        b.client_opened(7, 900)
+        b.client_ready(7, "works-app", "app")
+        b.client_status(7, "ready", 0)
+        b.push_log(1000, LogEvent { level: "info", msg: "topic declared", fields: [("topic", "T")] }, "ts=t level=info msg=\"topic declared\" topic=T")
+        b.push_log(1100, LogEvent { level: "warn", msg: "boom", fields: [] }, "ts=t level=warn msg=boom")
+        let clients = get(mut b, "/api/clients", "ops")
+        assert clients.status == 200
+        assert clients.body.contains("\"name\":\"works-app\"") && clients.body.contains("\"token\":\"app\"")
+        assert clients.body.contains("\"subscriptions\":[\"works-a\"]") && clients.body.contains("\"connected_ms\":100")
+        assert get(mut b, "/api/clients", "a").status == 401
+        let last = get(mut b, "/api/logs?count=1", "ops")
+        assert last.status == 200 && last.body.contains("msg=boom") && !last.body.contains("topic declared")
+        let info = get(mut b, "/api/logs?level=info", "ops")
+        assert info.body.contains("topic declared") && !info.body.contains("msg=boom")
+        let grep = get(mut b, "/api/logs?grep=declared", "ops")
+        assert grep.body.contains("topic declared") && !grep.body.contains("msg=boom")
+        assert get(mut b, "/api/logs?count=1001", "ops").status == 400
+        b.disconnect(7, 1200)
+        assert !get(mut b, "/api/clients", "ops").body.contains("works-app")
+        b.close()
     }
 }
 
@@ -141,6 +170,10 @@ test "ctl arguments map to admin requests" {
         CtlError { .. } => true,
     }
     assert refused
+    let clients: Vec<str> = ["--token", "ops", "clients"]
+    assert ctl_request(parse_ctl(clients, .None, .None)?)? == ("GET", "/api/clients")
+    let logs: Vec<str> = ["logs", "--count", "20", "--level", "warn", "--grep", "dead"]
+    assert ctl_request(parse_ctl(logs, .None, .None)?)? == ("GET", "/api/logs?count=20&level=warn&grep=dead")
     let table = status_table([TopicInfo { name: "T", partitions: 2, messages: 5, bytes: 100, max_bytes: 0, max_age_ms: 0, published: 5, expired: 0 }], [])
     assert table.contains("T") && table.contains("SUBSCRIPTION")
 }

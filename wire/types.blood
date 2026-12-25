@@ -4,6 +4,9 @@ namespace arteria.wire
 /// The protocol version this codec speaks.
 pub const VERSION: u16 = 1
 
+/// `features` bit for a link between two cluster nodes (`docs/protocol.md#peer-links`).
+pub const FEATURE_PEER: u64 = 1
+
 /// Bytes before the payload: `len u32`, `kind u8`, `corr u32`.
 pub const HEADER_LEN: u64 = 9
 

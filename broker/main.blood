@@ -3,14 +3,14 @@
 /// `arteria ctl ...` talks to the admin API (`ctl.blood`).
 namespace arteria
 
-priv const USAGE: str = "usage: arteria serve [CONFIG] | arteria hash-token TOKEN | arteria ctl COMMAND (arteria ctl help)"
+priv const USAGE: str = "usage: arteria serve [CONFIG] | arteria hash-token TOKEN | arteria ctl COMMAND (arteria ctl help) | arteria tui [--admin ADDR:PORT] [--token TOKEN]"
 
 priv fn config_path(args: [str]) -> str needs { std.sys.Env } {
     if args.len() >= 2 { return args[1].clone() }
     std.sys.Env.var("ARTERIA_CONFIG") ?? "arteria.toml"
 }
 
-priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random } {
+priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.tasks.Tasks } {
     let loaded: Result<Config, ConfigError> = try Config.load(path)
     let cfg = match move loaded {
         .Ok(c) => move c,
@@ -40,7 +40,8 @@ priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "serve" {
-        return run_serve(config_path(args))
+        // Pool threads flush the files of one batch at once (`arteria.fsio.sync_all`).
+        return provide { std.tasks.PoolTasks } { run_serve(config_path(args)) }
     }
     if args[0] == "hash-token" && args.len() == 2 {
         let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("${std.enc.hex_str(token_digest(args[1]))}\n"))
@@ -48,6 +49,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     }
     if args[0] == "ctl" {
         return ctl(args[1..])
+    }
+    if args[0] == "tui" {
+        return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { tui(args[1..]) }
     }
     std.sys.Stdio.eprintln(USAGE)
     2

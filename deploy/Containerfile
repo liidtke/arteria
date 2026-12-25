@@ -4,6 +4,10 @@
 #   podman build -t arteria -f deploy/Containerfile deploy
 #   podman run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
 #     -v arteria-data:/data -v ./arteria.toml:/etc/arteria/arteria.toml:ro arteria
+#   ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=admin-secret ./arteria tui
+#
+# The admin port also serves `arteria ctl` and the terminal dashboard `arteria tui`; the image's
+# container.toml has a sample admin token, replace it before using on an untrusted network.
 #
 # The binary links the host's glibc dynamically; a build on openSUSE Tumbleweed needs glibc
 # 2.42 or newer (cfgetispeed/cfgetospeed), so the base image is Tumbleweed too. Use a base with a

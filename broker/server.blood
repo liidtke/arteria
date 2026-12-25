@@ -1,7 +1,8 @@
 /// The I/O loop: one thread, non-blocking sockets on one `std.sys.Poll` queue (epoll on Linux,
 /// kqueue on macOS), after `examples/kqueue_server.blood`. All broker state lives on this thread.
 /// Each turn reads what arrived, hands requests to the broker, settles the batch (one fsync,
-/// then confirms and deliveries) and writes the replies.
+/// then confirms and deliveries) and writes the replies. Under `sync = "interval"` the fsync
+/// comes after the replies, once per interval (`Broker.sync_due`).
 namespace arteria
 
 /// The listeners' poll tokens. A connection's token is its descriptor plus one, below `2^31`.
@@ -145,10 +146,19 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) nee
             srv.next_id += 1
             srv.fds.insert(id, fd)
             srv.conns.insert(fd, Session.new(id, std.sys.Clock.now()))
+            srv.broker.client_opened(id, now_ms())
         } else {
             close_fd(fd)
         }
         continue
+    }
+}
+
+priv fn phase_name(p: Phase) -> str {
+    match p {
+        .Greeting => "greeting",
+        .Ready => "ready",
+        .Closing => "closing",
     }
 }
 
@@ -159,6 +169,7 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
     if was == .Greeting && s.phase == .Ready {
         let token = srv.cfg.tokens.get_view(s.token) ?? return
         srv.broker.record(LogEvent { level: "info", msg: "client connected", fields: [("conn", "${s.id}"), ("name", s.name.clone()), ("token", token.name.clone())] })
+        srv.broker.client_ready(s.id, s.name, token.name)
     } else if was == .Greeting && s.phase == .Closing {
         srv.broker.record(LogEvent { level: "warn", msg: "client refused", fields: [("conn", "${s.id}")] })
     }
@@ -166,7 +177,8 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
     for f in requests {
         srv.broker.handle(s.id, s.token, f, at)
     }
-    if s.phase == .Ready && s.unconfirmed >= srv.cfg.max_inflight.to_u64() && !s.inbox.is_empty() { srv.backlog = true }
+    srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
+    if s.phase == .Ready && s.unconfirmed >= s.max_inflight(srv.cfg).to_u64() && !s.inbox.is_empty() { srv.backlog = true }
 }
 
 priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
@@ -176,7 +188,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
         return
     }
     // A session waiting for confirms reads nothing more until they come.
-    if ev.readable && s.phase != .Closing && s.unconfirmed < srv.cfg.max_inflight.to_u64() {
+    if ev.readable && s.phase != .Closing && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
         match read_some(fd, mut s.inbox) {
             .Moved(_) => take_requests(mut srv, mut s),
             .Blocked => {},
@@ -273,10 +285,12 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
 }
 
 /// Settles the batch and writes every reply, delivery and timer frame.
-priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio } {
+priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
     let outs = srv.broker.settle(now_ms())
     for e in srv.broker.take_events() {
-        log_event(e)
+        let line = log_line(e)
+        std.sys.Stdio.eprintln(line)
+        srv.broker.push_log(now_ms(), e, line)
     }
     for o in move outs {
         let .Some(fd) = srv.fds.lookup(o.conn) else { continue }
@@ -290,6 +304,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
     for fd in fds {
         let .Some(s) = srv.conns.remove(fd) else { continue }
         s.tick(srv.cfg, now)
+        srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
         let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
         if open {
             srv.conns.insert(fd, move s)
@@ -297,6 +312,8 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
             hang_up(mut srv, mut poll, fd, s.id)
         }
     }
+    // After the replies are out, so an interval fsync does not hold them up.
+    srv.broker.sync_due(now_ms())
 }
 
 /// Sessions that stopped at `max_inflight` with frames left go on now that confirms are out.
@@ -306,7 +323,7 @@ priv fn drain_backlog(mut srv: Server) needs { std.sys.Fs, std.sys.Clock } {
     let fds: Vec<i32> = srv.conns.keys_view().to_vec()
     for fd in fds {
         let .Some(s) = srv.conns.remove(fd) else { continue }
-        if s.phase == .Ready && !s.inbox.is_empty() && s.unconfirmed < srv.cfg.max_inflight.to_u64() {
+        if s.phase == .Ready && !s.inbox.is_empty() && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
             take_requests(mut srv, mut s)
         }
         srv.conns.insert(fd, move s)
@@ -314,7 +331,7 @@ priv fn drain_backlog(mut srv: Server) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Serves on raw `listener` until a stop signal or a failed wait. Returns the failure, if any.
-priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio } {
+priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
     if !watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable)) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
     }
@@ -366,7 +383,7 @@ pub struct ServeError {
 
 /// Opens the broker on `cfg.data_dir`, listens on `cfg.addr:cfg.port` and serves until SIGTERM
 /// or SIGINT, then settles, syncs and closes everything.
-pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio } fails { ServeError } {
+pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
     let key = try { std.crypto.SipKey.random()? } catch { _ => fail ServeError { text: "no random source for the dedup key" } }
     let broker = try { Broker.open(cfg, key)? } catch { e => fail ServeError { text: e.text } }
     let addr = try { std.sys.SocketAddr.parse_ip(cfg.addr, cfg.port)? } catch { _ => fail ServeError { text: "listen address ${cfg.addr} is not an IP address" } }
@@ -409,8 +426,15 @@ pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.
     match (move opened, move watcher) {
         (.Ok(q), .Ok(w)) => {
             let poll = q
+            let listening = LogEvent {
+                level: "info",
+                msg: "listening",
+                fields: [("addr", "${cfg.addr}:${cfg.port}"), ("admin", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("data_dir", cfg.data_dir.clone())],
+            }
+            let line = log_line(listening)
+            std.sys.Stdio.eprintln(line)
+            broker.push_log(now_ms(), listening, line)
             let srv = Server { cfg: cfg.clone(), broker, conns: Map.new(), fds: Map.new(), next_id: 1, backlog: false, admin: Map.new() }
-            log_info("listening", [("addr", "${cfg.addr}:${cfg.port}"), ("admin", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("data_dir", cfg.data_dir.clone())])
             let stopped = run(mut srv, raw, admin, mut poll, w)
             settle(mut srv, mut poll)
             close_all(mut srv, mut poll)

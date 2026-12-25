@@ -12,9 +12,14 @@ admin_listen = "0.0.0.0:5681"
 # Where topics, subscription state and topology.json live.
 data_dir = "/data"
 
-# "group": one fsync per poll batch before the confirms of that batch.
+# "interval": confirm once written, fsync every sync_interval_ms. A broker crash loses
+#   nothing; a machine crash (power loss, kernel panic) can lose what was confirmed in the
+#   last interval, as with RabbitMQ classic queues.
+# "group": one fsync per poll batch before the confirms of that batch, so a confirm survives
+#   a power loss. Slower: about 1 ms more per confirm and less throughput.
 # "off": no fsync, for tests and throwaway data only.
-sync = "group"
+sync = "interval"
+sync_interval_ms = 100       # used by sync = "interval"
 
 [limits]
 max_frame = 1114112          # bytes per frame after WELCOME (a 1 MiB body plus headers)
@@ -41,6 +46,16 @@ sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"   # 
 publish = ["*"]
 consume = ["works-app"]
 declare = true
+
+# Admin API token for `arteria ctl` and `arteria tui` (the token below is "admin-secret":
+# replace it, and publish the admin port on localhost only).
+[[token]]
+name = "admin"
+sha256 = "16175223c8ddce5ace0493c948569c211b03c4c6bb3d3e484434999448cffe01"
+publish = []
+consume = []
+declare = false
+admin = true
 
 # Topics and subscriptions can be declared here or by clients at run time.
 # [[topic]]

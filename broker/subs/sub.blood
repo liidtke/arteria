@@ -158,6 +158,22 @@ pub fn Sub.consumer_count(sub: Sub) -> u64 {
     sub.consumers.len()
 }
 
+/// Whether `consumer` consumes from this subscription.
+pub fn Sub.has_consumer(sub: Sub, consumer: u64) -> bool {
+    sub.consumers.contains(consumer)
+}
+
+/// Every attached consumer, in attach order.
+pub fn Sub.consumer_ids(sub: Sub) -> Vec<u64> {
+    sub.consumers.keys_view().to_vec()
+}
+
+/// The consumer holding `tag`, while it is in flight.
+pub fn Sub.holder(sub: Sub, tag: u64) -> Option<u64> {
+    let .Some(l) = sub.leases.lookup(tag) else { return .None }
+    .Some(l.consumer)
+}
+
 // ---- log shape ----
 
 /// The partition behind `stream` now ends at `end`.
@@ -194,17 +210,20 @@ pub fn Sub.set_start(mut sub: Sub, stream: u64, start: u64) {
 }
 
 /// Loads the state persisted before a restart. Nothing is in flight after a restart; waiting
-/// retries keep their due time and dead-lettered ones go back to the broker.
+/// retries keep their due time and dead-lettered ones go back to the broker. Call after
+/// `set_end`: state at or past the end is dropped. Under `sync = "interval"` a crash can cut
+/// the end of a log that consumers had already acked; the next records take those offsets
+/// again and must not count as done.
 pub fn Sub.restore(mut sub: Sub, stream: u64, floor: u64, done: [u64], failed: [FailState]) {
     let s = Stream.new(sub.streams[stream].topic, sub.streams[stream].partition)
-    s.floor = floor
-    s.cursor = floor
     s.end = sub.streams[stream].end
+    s.floor = std.num.min(floor, s.end)
+    s.cursor = s.floor
     for o in done {
-        if o >= floor { let _ = s.done.insert(o) }
+        if o >= s.floor && o < s.end { let _ = s.done.insert(o) }
     }
     for f in failed {
-        if f.offset < floor || s.done.contains(f.offset) { continue }
+        if f.offset < s.floor || f.offset >= s.end || s.done.contains(f.offset) { continue }
         s.failures.insert(f.offset, f.attempts)
         if f.dead || f.attempts >= sub.policy.max_attempts {
             let _ = s.dying.insert(f.offset)
@@ -403,6 +422,40 @@ priv fn sorted_consumers(sub: Sub) -> Vec<u64> {
     let ids: Vec<u64> = sub.consumers.keys_view().to_vec()
     ids.sort()
     ids
+}
+
+/// Whether `s` has a message `next_shared` would hand out, without taking it.
+priv fn has_next(s: Stream) -> bool {
+    if !s.ready.is_empty() { return true }
+    loop (o: u64 = s.cursor) {
+        if o >= s.end { break false }
+        if !is_pending(s, o) { break true }
+        continue(o + 1)
+    }
+}
+
+/// Whether `consumer` has no free window while a message it would get is ready: in shared mode
+/// any message not handed out yet or a due retry, in ordered mode one in a partition it owns.
+/// Call after `pump`, so whatever free windows could take is already taken.
+pub fn Sub.starved(sub: Sub, consumer: u64) -> bool {
+    if has_room(sub, consumer) || !sub.consumers.contains(consumer) { return false }
+    match sub.mode {
+        .Ordered => {
+            let ids = sorted_consumers(sub)
+            for i in 0..sub.streams.len() {
+                if ids[i % ids.len()] != consumer { continue }
+                let st = sub.streams.get_view(i) ?? continue
+                if st.inflight.is_empty() && st.waiting.is_empty() && st.dying.is_empty() && has_next(st) { return true }
+            }
+            false
+        },
+        .Shared => {
+            for st in sub.streams {
+                if has_next(st) { return true }
+            }
+            false
+        },
+    }
 }
 
 /// Hands out every delivery the consumers have credit for. Tags come from `next_tag`, which the

@@ -341,8 +341,20 @@ pub fn State.append(mut st: State, changes: [Change]) needs { std.sys.Fs } fails
 }
 
 pub fn State.sync(mut st: State) needs { std.sys.Fs } fails { StateError } {
-    if !st.dirty { return }
-    sync_fd(st.fd)?
+    let .Some(fd) = st.unsynced() else { return }
+    sync_fd(fd)?
+    st.mark_synced()
+}
+
+/// The descriptor `sync` would flush, or `.None` when nothing was appended since the last sync.
+/// For flushing several journals at once (`arteria.fsio.sync_all`); `mark_synced` after it is
+/// done, with no `append` in between.
+pub fn State.unsynced(st: State) -> Option<i32> {
+    if st.dirty { .Some(st.fd) } else { .None }
+}
+
+/// Records that the descriptor from `unsynced` was flushed.
+pub fn State.mark_synced(mut st: State) {
     st.dirty = false
 }
 

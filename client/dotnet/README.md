@@ -14,12 +14,12 @@ do! client.StartAsync()                       // waits for the first connection;
 do! client.DeclareTopicAsync("PaymentConfirmed")
 do! client.DeclareSubscriptionAsync("works-accounting", [ "PaymentConfirmed" ])
 
-let! outcome = client.PublishAsync("PaymentConfirmed", body, key = "org-2")   // returns after the broker's fsync
+let! outcome = client.PublishAsync("PaymentConfirmed", body, key = "org-2")   // returns once the broker stored it
 
 do! client.SubscribeAsync("works-accounting", 32u, fun d -> task { ... })     // ack on success, retry on exception
 ```
 
-- Concurrent `PublishAsync` calls share one `PUBLISH` frame and one broker fsync, up to the broker's `max_inflight`.
+- Concurrent `PublishAsync` calls share one `PUBLISH` frame, up to the broker's `max_inflight`. "Stored" means written (the broker's default `sync = "interval"`, fsynced within 100 ms) or fsynced before the confirm (`sync = "group"`).
 - While the broker is unreachable, `PublishAsync` fails at once with `BrokerError`, so a caller with an outbox can keep the message. It does not wait for the reconnect.
 - After a reconnect the client declares again what it declared and subscribes again. Deliveries of the lost connection come back from the broker as new attempts.
 - In a `SubscribeAsync` handler, raise `DeadLetter reason` to dead-letter a message instead of retrying it.

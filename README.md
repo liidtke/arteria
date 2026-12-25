@@ -2,7 +2,25 @@
 
 A small self-hosted message broker: one binary, at-least-once delivery, retries and dead letters, fanout to subscriptions and competing consumers inside each. Design: `docs/plan.md`. Wire protocol: `docs/protocol.md`.
 
-Status: phases 0 to 3 and most of 5. The broker runs: declare topics and subscriptions, publish with confirms after fsync, consume with credit, ack, nack with retry and dead letters, ordered and shared subscriptions, token permissions and clean shutdown. The F# client and a Wolverine transport work against it (`client/dotnet/README.md`). Operations: structured logs, Prometheus metrics, an admin API with `arteria ctl` (status, peek, dead letter redrive and purge, snapshots) and a container image. Works (`~/Projects/works`) uses it for its integration events. Not done: the Blood client (phase 4).
+Status: phases 0 to 3 and most of 5. The broker runs: declare topics and subscriptions, publish with confirms (after the write by default, after fsync with `sync = "group"`), consume with credit, ack, nack with retry and dead letters, ordered and shared subscriptions, token permissions and clean shutdown. The F# client and a Wolverine transport work against it (`client/dotnet/README.md`). Operations: structured logs, Prometheus metrics, an admin API with `arteria ctl` (status, clients, logs, peek, dead letter redrive and purge, snapshots), a terminal dashboard `arteria tui` and a container image. Works (`~/Projects/works`) uses it for its integration events. Not done: the Blood client (phase 4).
+
+## Benchmark
+
+Arteria against RabbitMQ 4.3.5 (durable classic queues, publisher confirms) with the same messages and the same topic and queue layout: six topics, two subscriptions, bodies from a few bytes to 4 KB. Arteria runs twice: with `sync = "group"` (confirm after fsync) and with the default `sync = "interval"` (confirm after the write, fsync every 100 ms), which is what RabbitMQ classic queues do. Medians of 3 quick runs on one machine. Method and full tables: [`bench/README.md`](bench/README.md).
+
+| | Arteria, group | Arteria, interval | RabbitMQ classic |
+| --- | ---: | ---: | ---: |
+| Idle memory (RSS) | 3.7 MiB | 3.7 MiB | 207 MiB |
+| Peak memory after a 5,000 message backlog | 13.4 MiB | 12.8 MiB | 228 MiB |
+| CPU for 500 msg/s over 7 s | 0.33 s | 0.18 s | 0.96 s |
+| Confirm p50 at 500 msg/s | 1.05 ms | 0.04 ms | 0.18 ms |
+| CPU for a 10,000 message burst | 0.08 s | 0.06 s | 0.54 s |
+| Burst publish rate | 60,627 msg/s | 146,664 msg/s | 99,941 msg/s |
+| Backlog drain rate | 237,123 msg/s | 233,761 msg/s | 109,376 msg/s |
+| Start to first connection | 9 ms | 16 ms | 1,147 ms |
+| Binary or image | 1.9 MB | 1.9 MB | 256.6 MB |
+
+Arteria uses a fraction of RabbitMQ's CPU and memory on this traffic. With the default `sync = "interval"` it also publishes faster, with the same durability as RabbitMQ classic queues: a machine crash can lose what was confirmed in the last interval. `sync = "group"` waits for fsync before every confirm, so a confirm survives a power loss; that costs throughput and about 1 ms of latency.
 
 | Path | What |
 | --- | --- |
@@ -27,16 +45,26 @@ blood build arteria.main -o arteria
 
 The broker logs one logfmt line per event on stderr (`ts=... level=info msg="client connected" conn=1 name=works-app`): connections, refused clients, declares, dead letters, retention, snapshots and failures it survives.
 
-The admin HTTP server (`admin_listen`, default `127.0.0.1:5681`) serves `/health`, `/ready` and `/metrics` (Prometheus text) to anyone, and `/api/*` to tokens with `admin = true`. `arteria ctl` uses it:
+The admin HTTP server (`admin_listen`, default `127.0.0.1:5681`) serves `/health`, `/ready` and `/metrics` (Prometheus text) to anyone, and `/api/*` (including `/api/clients` and `/api/logs`) to tokens with `admin = true`. Full API, key bindings and container usage are in [`docs/admin.md`](docs/admin.md). `arteria ctl` uses it:
 
 ```sh
 export ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=<admin token>
 arteria ctl status                          # topics; subscriptions with lag, in flight, retrying, consumers, dead letters
+arteria ctl clients                         # open client sessions and what they consume
+arteria ctl logs --count 100 --level warn   # recent structured log entries (or --grep TEXT)
 arteria ctl peek PaymentConfirmed --count 5
 arteria ctl dlq works-accounting            # pending dead letters with x-reason, x-attempts, x-topic
 arteria ctl redrive works-accounting        # back to that subscription only (or --offset N for one)
 arteria ctl purge works-accounting          # drop pending dead letters
 arteria ctl snapshot                        # copy data_dir to backup_dir/arteria-<ms>, consistent
+```
+
+`arteria tui` is a full-screen terminal dashboard in the same binary, a client of the admin HTTP API like `ctl`: overview with messages/s graphs, topics and queues with per-item sparklines and selected charts, connected clients, logs, and a virtual command line that runs the `ctl` commands above (`Enter` runs, `Esc` leaves the console, `q` quits). It reads `ARTERIA_ADMIN` and `ARTERIA_ADMIN_TOKEN`, or `--admin ADDR:PORT --token TOKEN`.
+
+Use it over SSH on the broker host (`ssh -t host arteria tui`), or from your workstation directly against the published admin port:
+
+```sh
+ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=<admin token> ./arteria tui
 ```
 
 Container (the binary is built on the host; see the comments in `deploy/Containerfile` for the glibc it needs):
@@ -47,6 +75,8 @@ podman build -t arteria -f deploy/Containerfile deploy
 podman run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 -v arteria-data:/data \
   -v ./arteria.toml:/etc/arteria/arteria.toml:ro arteria
 ```
+
+The image's `container.toml` includes a sample admin token (`admin-secret`) so `arteria tui --admin 127.0.0.1:5681 --token admin-secret` works as soon as the admin port is published; replace it before exposing the port anywhere but localhost. The dashboard is client-side, so no SSH daemon or browser terminal is needed inside the container, and `ssh -t` to any host with the binary works the same way.
 
 ## Test
 

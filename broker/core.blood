@@ -5,6 +5,9 @@
 /// `settle` order: fsync the topics written in this batch, then confirm those publishes, then
 /// let subscriptions see the new records, so a consumer never gets a message a crash could
 /// still lose. Dead letters are appended and synced before their source offset is marked done.
+/// `sync = "interval"` gives up the first rule for speed: confirms and deliveries come before
+/// the fsync (`sync_due`), and on restart subscription state past the end of a log a crash cut
+/// short is dropped (`arteria.subs.Sub.restore`).
 namespace arteria
 
 /// A frame for connection `conn`, or none (a confirmed publish with `corr` 0). `released` is how
@@ -58,6 +61,18 @@ priv struct DedupSlot {
     at_ms: u64,
 }
 
+priv struct ClientEntry {
+    id: u64,
+    name: str = "",
+    token: str = "",
+    state: str = "greeting",
+    since_ms: u64,
+    unconfirmed: u64 = 0,
+}
+
+/// How many log entries the admin log history keeps; it is trimmed to half when full.
+pub const LOG_HISTORY: u64 = 2000
+
 pub struct Broker {
     priv cfg: Config,
     priv topology: Topology,
@@ -76,15 +91,51 @@ pub struct Broker {
     priv dirty: Set<u64>,
     priv out: Vec<Out>,
     priv last_state_sync_ms: u64,
+    /// When `sync = "interval"` last fsynced the written topics.
+    priv last_log_sync_ms: u64,
     priv last_retention_ms: u64,
     /// What happened since the last `take_events`, for the log.
     priv events: Vec<LogEvent>,
     /// Messages accepted per topic index, and records deleted by `max_age`.
     priv published: Vec<u64>,
     priv expired: Vec<u64>,
+    /// Open client sessions, updated by the server.
+    priv clients: Map<u64, ClientEntry>,
+    /// Recent log entries for the admin API.
+    priv logs: Vec<LogEntry>,
+    priv log_seq: u64,
+    /// Peer consumers told `PEER_BLOCKED` since their last window change.
+    priv blocked: Set<u64>,
 }
 
 pub const TAG_BITS: u64 = 40
+
+/// Marks a consumer id that stands for consumer `cid` on peer link `conn`: `PEER_CONSUMER`,
+/// then `conn` in bits 32 to 62, then `cid`. A plain consumer's id is its connection id.
+pub const PEER_CONSUMER: u64 = 1 << 63
+
+/// The consumer id for consumer `cid` on peer link `conn`.
+pub fn peer_consumer(conn: u64, cid: u32) -> u64 {
+    PEER_CONSUMER | (conn << 32) | cid.to_u64()
+}
+
+/// The connection a consumer id belongs to.
+pub fn consumer_conn(consumer: u64) -> u64 {
+    if consumer & PEER_CONSUMER == 0 { consumer } else { (consumer >> 32) & 0x7fff_ffff }
+}
+
+/// Whether connection `conn` has a consumer, plain or peer, on `sub`.
+priv fn consumes_on(sub: arteria.subs.Sub, conn: u64) -> bool {
+    for c in sub.consumer_ids() {
+        if consumer_conn(c) == conn { return true }
+    }
+    false
+}
+
+/// The peer link's own id for a peer consumer, `.None` for a plain one.
+pub fn peer_cid(consumer: u64) -> Option<u32> {
+    if consumer & PEER_CONSUMER == 0 { .None } else { .Some((consumer & 0xffff_ffff).to_u32()) }
+}
 
 @derive(Eq, Show)
 pub struct OpenError {
@@ -166,6 +217,7 @@ priv fn topic_agrees(have: TopicSpec, partitions: u16, max_bytes: u64, max_age_m
 
 priv fn open_topic(mut b: Broker, spec: TopicSpec) needs { std.sys.Fs } fails { arteria.store.Error } {
     let t = arteria.store.Topic.open(b.cfg.data_dir, spec.name, spec.partitions, store_options(b.cfg, spec))?
+    if b.cfg.clustered() { t.place_by_id() }
     b.topic_index.insert(spec.name.clone(), b.topics.len())
     b.topics.push(move t)
     b.topic_specs.push(spec.clone())
@@ -267,10 +319,15 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey) -> Broker needs { std.sy
         dirty: [],
         out: [],
         last_state_sync_ms: 0,
+        last_log_sync_ms: 0,
         last_retention_ms: 0,
         events: [],
         published: [],
         expired: [],
+        clients: Map.new(),
+        logs: [],
+        log_seq: 0,
+        blocked: [],
     }
     for spec in topology.topics {
         try { open_topic(mut b, spec.clone())? } catch { e => fail open_err("topic ${spec.name}: ${std.text.show(e)}") }
@@ -321,7 +378,7 @@ priv fn token_of(b: Broker, index: u64) -> Option<Token> {
 
 priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64) needs { std.sys.Fs } {
     if !arteria.wire.is_name(name) { return deny(mut b, conn, corr, .Invalid, "invalid topic name") }
-    if !tok.declare { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not declare") }
+    if !tok.can_declare() { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not declare") }
     if partitions > 1024 { return deny(mut b, conn, corr, .Invalid, "at most 1024 partitions") }
     if b.topic_index.lookup(name) is .Some(i) {
         if topic_agrees(b.topic_specs[i], partitions, max_bytes, max_age_ms) { return accept(mut b, conn, corr) }
@@ -339,7 +396,7 @@ priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: 
 
 priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, topics: [str], mode: arteria.wire.Mode, retry: arteria.wire.Retry) needs { std.sys.Fs } {
     if !arteria.wire.is_name(name) { return deny(mut b, conn, corr, .Invalid, "invalid subscription name") }
-    if !tok.declare { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not declare") }
+    if !tok.can_declare() { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not declare") }
     if topics.is_empty() { return deny(mut b, conn, corr, .Invalid, "a subscription needs at least one topic") }
     for t in topics {
         if !arteria.wire.is_name(t) || b.topic_index.lookup(t).is_none() { return deny(mut b, conn, corr, .UnknownTopic, "no topic $t") }
@@ -445,10 +502,17 @@ priv fn sub_of_tag(b: Broker, tag: u64) -> Option<u64> {
     if i < b.subs.len() { .Some(i) } else { .None }
 }
 
+/// The subscription and consumer holding `tag`, when that consumer is on connection `conn`.
+priv fn holder_on(b: Broker, conn: u64, tag: u64) -> Option<(u64, u64)> {
+    let i = sub_of_tag(b, tag) ?? return .None
+    let c = b.subs[i].sub.holder(tag) ?? return .None
+    if consumer_conn(c) == conn { .Some((i, c)) } else { .None }
+}
+
 priv fn on_ack(mut b: Broker, conn: u64, corr: u32, tags: [u64]) {
     let unknown: u64 = 0
     for t in tags {
-        let done = if sub_of_tag(b, t) is .Some(i) { b.subs[i].sub.ack(t, conn) } else { false }
+        let done = if holder_on(b, conn, t) is .Some((i, c)) { b.subs[i].sub.ack(t, c) } else { false }
         if !done { unknown += 1 }
     }
     if unknown > 0 { return deny(mut b, conn, corr, .UnknownTag, "$unknown tags are not in flight on this connection") }
@@ -456,14 +520,65 @@ priv fn on_ack(mut b: Broker, conn: u64, corr: u32, tags: [u64]) {
 }
 
 priv fn on_nack(mut b: Broker, conn: u64, corr: u32, tag: u64, action: arteria.wire.Action, delay_ms: u32, reason: str, now_ms: u64) {
-    let done = if sub_of_tag(b, tag) is .Some(i) { b.subs[i].sub.nack(tag, conn, action, delay_ms, reason, now_ms) } else { false }
+    let done = if holder_on(b, conn, tag) is .Some((i, c)) { b.subs[i].sub.nack(tag, c, action, delay_ms, reason, now_ms) } else { false }
     if !done { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
     accept(mut b, conn, corr)
 }
 
 priv fn on_extend(mut b: Broker, conn: u64, corr: u32, tag: u64, lease_ms: u32, now_ms: u64) {
-    let done = if sub_of_tag(b, tag) is .Some(i) { b.subs[i].sub.extend(tag, conn, lease_ms, now_ms) } else { false }
+    let done = if holder_on(b, conn, tag) is .Some((i, c)) { b.subs[i].sub.extend(tag, c, lease_ms, now_ms) } else { false }
     if !done { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
+    accept(mut b, conn, corr)
+}
+
+// ---- peer consumers ----
+
+/// The subscription peer consumer `id` is attached to.
+priv fn sub_of_consumer(b: Broker, id: u64) -> Option<u64> {
+    for i in 0..b.subs.len() {
+        if b.subs[i].sub.has_consumer(id) { return .Some(i) }
+    }
+    .None
+}
+
+/// A peer link's id must fit in the bits `peer_consumer` gives it.
+priv fn peer_link_ok(mut b: Broker, conn: u64, corr: u32, tok: Token) -> bool {
+    if !tok.peer {
+        deny(mut b, conn, corr, .Protocol, "peer frames need a peer link")
+        return false
+    }
+    if conn >= 1 << 31 {
+        deny(mut b, conn, corr, .Internal, "connection id $conn is too large for a peer link")
+        return false
+    }
+    true
+}
+
+priv fn on_peer_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32, name: str, credit: u32) {
+    if !peer_link_ok(mut b, conn, corr, tok) { return }
+    let .Some(i) = b.sub_index.lookup(name) else { return deny(mut b, conn, corr, .UnknownSubscription, "no subscription $name") }
+    let id = peer_consumer(conn, cid)
+    if sub_of_consumer(b, id) is .Some(other) && other != i { return deny(mut b, conn, corr, .Invalid, "consumer $cid belongs to ${b.subs[other].spec.name}") }
+    if !b.subs[i].sub.set_credit(id, credit) { b.subs[i].sub.attach(id, credit) }
+    let _ = b.blocked.remove(id)
+    accept(mut b, conn, corr)
+}
+
+priv fn on_peer_credit(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32, credit: u32) {
+    if !peer_link_ok(mut b, conn, corr, tok) { return }
+    let id = peer_consumer(conn, cid)
+    let .Some(i) = sub_of_consumer(b, id) else { return deny(mut b, conn, corr, .UnknownSubscription, "no consumer $cid on this link") }
+    let _ = b.subs[i].sub.set_credit(id, credit)
+    let _ = b.blocked.remove(id)
+    accept(mut b, conn, corr)
+}
+
+priv fn on_peer_unsubscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32, now_ms: u64) {
+    if !peer_link_ok(mut b, conn, corr, tok) { return }
+    let id = peer_consumer(conn, cid)
+    let .Some(i) = sub_of_consumer(b, id) else { return deny(mut b, conn, corr, .UnknownSubscription, "no consumer $cid on this link") }
+    b.subs[i].sub.detach(id, now_ms)
+    let _ = b.blocked.remove(id)
     accept(mut b, conn, corr)
 }
 
@@ -482,32 +597,88 @@ pub fn Broker.handle(mut b: Broker, conn: u64, token: u64, f: arteria.wire.Frame
         .Ack(tags) => on_ack(mut b, conn, corr, tags),
         .Nack { tag, action, delay_ms, reason } => on_nack(mut b, conn, corr, tag, action, delay_ms, reason, now_ms),
         .Extend { tag, lease_ms } => on_extend(mut b, conn, corr, tag, lease_ms, now_ms),
+        .PeerSubscribe { consumer, subscription, credit } => on_peer_subscribe(mut b, conn, corr, tok, consumer, subscription, credit),
+        .PeerCredit { consumer, credit } => on_peer_credit(mut b, conn, corr, tok, consumer, credit),
+        .PeerUnsubscribe(consumer) => on_peer_unsubscribe(mut b, conn, corr, tok, consumer, now_ms),
         _ => deny(mut b, conn, corr, .Protocol, "unexpected frame"),
     }
 }
 
-/// Connection `conn` closed: what it held goes back as failed deliveries.
+/// Connection `conn` closed: what it held, and what every peer consumer on it held, goes back
+/// as failed deliveries.
 pub fn Broker.disconnect(mut b: Broker, conn: u64, now_ms: u64) {
     for e in mut b.subs {
-        e.sub.detach(conn, now_ms)
+        for c in e.sub.consumer_ids() {
+            if consumer_conn(c) == conn {
+                e.sub.detach(c, now_ms)
+                let _ = b.blocked.remove(c)
+            }
+        }
+    }
+    let _ = b.clients.remove(conn)
+}
+
+/// Records a newly accepted connection (before `HELLO`).
+pub fn Broker.client_opened(mut b: Broker, conn: u64, now_ms: u64) {
+    let _ = b.clients.remove(conn)
+    b.clients.insert(conn, ClientEntry { id: conn, since_ms: now_ms })
+}
+
+/// Records the authenticated name and token of a connection.
+pub fn Broker.client_ready(mut b: Broker, conn: u64, name: str, token: str) {
+    let .Some(e) = b.clients.remove(conn) else { return }
+    e.name = name.clone()
+    e.token = token.clone()
+    e.state = "ready"
+    b.clients.insert(conn, e)
+}
+
+/// Updates the protocol phase and unconfirmed count of an open connection.
+pub fn Broker.client_status(mut b: Broker, conn: u64, state: str, unconfirmed: u64) {
+    let .Some(e) = b.clients.remove(conn) else { return }
+    e.state = state.clone()
+    e.unconfirmed = unconfirmed
+    b.clients.insert(conn, e)
+}
+
+/// Appends one log entry to the bounded admin history.
+pub fn Broker.push_log(mut b: Broker, now_ms: u64, e: LogEvent, line: str) {
+    b.log_seq += 1
+    b.logs.push(LogEntry { seq: b.log_seq, ts_ms: now_ms, level: e.level.clone(), msg: e.msg.clone(), line: line.clone() })
+    if b.logs.len() > LOG_HISTORY {
+        let keep = LOG_HISTORY / 2
+        b.logs = b.logs.slice(b.logs.len() - keep, b.logs.len())
     }
 }
 
 // ---- settle ----
 
-/// Fsyncs written topics, then answers their publishes.
-priv fn commit(mut b: Broker) needs { std.sys.Fs } {
-    let failed = false
-    if b.cfg.sync == .Group {
-        for ti in b.dirty.items_view() {
-            let r: Result<(), arteria.store.Error> = try b.topics[ti].sync()
-            if r is .Err(e) {
-                failed = true
-                b.events.push(LogEvent { level: "error", msg: "fsync failed", fields: [("topic", b.topic_specs[ti].name.clone()), ("error", std.text.show(e))] })
-            }
+/// Fsyncs the topics in `b.dirty`, all at once. Returns the ones that failed.
+priv fn sync_dirty(mut b: Broker) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let which = b.dirty.items_view().to_vec()
+    let results = arteria.store.sync_topics(mut b.topics, which)
+    let failed: Vec<u64> = []
+    for k in 0..which.len() {
+        if results[k] is .Some(e) {
+            failed.push(which[k])
+            b.events.push(LogEvent { level: "error", msg: "fsync failed", fields: [("topic", b.topic_specs[which[k]].name.clone()), ("error", std.text.show(e))] })
         }
     }
-    b.dirty.clear()
+    failed
+}
+
+/// Answers the batch's publishes: under `sync = "group"` after fsyncing the topics they went
+/// to, under `"interval"` at once, leaving the fsync to `sync_due`.
+priv fn commit(mut b: Broker) needs { std.sys.Fs, std.tasks.Tasks } {
+    let failed = false
+    match b.cfg.sync {
+        .Group => {
+            failed = !sync_dirty(mut b).is_empty()
+            b.dirty.clear()
+        },
+        .Interval => {},
+        .Off => b.dirty.clear(),
+    }
     for p in std.mem.take(mut b.pending) {
         let released = p.outcomes.len()
         if failed {
@@ -560,13 +731,30 @@ priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
             match delivery(b, si, a) {
                 .Some(d) => {
                     b.subs[si].delivered += 1
-                    b.out.push(Out { conn: a.consumer, frame: .Some(arteria.wire.Frame { corr: 0, body: .Deliver(d) }) })
+                    let body: arteria.wire.Body = match peer_cid(a.consumer) {
+                        .Some(cid) => .PeerDeliver { consumer: cid, delivery: d },
+                        .None => .Deliver(d),
+                    }
+                    b.out.push(Out { conn: consumer_conn(a.consumer), frame: .Some(arteria.wire.Frame { corr: 0, body }) })
                 },
                 // Deleted by retention since the subscription saw it: nothing to deliver.
                 .None => {
                     let _ = b.subs[si].sub.ack(a.tag, a.consumer)
                 },
             }
+        }
+    }
+}
+
+/// Tells each peer link once about a consumer that has no window left while a message waits
+/// for it (`PEER_BLOCKED`), so its entry node can move credit there.
+priv fn report_blocked(mut b: Broker) {
+    for si in 0..b.subs.len() {
+        for c in b.subs[si].sub.consumer_ids() {
+            let .Some(cid) = peer_cid(c) else { continue }
+            if b.blocked.contains(c) || !b.subs[si].sub.starved(c) { continue }
+            let _ = b.blocked.insert(c)
+            b.out.push(Out { conn: consumer_conn(c), frame: .Some(arteria.wire.Frame { corr: 0, body: .PeerBlocked(cid) }) })
         }
     }
 }
@@ -621,23 +809,40 @@ priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
 }
 
 /// Journals each subscription's changes; syncs the journals at most every 200 ms, since a lost
-/// ack only means a redelivery.
-priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
+/// ack only means a redelivery, all at once like `commit`.
+priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
     let due = now_ms - std.num.min(now_ms, b.last_state_sync_ms) >= 200
     let problems: Vec<LogEvent> = []
+    let appended: Vec<bool> = []
     for e in mut b.subs {
         let changes = e.sub.take_changes()
-        let name = e.spec.name.clone()
-        try {
-            if !changes.is_empty() { e.state.append(changes)? }
-            if due && b.cfg.sync == .Group { e.state.sync()? }
-            if e.state.should_checkpoint() {
-                let snap = e.sub.snapshot()
-                e.state.checkpoint(snap)?
+        let put: Result<(), arteria.subs.StateError> = try e.state.append(changes)
+        if put is .Err(err) { problems.push(LogEvent { level: "error", msg: "state write failed", fields: [("subscription", e.spec.name.clone()), ("error", std.text.show(err))] }) }
+        appended.push(put.is_ok())
+    }
+    if due && b.cfg.sync != .Off {
+        let fds: Vec<i32> = []
+        let owners: Vec<u64> = []
+        for i in 0..b.subs.len() {
+            if appended[i] && b.subs[i].state.unsynced() is .Some(fd) {
+                fds.push(fd)
+                owners.push(i)
             }
-        } catch {
-            err => problems.push(LogEvent { level: "error", msg: "state write failed", fields: [("subscription", name), ("error", std.text.show(err))] }),
         }
+        let results = arteria.fsio.sync_all(fds)
+        for k in 0..results.len() {
+            let i = owners[k]
+            match results[k] {
+                .None => b.subs[i].state.mark_synced(),
+                .Some(err) => problems.push(LogEvent { level: "error", msg: "state write failed", fields: [("subscription", b.subs[i].spec.name.clone()), ("error", std.text.show(err))] }),
+            }
+        }
+    }
+    for i in 0..b.subs.len() {
+        if !appended[i] || !b.subs[i].state.should_checkpoint() { continue }
+        let snap = b.subs[i].sub.snapshot()
+        let put: Result<(), arteria.subs.StateError> = try b.subs[i].state.checkpoint(snap)
+        if put is .Err(err) { problems.push(LogEvent { level: "error", msg: "state write failed", fields: [("subscription", b.subs[i].spec.name.clone()), ("error", std.text.show(err))] }) }
     }
     for p in move problems {
         b.events.push(p)
@@ -696,7 +901,7 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
 
 /// Ends a poll batch: group commit and confirms, new records visible to subscriptions,
 /// deliveries, dead letters, journals and retention. Returns the frames to send.
-pub fn Broker.settle(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs } {
+pub fn Broker.settle(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, std.tasks.Tasks } {
     commit(mut b)
     for e in mut b.subs {
         for i in 0..e.sub.stream_count() {
@@ -705,10 +910,25 @@ pub fn Broker.settle(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs 
         }
     }
     deliver(mut b, now_ms)
+    report_blocked(mut b)
     bury(mut b, now_ms)
     journal(mut b, now_ms)
     retain(mut b, now_ms)
     std.mem.take(mut b.out)
+}
+
+/// Under `sync = "interval"`, fsyncs the topics written since the last fsync once
+/// `sync_interval_ms` has passed. The server calls it after sending what `settle` returned, so
+/// the fsync does not hold up those confirms. A topic that fails to sync is tried again next time.
+pub fn Broker.sync_due(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if b.cfg.sync != .Interval || b.dirty.is_empty() { return }
+    if now_ms - std.num.min(now_ms, b.last_log_sync_ms) < b.cfg.sync_interval_ms { return }
+    let failed = sync_dirty(mut b)
+    b.dirty.clear()
+    for t in failed {
+        let _ = b.dirty.insert(t)
+    }
+    b.last_log_sync_ms = now_ms
 }
 
 // ---- inspection ----

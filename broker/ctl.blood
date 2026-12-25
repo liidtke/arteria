@@ -3,6 +3,8 @@
 ///   arteria ctl [--admin ADDR:PORT] [--token TOKEN] COMMAND
 ///     status                         topics and subscriptions with lag, in flight, retrying, dead letters
 ///     topics | subscriptions         the same as JSON
+///     clients                        connected client sessions
+///     logs [--count N] [--level LEVEL] [--grep TEXT]
 ///     peek TOPIC [--partition N] [--from N] [--count N]
 ///     dlq SUBSCRIPTION [--count N]   pending dead letters
 ///     redrive SUBSCRIPTION [--offset N]
@@ -13,7 +15,7 @@
 /// `$ARTERIA_ADMIN_TOKEN`.
 namespace arteria
 
-pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT] [--token TOKEN] status | topics | subscriptions | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | snapshot"
+pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT] [--token TOKEN] status | topics | subscriptions | clients | logs [--count N] [--level LEVEL] [--grep TEXT] | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | snapshot"
 
 @derive(Eq, Show)
 pub struct CtlError {
@@ -96,6 +98,11 @@ pub fn ctl_request(a: CtlArgs) -> (str, str) fails { CtlError } {
     let c = a.command
     if c == "status" || c == "subscriptions" { return ("GET", "/api/subscriptions") }
     if c == "topics" { return ("GET", "/api/topics") }
+    if c == "clients" { return ("GET", "/api/clients") }
+    if c == "logs" {
+        let pairs: Vec<(str, Option<str>)> = [("count", option(a, "count")), ("level", option(a, "level")), ("grep", option(a, "grep"))]
+        return ("GET", "/api/logs${query(pairs)}")
+    }
     if c == "peek" {
         let pairs: Vec<(str, Option<str>)> = [("topic", .Some(arg(a, "topic")?)), ("partition", option(a, "partition")), ("from", option(a, "from")), ("count", option(a, "count"))]
         return ("GET", "/api/peek${query(pairs)}")
@@ -116,14 +123,20 @@ pub fn ctl_request(a: CtlArgs) -> (str, str) fails { CtlError } {
     fail ctl_err("unknown command ${c}\n$CTL_USAGE")
 }
 
+/// Where and how to reach the admin server.
+@derive(Eq, Show)
+pub struct AdminAuth {
+    pub admin: str,
+    pub token: str,
+}
+
 /// Status code and body of one HTTP exchange with the admin server.
-priv fn exchange(a: CtlArgs, method: str, target: str) -> (u16, str) needs { std.sys.Net } fails { CtlError } {
+pub fn admin_exchange(a: AdminAuth, method: str, target: str) -> (u16, str) needs { std.sys.Net } fails { CtlError } {
     let admin = a.admin
-    let token = a.token
     let addr = std.sys.SocketAddr.parse(admin) ?? fail ctl_err("--admin must be IP:PORT, not $admin")
     let fd = try { std.sys.Net.connect(addr, .None)? } catch { e => fail ctl_err("cannot reach the admin server at $admin: ${std.text.show(e.kind)}") }
     defer std.sys.Net.close_quiet(move fd)
-    let auth = if token.is_empty() { "" } else { "Authorization: Bearer $token\r\n" }
+    let auth = if a.token.is_empty() { "" } else { "Authorization: Bearer ${a.token}\r\n" }
     let req = "$method $target HTTP/1.1\r\nHost: $admin\r\n${auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
     let got = std.bytes.Bytes.new()
     let read: Result<(), std.sys.IoError> = try {
@@ -140,6 +153,10 @@ priv fn exchange(a: CtlArgs, method: str, target: str) -> (u16, str) needs { std
     let parts = status_line.split(" ")
     let status = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0
     (status.to_u16(), text[head_end + 4..].clone())
+}
+
+priv fn exchange(a: CtlArgs, method: str, target: str) -> (u16, str) needs { std.sys.Net } fails { CtlError } {
+    admin_exchange(AdminAuth { admin: a.admin.clone(), token: a.token.clone() }, method, target)?
 }
 
 priv fn pad(s: str, width: u64) -> str {
@@ -172,6 +189,14 @@ pub fn run_ctl(a: CtlArgs) -> str needs { std.sys.Net } fails { CtlError } {
         let subs = try { std.json.decode<Vec<SubscriptionInfo>>(body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
         let topics = try { std.json.decode<Vec<TopicInfo>>(topics_body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
         return status_table(topics, subs)
+    }
+    if a.command == "logs" {
+        let entries = try { std.json.decode<Vec<LogEntry>>(body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
+        let out = ""
+        for e in entries {
+            out.push("${e.line}\n")
+        }
+        return out
     }
     try { "${std.json.format_pretty(body.trim())?}\n" } catch { std.json.Bad { .. } => body }
 }

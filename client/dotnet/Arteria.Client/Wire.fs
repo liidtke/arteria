@@ -10,6 +10,10 @@ open System.Text
 [<Literal>]
 let Version = 1us
 
+/// `features` bit for a link between two cluster nodes; clients never set it.
+[<Literal>]
+let FeaturePeer = 1UL
+
 [<Literal>]
 let HeaderLen = 9
 
@@ -132,6 +136,12 @@ type Body =
   | Nack of tag: uint64 * action: Action * delayMs: uint32 * reason: string
   | Extend of tag: uint64 * leaseMs: uint32
   | Unsubscribe of subscription: string
+  // Peer links between cluster nodes only; clients never send or receive these.
+  | PeerSubscribe of consumer: uint32 * subscription: string * credit: uint32
+  | PeerCredit of consumer: uint32 * credit: uint32
+  | PeerUnsubscribe of consumer: uint32
+  | PeerDeliver of consumer: uint32 * delivery: Delivery
+  | PeerBlocked of consumer: uint32
 
 type Frame = { corr: uint32; body: Body }
 
@@ -155,6 +165,11 @@ let kind body =
   | Nack _ -> 0x34uy
   | Extend _ -> 0x35uy
   | Unsubscribe _ -> 0x36uy
+  | PeerSubscribe _ -> 0x40uy
+  | PeerCredit _ -> 0x41uy
+  | PeerUnsubscribe _ -> 0x42uy
+  | PeerDeliver _ -> 0x43uy
+  | PeerBlocked _ -> 0x44uy
 
 // ---- encoding ----
 
@@ -199,6 +214,19 @@ type private Writer(out: MemoryStream) =
     for h in hs do
       this.Str h.key
       this.Str h.value
+
+let private writeDelivery (w: Writer) (d: Delivery) =
+  w.U64 d.tag
+  w.Str d.subscription
+  w.Str d.topic
+  w.U16 d.partition
+  w.U64 d.offset
+  w.U16 d.attempt
+  w.U64 d.timestampMs
+  w.Id d.id
+  w.Str d.key
+  w.Headers d.headers
+  w.Bytes d.body
 
 let private writeBody (w: Writer) body =
   match body with
@@ -257,18 +285,7 @@ let private writeBody (w: Writer) body =
   | Credit(subscription, credit) ->
     w.Str subscription
     w.U32 credit
-  | Deliver d ->
-    w.U64 d.tag
-    w.Str d.subscription
-    w.Str d.topic
-    w.U16 d.partition
-    w.U64 d.offset
-    w.U16 d.attempt
-    w.U64 d.timestampMs
-    w.Id d.id
-    w.Str d.key
-    w.Headers d.headers
-    w.Bytes d.body
+  | Deliver d -> writeDelivery w d
   | Ack tags ->
     w.Count(List.length tags)
     tags |> List.iter w.U64
@@ -281,6 +298,18 @@ let private writeBody (w: Writer) body =
     w.U64 tag
     w.U32 leaseMs
   | Unsubscribe subscription -> w.Str subscription
+  | PeerSubscribe(consumer, subscription, credit) ->
+    w.U32 consumer
+    w.Str subscription
+    w.U32 credit
+  | PeerCredit(consumer, credit) ->
+    w.U32 consumer
+    w.U32 credit
+  | PeerUnsubscribe consumer
+  | PeerBlocked consumer -> w.U32 consumer
+  | PeerDeliver(consumer, d) ->
+    w.U32 consumer
+    writeDelivery w d
 
 /// The bytes of one frame, including its length field.
 let encode (frame: Frame) : byte[] =
@@ -379,6 +408,31 @@ let private enumByte<'T when 'T: enum<byte>> (what: string) (v: byte) : 'T =
   else
     raise (WireError(Code.Protocol, $"unknown {what} {v}"))
 
+let private readDelivery (r: Reader) =
+  let tag = r.U64()
+  let subscription = r.Str()
+  let topic = r.Str()
+  let partition = r.U16()
+  let offset = r.U64()
+  let attempt = r.U16()
+  let timestamp = r.U64()
+  let id = r.Id()
+  let key = r.Str()
+  let headers = r.Headers()
+  let body = r.Bytes()
+
+  { tag = tag
+    subscription = subscription
+    topic = topic
+    partition = partition
+    offset = offset
+    attempt = attempt
+    timestampMs = timestamp
+    id = id
+    key = key
+    headers = headers
+    body = body }
+
 let private readBody (k: byte) (r: Reader) =
   match k with
   | 0x01uy ->
@@ -462,31 +516,7 @@ let private readBody (k: byte) (r: Reader) =
   | 0x31uy ->
     let s = r.Str()
     Credit(s, r.U32())
-  | 0x32uy ->
-    let tag = r.U64()
-    let subscription = r.Str()
-    let topic = r.Str()
-    let partition = r.U16()
-    let offset = r.U64()
-    let attempt = r.U16()
-    let timestamp = r.U64()
-    let id = r.Id()
-    let key = r.Str()
-    let headers = r.Headers()
-    let body = r.Bytes()
-
-    Deliver
-      { tag = tag
-        subscription = subscription
-        topic = topic
-        partition = partition
-        offset = offset
-        attempt = attempt
-        timestampMs = timestamp
-        id = id
-        key = key
-        headers = headers
-        body = body }
+  | 0x32uy -> Deliver(readDelivery r)
   | 0x33uy -> Ack(r.List(fun () -> r.U64()))
   | 0x34uy ->
     let tag = r.U64()
@@ -498,6 +528,18 @@ let private readBody (k: byte) (r: Reader) =
     let tag = r.U64()
     Extend(tag, r.U32())
   | 0x36uy -> Unsubscribe(r.Str())
+  | 0x40uy ->
+    let consumer = r.U32()
+    let subscription = r.Str()
+    PeerSubscribe(consumer, subscription, r.U32())
+  | 0x41uy ->
+    let consumer = r.U32()
+    PeerCredit(consumer, r.U32())
+  | 0x42uy -> PeerUnsubscribe(r.U32())
+  | 0x43uy ->
+    let consumer = r.U32()
+    PeerDeliver(consumer, readDelivery r)
+  | 0x44uy -> PeerBlocked(r.U32())
   | k -> raise (WireError(Code.Protocol, $"unknown frame kind {k}"))
 
 /// Decodes one whole frame at `buf[offset..offset+length)`, as measured by frameLen.

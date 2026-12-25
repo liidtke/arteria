@@ -56,6 +56,11 @@ A request with `corr != 0` gets exactly one reply with the same `corr`: `OK`, `E
 | `0x34` | `NACK` | C -> B | `tag u64`, `action u8`, `delay_ms u32`, `reason str` |
 | `0x35` | `EXTEND` | C -> B | `tag u64`, `lease_ms u32` |
 | `0x36` | `UNSUBSCRIBE` | C -> B | `subscription str` |
+| `0x40` | `PEER_SUBSCRIBE` | C -> B | `consumer u32`, `subscription str`, `credit u32` (peer links only) |
+| `0x41` | `PEER_CREDIT` | C -> B | `consumer u32`, `credit u32` (replaces the window; peer links only) |
+| `0x42` | `PEER_UNSUBSCRIBE` | C -> B | `consumer u32` (peer links only) |
+| `0x43` | `PEER_DELIVER` | B -> C | `consumer u32`, `Delivery` (peer links only) |
+| `0x44` | `PEER_BLOCKED` | B -> C | `consumer u32` (peer links only) |
 
 In `DECLARE_TOPIC`, `partitions`, `max_bytes` and `max_age_ms` of `0` mean the broker default.
 
@@ -96,4 +101,19 @@ Delivery = tag u64, subscription str, topic str, partition u16, offset u64, atte
 
 ## Features
 
-`features` is a bit set; version 1 defines none, so both sides send `0`.
+`features` is a bit set. Clients send `0`.
+
+| Bit | Name | Meaning |
+| --- | --- | --- |
+| `0` (`0x1`) | `peer` | The connection is a peer link from another cluster node (`docs/cluster.md`). The broker accepts it only from a token with `peer = true` and answers `ERROR(Denied)` otherwise; its `WELCOME` sets the bit too. |
+
+Unknown bits are ignored.
+
+## Peer links
+
+A peer link is a connection whose `HELLO` set `peer`; the connecting node plays the client. It carries the client frames plus the `PEER_*` frames, which are a protocol error on any other connection.
+
+- A peer link holds many consumers. `consumer` is chosen by the connecting node and is unique on the link; a consumer belongs to the subscription named in its `PEER_SUBSCRIBE` until `PEER_UNSUBSCRIBE` or the link closes. Both release what it holds as failed deliveries, as `UNSUBSCRIBE` and a closed connection do.
+- `PEER_SUBSCRIBE` with a known `consumer` replaces its window, like `PEER_CREDIT`. A window of `0` is allowed.
+- Deliveries for a consumer come as `PEER_DELIVER`. Their tags are unique per link, so `ACK`, `NACK` and `EXTEND` work as on a client connection.
+- `PEER_BLOCKED` says the broker has a message ready for `consumer` and no window left to send it. It is sent once, and again only after a later `PEER_SUBSCRIBE` or `PEER_CREDIT` for that consumer.

@@ -14,9 +14,14 @@ backup_dir = ""
 # Where topics, subscription state and topology.json live.
 data_dir = "data"
 
-# "group": one fsync per poll batch before the confirms of that batch.
+# "interval": confirm once written, fsync every sync_interval_ms. A broker crash loses
+#   nothing; a machine crash (power loss, kernel panic) can lose what was confirmed in the
+#   last interval, as with RabbitMQ classic queues.
+# "group": one fsync per poll batch before the confirms of that batch, so a confirm survives
+#   a power loss. Slower: about 1 ms more per confirm and less throughput.
 # "off": no fsync, for tests and throwaway data only.
-sync = "group"
+sync = "interval"
+sync_interval_ms = 100       # used by sync = "interval"
 
 [limits]
 max_frame = 1114112          # bytes per frame after WELCOME (a 1 MiB body plus headers)
@@ -45,6 +50,13 @@ consume = ["works-app"]
 declare = true
 admin = false
 
+# An admin token for `arteria ctl` and `arteria tui` (the hash below is for "admin-secret":
+# replace it with `arteria hash-token`).
+# [[token]]
+# name = "admin"
+# sha256 = "16175223c8ddce5ace0493c948569c211b03c4c6bb3d3e484434999448cffe01"
+# admin = true
+
 # Topics and subscriptions can be declared here or by clients at run time.
 # [[topic]]
 # name = "PaymentConfirmed"
@@ -59,3 +71,29 @@ admin = false
 # min_ms = 1000
 # max_ms = 300000
 # lease_ms = 30000
+
+# Cluster (docs/cluster.md): several nodes acting as one broker. Leave it out for a single
+# node. Every node gets the same list; `node` names this one. Nodes talk to each other on
+# their client ports with a token that has `peer = true`; the plain token goes in
+# $ARTERIA_CLUSTER_TOKEN, never in this file. No TLS yet: keep nodes on a private network.
+# [cluster]
+# node = "a"
+# peer_heartbeat_ms = 1000     # pings on peer links; three missed beats mark a link down
+# forward_timeout_ms = 5000    # a peer slower than this to confirm has its link closed
+# peer_max_inflight = 8192     # unconfirmed messages per peer link
+#
+# [[cluster.nodes]]
+# id = "a"                     # stable: placement hashes the id, not the address
+# addr = "10.0.0.1:5680"
+# admin = "10.0.0.1:5681"      # for `arteria ctl`; optional
+#
+# [[cluster.nodes]]
+# id = "b"
+# addr = "10.0.0.2:5680"
+# admin = "10.0.0.2:5681"
+# drain = false                # true: no new partitions, keeps serving what it stores
+#
+# [[token]]
+# name = "cluster"
+# sha256 = "..."               # `arteria hash-token` of $ARTERIA_CLUSTER_TOKEN
+# peer = true                  # may publish, consume and declare anything

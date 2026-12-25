@@ -41,6 +41,11 @@ priv fn samples() -> Vec<Sample> {
         Sample { name: "nack", frame: Frame { corr: 10, body: .Nack { tag: 9, action: .Dead, delay_ms: 0, reason: "invalid document" } } },
         Sample { name: "extend", frame: Frame { corr: 11, body: .Extend { tag: 9, lease_ms: 60_000 } } },
         Sample { name: "unsubscribe", frame: Frame { corr: 12, body: .Unsubscribe("works-app") } },
+        Sample { name: "peer_subscribe", frame: Frame { corr: 13, body: .PeerSubscribe { consumer: 3, subscription: "works-app", credit: 0 } } },
+        Sample { name: "peer_credit", frame: Frame { corr: 14, body: .PeerCredit { consumer: 3, credit: 8 } } },
+        Sample { name: "peer_unsubscribe", frame: Frame { corr: 15, body: .PeerUnsubscribe(3) } },
+        Sample { name: "peer_deliver", frame: Frame { corr: 0, body: .PeerDeliver { consumer: 3, delivery: Delivery { tag: 9, subscription: "works-app", topic: "PaymentConfirmed", partition: 1, offset: 42, attempt: 1, timestamp_ms: 1_766_000_000_000, id: id1(), body: std.bytes.of_str("{}") } } } },
+        Sample { name: "peer_blocked", frame: Frame { corr: 0, body: .PeerBlocked(3) } },
     ]
 }
 
@@ -55,7 +60,7 @@ test "kinds are distinct" {
     for s in samples() {
         let _ = seen.insert(s.frame.body.kind())
     }
-    assert seen.len() == 18
+    assert seen.len() == 23
 }
 
 test "codes map to their wire values" {

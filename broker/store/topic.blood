@@ -6,6 +6,8 @@ pub struct Topic {
     priv logs: Vec<Log>,
     /// Round-robin position for messages without a key.
     priv rr: u64,
+    /// Place messages without a key by their id instead of round-robin (`place_by_id`).
+    priv by_id: bool,
 }
 
 /// Where `append` stored a message.
@@ -48,7 +50,7 @@ pub fn Topic.open(root: str, name: str, partitions: u16, opts: Options) -> Topic
         close_logs(move logs)
         fail e
     }
-    Topic { name: name.clone(), logs, rr: 0 }
+    Topic { name: name.clone(), logs, rr: 0, by_id: false }
 }
 
 pub fn Topic.close(move t: Topic) needs { std.sys.Fs } {
@@ -60,22 +62,40 @@ pub fn Topic.partitions(t: Topic) -> u16 {
     t.logs.len().to_u16()
 }
 
-/// The partition for `key`: a hash of the key, so one key always lands in one partition, or the
-/// next one round-robin when `key` is empty.
-pub fn Topic.partition_for(mut t: Topic, key: str) -> u64 {
+/// The partition for a message with `key` among `partitions`: a hash of the key, so one key
+/// always lands in one partition.
+pub fn key_partition(key: str, partitions: u64) -> u64 {
+    std.hash.xxh64(std.bytes.of_str(key), 0) % partitions
+}
+
+/// The partition for a message without a key in a cluster: a hash of its id, so a resend of
+/// the same id takes the same route as the first copy (`docs/cluster.md#32-publishing`).
+pub fn id_partition(id: arteria.wire.Id, partitions: u64) -> u64 {
+    let b = std.bytes.Bytes.with_capacity(16)
+    b.push_u64_be(id.hi)
+    b.push_u64_be(id.lo)
+    std.hash.xxh64(b, 0) % partitions
+}
+
+/// From now on, messages without a key go to `id_partition` instead of round-robin.
+pub fn Topic.place_by_id(mut t: Topic) {
+    t.by_id = true
+}
+
+/// The partition for a message with `key` and `id`: `key_partition`, or for an empty key the
+/// next one round-robin, or `id_partition` after `place_by_id`.
+pub fn Topic.partition_for(mut t: Topic, key: str, id: arteria.wire.Id) -> u64 {
     let n = t.logs.len()
-    if key.is_empty() {
-        let p = t.rr % n
-        t.rr += 1
-        p
-    } else {
-        std.hash.xxh64(std.bytes.of_str(key), 0) % n
-    }
+    if !key.is_empty() { return key_partition(key, n) }
+    if t.by_id { return id_partition(id, n) }
+    let p = t.rr % n
+    t.rr += 1
+    p
 }
 
 /// Appends `m` to its partition. Durable after the next `sync`.
 pub fn Topic.append(mut t: Topic, timestamp_ms: u64, m: arteria.wire.Message) -> Placed needs { std.sys.Fs } fails { Error } {
-    let p = t.partition_for(m.key)
+    let p = t.partition_for(m.key, m.id)
     let offset = t.logs[p].append(timestamp_ms, m.id, m.key, m.headers, m.body)?
     Placed { partition: p.to_u16(), offset }
 }
@@ -85,6 +105,34 @@ pub fn Topic.sync(mut t: Topic) needs { std.sys.Fs } fails { Error } {
     for i in 0..t.logs.len() {
         t.logs[i].sync()?
     }
+}
+
+/// `sync` on each topic in `which` (indexes into `topics`), with every partition flushed at once
+/// (`arteria.fsio.sync_all`). The results line up with `which`; a topic is durable when its
+/// result is `.None`. A partition that failed stays unsynced, so the next call flushes it again.
+pub fn sync_topics(mut topics: [Topic], which: [u64]) -> Vec<Option<Error>> needs { std.sys.Fs, std.tasks.Tasks } {
+    let fds: Vec<i32> = []
+    // Per descriptor: its position in `which` and its partition.
+    let owners: Vec<(u64, u64)> = []
+    for k in 0..which.len() {
+        let t = which[k]
+        for p in 0..topics[t].logs.len() {
+            if topics[t].logs[p].unsynced() is .Some(fd) {
+                fds.push(fd)
+                owners.push((k, p))
+            }
+        }
+    }
+    let results = arteria.fsio.sync_all(fds)
+    let errors: Vec<Option<Error>> = [.None for _ in which]
+    for i in 0..results.len() {
+        let (k, p) = owners[i]
+        match results[i] {
+            .None => topics[which[k]].logs[p].mark_synced(),
+            .Some(e) => if errors[k].is_none() { errors[k] = .Some(Error.of_io(e)) },
+        }
+    }
+    errors
 }
 
 pub fn Topic.read_from(t: Topic, partition: u16, from: u64, max_records: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {

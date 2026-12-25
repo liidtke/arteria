@@ -20,6 +20,16 @@ priv fn push_value(mut out: str, v: str) {
     out.push("\"")
 }
 
+/// One log entry kept in the admin log history.
+@derive(std.Json, Eq, Show)
+pub struct LogEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub level: str,
+    pub msg: str,
+    pub line: str,
+}
+
 /// One logfmt line, without the newline.
 pub fn logfmt(ts: str, e: LogEvent) -> str {
     let out = "ts=$ts level=${e.level} msg="
@@ -33,8 +43,12 @@ pub fn logfmt(ts: str, e: LogEvent) -> str {
     out
 }
 
+pub fn log_line(e: LogEvent) -> str needs { std.sys.Clock } {
+    logfmt(std.time.format_rfc3339(std.sys.Clock.wall()), e)
+}
+
 pub fn log_event(e: LogEvent) needs { std.sys.Stdio, std.sys.Clock } {
-    std.sys.Stdio.eprintln(logfmt(std.time.format_rfc3339(std.sys.Clock.wall()), e))
+    std.sys.Stdio.eprintln(log_line(e))
 }
 
 pub fn log_info(msg: str, fields: Vec<(str, str)>) needs { std.sys.Stdio, std.sys.Clock } {

@@ -21,6 +21,8 @@ pub struct Session {
     pub name: str = "",
     /// Index of its token in `Config.tokens`, set by `HELLO`.
     pub token: u64 = 0,
+    /// A peer link from another cluster node (`HELLO` with `FEATURE_PEER` and a peer token).
+    pub peer: bool = false,
     /// Published messages not confirmed yet. At `max_inflight` the session stops decoding.
     pub unconfirmed: u64 = 0,
     /// Received bytes not yet decoded.
@@ -66,9 +68,20 @@ priv fn refuse(mut s: Session, corr: u32, e: arteria.wire.Error) {
     s.phase = .Closing
 }
 
+/// Unconfirmed messages this connection may have: more on a peer link, which carries the
+/// publishes of many clients.
+pub fn Session.max_inflight(s: Session, cfg: Config) -> u32 {
+    if s.peer { cfg.cluster.peer_max_inflight } else { cfg.max_inflight }
+}
+
+/// The heartbeat this connection was promised in `WELCOME`.
+priv fn heartbeat_ms(s: Session, cfg: Config) -> u32 {
+    if s.peer { cfg.cluster.peer_heartbeat_ms } else { cfg.heartbeat_ms }
+}
+
 priv fn greet(mut s: Session, cfg: Config, corr: u32, move body: arteria.wire.Body) {
     match move body {
-        .Hello { version, name, token, .. } => {
+        .Hello { version, features, name, token } => {
             if version != arteria.wire.VERSION {
                 refuse(mut s, corr, arteria.wire.Error.new(.UnsupportedVersion, "broker speaks version ${arteria.wire.VERSION}"))
                 return
@@ -77,15 +90,21 @@ priv fn greet(mut s: Session, cfg: Config, corr: u32, move body: arteria.wire.Bo
                 refuse(mut s, corr, arteria.wire.Error.new(.Unauthorized, "unknown token"))
                 return
             }
+            let peer = features & arteria.wire.FEATURE_PEER != 0
+            if peer && !cfg.tokens[index].peer {
+                refuse(mut s, corr, arteria.wire.Error.new(.Denied, "token ${cfg.tokens[index].name} may not open a peer link"))
+                return
+            }
             s.name = name
             s.token = index
+            s.peer = peer
             s.phase = .Ready
             reply(mut s, corr, .Welcome {
                 version: arteria.wire.VERSION,
-                features: 0,
+                features: if peer { arteria.wire.FEATURE_PEER } else { 0 },
                 max_frame: cfg.max_frame,
-                max_inflight: cfg.max_inflight,
-                heartbeat_ms: cfg.heartbeat_ms,
+                max_inflight: s.max_inflight(cfg),
+                heartbeat_ms: if peer { cfg.cluster.peer_heartbeat_ms } else { cfg.heartbeat_ms },
             })
         },
         _ => refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "expected HELLO")),
@@ -110,9 +129,15 @@ priv fn answer(mut s: Session, move f: arteria.wire.Frame) -> Option<arteria.wir
             refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "HELLO after WELCOME"))
             return .None
         },
-        .Welcome { .. } | .Ok | .Error { .. } | .Confirm(_) | .Deliver(_) => {
+        .Welcome { .. } | .Ok | .Error { .. } | .Confirm(_) | .Deliver(_) | .PeerDeliver { .. } | .PeerBlocked(_) => {
             refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "frame only the broker sends"))
             return .None
+        },
+        .PeerSubscribe { .. } | .PeerCredit { .. } | .PeerUnsubscribe(_) => {
+            if !s.peer {
+                refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "peer frames need a peer link"))
+                return .None
+            }
         },
         .Publish(messages) => s.unconfirmed += messages.len(),
         _ => {},
@@ -128,7 +153,7 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.
     s.heard_ns = now_ns
     s.pinged_ns = 0
     loop {
-        if s.phase == .Closing || s.unconfirmed >= cfg.max_inflight.to_u64() { break }
+        if s.phase == .Closing || s.unconfirmed >= s.max_inflight(cfg).to_u64() { break }
         let limit = if s.phase == .Greeting { arteria.wire.MAX_PREAUTH_FRAME } else { cfg.max_frame }
         let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(s.inbox, limit)
         let n = match measured {
@@ -168,10 +193,11 @@ pub fn Session.tick(mut s: Session, cfg: Config, now_ns: u64) {
         },
         .Ready => {
             let idle = now_ns - s.heard_ns
-            if idle >= 3 * ms(cfg.heartbeat_ms) {
+            let beat = heartbeat_ms(s, cfg)
+            if idle >= 3 * ms(beat) {
                 reply(mut s, 0, .Close { code: arteria.wire.Code.Protocol.to_u16(), text: "heartbeat timeout" })
                 s.phase = .Closing
-            } else if idle >= ms(cfg.heartbeat_ms) && s.pinged_ns == 0 {
+            } else if idle >= ms(beat) && s.pinged_ns == 0 {
                 reply(mut s, 0, .Ping)
                 s.pinged_ns = now_ns
             }

@@ -430,3 +430,6 @@ FodyWeavers.xsd
 
 # Container build input
 deploy/arteria
+
+# Built by `blood build arteria.main`
+/arteria

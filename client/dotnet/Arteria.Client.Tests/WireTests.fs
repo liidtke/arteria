@@ -76,7 +76,28 @@ let samples: (string * Frame) list =
     "ack", { corr = 0u; body = Ack [ 9UL; 10UL; 11UL ] }
     "nack", { corr = 10u; body = Nack(9UL, Action.Dead, 0u, "invalid document") }
     "extend", { corr = 11u; body = Extend(9UL, 60_000u) }
-    "unsubscribe", { corr = 12u; body = Unsubscribe "works-app" } ]
+    "unsubscribe", { corr = 12u; body = Unsubscribe "works-app" }
+    "peer_subscribe", { corr = 13u; body = PeerSubscribe(3u, "works-app", 0u) }
+    "peer_credit", { corr = 14u; body = PeerCredit(3u, 8u) }
+    "peer_unsubscribe", { corr = 15u; body = PeerUnsubscribe 3u }
+    "peer_deliver",
+    { corr = 0u
+      body =
+        PeerDeliver(
+          3u,
+          { tag = 9UL
+            subscription = "works-app"
+            topic = "PaymentConfirmed"
+            partition = 1us
+            offset = 42UL
+            attempt = 1us
+            timestampMs = 1_766_000_000_000UL
+            id = id1
+            key = ""
+            headers = []
+            body = Encoding.UTF8.GetBytes "{}" }
+        ) }
+    "peer_blocked", { corr = 0u; body = PeerBlocked 3u } ]
 
 let private goldenDir =
   let rec up (dir: DirectoryInfo) =

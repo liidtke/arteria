@@ -22,6 +22,14 @@ pub enum Body {
     Nack { tag: u64, action: Action, delay_ms: u32, reason: str }
     Extend { tag: u64, lease_ms: u32 }
     Unsubscribe(str)
+    /// Peer links only (`docs/protocol.md#peer-links`): a consumer the entry node runs for one
+    /// of its clients, `consumer` unique on the link.
+    PeerSubscribe { consumer: u32, subscription: str, credit: u32 }
+    PeerCredit { consumer: u32, credit: u32 }
+    PeerUnsubscribe(u32)
+    PeerDeliver { consumer: u32, delivery: Delivery }
+    /// The owner has a message ready for `consumer` and no window left to send it.
+    PeerBlocked(u32)
 }
 
 @derive(Eq, Show)
@@ -50,6 +58,11 @@ pub fn Body.kind(b: Body) -> u8 {
         .Nack { .. } => 0x34,
         .Extend { .. } => 0x35,
         .Unsubscribe(_) => 0x36,
+        .PeerSubscribe { .. } => 0x40,
+        .PeerCredit { .. } => 0x41,
+        .PeerUnsubscribe(_) => 0x42,
+        .PeerDeliver { .. } => 0x43,
+        .PeerBlocked(_) => 0x44,
     }
 }
 
@@ -220,6 +233,20 @@ priv fn put_body(mut out: std.bytes.Bytes, b: Body) fails { Error } {
             out.push_u32_be(lease_ms)
         },
         .Unsubscribe(subscription) => put_str(mut out, subscription)?,
+        .PeerSubscribe { consumer, subscription, credit } => {
+            out.push_u32_be(consumer)
+            put_str(mut out, subscription)?
+            out.push_u32_be(credit)
+        },
+        .PeerCredit { consumer, credit } => {
+            out.push_u32_be(consumer)
+            out.push_u32_be(credit)
+        },
+        .PeerUnsubscribe(consumer) | .PeerBlocked(consumer) => out.push_u32_be(consumer),
+        .PeerDeliver { consumer, delivery } => {
+            out.push_u32_be(consumer)
+            put_delivery(mut out, delivery)?
+        },
     }
 }
 
@@ -462,6 +489,24 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
             .Extend { tag, lease_ms }
         },
         0x36 => .Unsubscribe(get_str(mut r)?),
+        0x40 => {
+            let consumer = get_u32(mut r)?
+            let subscription = get_str(mut r)?
+            let credit = get_u32(mut r)?
+            .PeerSubscribe { consumer, subscription, credit }
+        },
+        0x41 => {
+            let consumer = get_u32(mut r)?
+            let credit = get_u32(mut r)?
+            .PeerCredit { consumer, credit }
+        },
+        0x42 => .PeerUnsubscribe(get_u32(mut r)?),
+        0x43 => {
+            let consumer = get_u32(mut r)?
+            let delivery = get_delivery(mut r)?
+            .PeerDeliver { consumer, delivery }
+        },
+        0x44 => .PeerBlocked(get_u32(mut r)?),
         _ => fail Error.new(.Protocol, "unknown frame kind $kind"),
     }
 }

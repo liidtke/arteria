@@ -59,12 +59,20 @@ priv fn refusal(input: str) -> str {
 test "bad values are refused with the key named" {
     assert refusal("listen = \"nope\"").contains("listen")
     assert refusal("sync = \"sometimes\"").contains("sync")
+    assert refusal("sync_interval_ms = 0").contains("sync_interval_ms")
     assert refusal("[limits]\nmax_inflight = 0").contains("max_inflight")
     assert refusal("[limits]\nmax_inflight = \"x\"").contains("max_inflight")
     assert refusal("[[token]]\nname = \"a\"\nsha256 = \"abc\"").contains("sha256")
     assert refusal("[[topic]]\nname = \"..\"").contains("name")
     assert refusal("[[subscription]]\nname = \"s\"").contains("topics")
     assert refusal("x = ").contains("line 1")
+}
+
+test "sync interval is read" {
+    let cfg = Config.parse("sync = \"interval\"\nsync_interval_ms = 250")?
+    assert cfg.sync == .Interval && cfg.sync_interval_ms == 250
+    assert Config.parse("sync = \"interval\"")?.sync_interval_ms == 100
+    assert Config.parse("")?.sync == .Interval
 }
 
 test "globs match any run with a star" {
@@ -77,4 +85,53 @@ test "globs match any run with a star" {
     assert glob("exact", "exact")
     assert !glob("exact", "exactly")
     assert !glob("", "x")
+}
+
+priv const PEER_TOKEN: str = """
+    [[token]]
+    name = "cluster"
+    sha256 = "0000000000000000000000000000000000000000000000000000000000000000"
+    peer = true
+    """
+
+test "a cluster table is read" {
+    let text = """
+        [cluster]
+        node = "b"
+        peer_heartbeat_ms = 500
+        [[cluster.nodes]]
+        id = "a"
+        addr = "10.0.0.1:5680"
+        admin = "10.0.0.1:5681"
+        [[cluster.nodes]]
+        id = "b"
+        addr = "10.0.0.2:5680"
+        drain = true
+        """
+    let cfg = Config.parse("$text\n$PEER_TOKEN")?
+    assert cfg.clustered()
+    assert cfg.cluster.node == "b"
+    assert cfg.cluster.peer_heartbeat_ms == 500 && cfg.cluster.forward_timeout_ms == 5_000
+    assert cfg.cluster.nodes == [
+        ClusterNode { id: "a", addr: "10.0.0.1", port: 5680, admin: "10.0.0.1:5681" },
+        ClusterNode { id: "b", addr: "10.0.0.2", port: 5680, drain: true },
+    ]
+    assert !Config.parse("")?.clustered()
+}
+
+test "a peer token may do anything but admin" {
+    let cfg = Config.parse(PEER_TOKEN)?
+    let t = cfg.tokens[0]
+    assert t.peer && !t.admin
+    assert t.can_publish("Anything") && t.can_consume("any-sub") && t.can_declare()
+}
+
+test "a bad cluster table is refused" {
+    let one = "[cluster]\nnode = \"a\"\n[[cluster.nodes]]\nid = \"a\"\naddr = \"10.0.0.1:5680\"\n"
+    assert refusal(one).contains("peer = true")
+    assert refusal("$one$PEER_TOKEN") == ""
+    assert refusal("[cluster]\nnode = \"a\"\n$PEER_TOKEN").contains("at least one")
+    assert refusal("[cluster]\nnode = \"x\"\n[[cluster.nodes]]\nid = \"a\"\naddr = \"10.0.0.1:5680\"\n$PEER_TOKEN").contains("'x'")
+    assert refusal("$one[[cluster.nodes]]\nid = \"a\"\naddr = \"10.0.0.2:5680\"\n$PEER_TOKEN").contains("twice")
+    assert refusal("[cluster]\nnode = \"a\"\n[[cluster.nodes]]\nid = \"a\"\naddr = \"nope\"\n$PEER_TOKEN").contains("addr")
 }

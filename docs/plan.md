@@ -93,8 +93,8 @@ data/
 - Record: `len u32 | crc32c u32 | offset u64 | timestamp u64 | id [16] | key | headers | body` (layout in `broker/store/record.blood`). Segments roll at 64 MiB. Each file starts with a magic and a format version.
 - Index: a sparse offset-to-position index per segment (one mark per 4 KiB), kept in memory and rebuilt by scanning the segments at open. A persisted index file comes only if the restart target in 3.8 needs it.
 - **Sync policy** per broker (overridable per topic):
-  - `group` (default): batch fsyncs, one per poll batch or every 5 ms, then send the confirms for that batch.
-  - `interval`: fsync every N ms; confirms go out on write. A power loss can drop the last N ms.
+  - `group`: batch fsyncs, one per poll batch or every 5 ms, then send the confirms for that batch.
+  - `interval` (default): fsync every N ms; confirms go out on write. A power loss can drop the last N ms.
   - `none`: for tests and throwaway data.
 - **Recovery:** read the last segment of each partition and truncate at the first bad CRC; replay `state.log` over `state.snap`. In-flight deliveries come back as ready with their attempt count kept. Acks are synced lazily, so a crash can redeliver an acked message; that is still at-least-once.
 - **Retention:** a segment is deleted when every bound subscription has acked past it, or when it is older than the topic's `max_age` (default 7 days, reported in a `dropped_unacked` metric when it removes unacked messages).
@@ -112,10 +112,11 @@ data/
 
 ### 3.6 Operability
 
-- One binary: `arteria serve [arteria.toml]` (or `$ARTERIA_CONFIG`), `arteria ctl ...` (derived with `@derive(cli.Command)`).
+- One binary: `arteria serve [arteria.toml]` (or `$ARTERIA_CONFIG`), `arteria ctl ...`, `arteria tui [--admin ADDR:PORT] [--token TOKEN]`.
 - **Topology** is declared in two ways that merge: statically in `arteria.toml`, or by clients at startup with idempotent `DECLARE_TOPIC` / `DECLARE_SUBSCRIPTION` (replaces Wolverine `AutoProvision`). A declare that conflicts with the existing definition (different partition count, mode) fails instead of silently changing it.
-- **Admin HTTP** on its own port, bound to `127.0.0.1` by default (`pkg/http`): `/health`, `/ready` (disk watermark, recovery done), `/metrics` (Prometheus via `pkg/metrics`), `/api/topics`, `/api/subscriptions` (lag, in-flight, retrying, dead, consumers).
-- `ctl` covers: list topics and subscriptions, show lag, peek a topic or DLQ, redrive, purge, snapshot, rotate tokens.
+- **Admin HTTP** on its own port, bound to `127.0.0.1` by default: `/health`, `/ready` (disk watermark, recovery done) and `/metrics` (Prometheus) are open; `/api/topics`, `/api/subscriptions` (lag, in-flight, retrying, dead, consumers), `/api/clients` (open sessions and their subscriptions), `/api/logs` (bounded recent log history with count/level/grep filters), `/api/peek`, and POST `/api/redrive`, `/api/purge`, `/api/snapshot` need an admin token.
+- `ctl` covers: list topics and subscriptions, show lag, connected clients, recent logs, peek a topic or DLQ, redrive, purge, snapshot, rotate tokens.
+- `tui` is a client-side terminal dashboard over the admin API: Overview with published/delivered messages/s graphs, Topics and Queues with per-row sparklines and selected detail charts, Clients, Logs, and a virtual command line that runs `ctl` commands. Being client-side, it works over SSH or directly against a container's published admin port (details in `docs/admin.md`).
 - Structured logs (`pkg/log`), one line per connection open/close, auth failure, declare, dead-letter and recovery step.
 - Graceful shutdown on `SIGTERM`: stop accepting, stop delivering, wait for in-flight confirms up to a timeout, fsync, close.
 - `Containerfile` and a `podman run` line next to `some-mariadb` in the Works `AGENTS.md`.
@@ -198,6 +199,7 @@ arteria/
     subs/                        delivery state machine: leases, retry heap, DLQ, partition assignment
     admin.blood                  HTTP health, ready, metrics, API
     ctl.blood                    `arteria ctl`
+    tui.blood                    `arteria tui` terminal dashboard
   client/blood/                  Blood package `arteria.client`
   client/dotnet/
     Arteria.Client/              F# library (net10.0)
@@ -257,11 +259,12 @@ Status: done. `broker/core.blood` joins the store and the subscription state beh
 - A broker failure that does not stop it (a journal write, a retention pass) is printed to stderr; structured logs come in 6.6.
 
 Not done, moved to later phases:
-- The `interval` sync policy: `sync` is `group` or `off` for now.
 - The free-disk watermark: Blood's `std` has no `statvfs` yet, so only `max_bytes` refuses with `Full`.
 - Whole-broker tests on `std.sim.SimNet`: `broker/core_tests.blood` drives `Broker` directly (10 scenarios: confirm then deliver then ack, fanout and competing consumers, deduplication, permissions, declare conflicts and bad names, retry then dead letter, `corr` 0 publishes, disconnect and redelivery, restart, configured topology), and the live tests cover the socket loop.
 
 Measured on the development machine (release build, btrfs on NVMe, one client on loopback, 1 KiB messages): publishing one message per `PUBLISH` with two in flight confirms about 1,000 messages/s, because each batch waits for its own fsync; batches of 100 confirm 20,000 messages in 261 ms (about 76,000/s). Many publishers share one fsync per poll batch, so the single-message rate grows with concurrency; the F# client should batch (6.5).
+
+Added after phase 6: the files a batch wrote are fsynced at the same time on pool threads (`arteria.fsio.sync_all`), since concurrent `fdatasync` calls share one journal commit and device flush (on btrfs on NVMe: 2 files 2.1 ms in turn, 1.1 ms at once; 8 files 8.3 ms and 1.4 ms). The subscription journals sync the same way. The loop still waits for the flush. The `interval` sync policy came too: `sync = "interval"` confirms and delivers on write, then fsyncs the written topics every `sync_interval_ms` (default 100) after the replies are out. A machine crash can lose what was confirmed in the last interval and cut a log that consumers had already acked; on restart, subscription state at or past the new end of a log is dropped, so the records that take those offsets again are delivered (`Sub.restore`, crash test in `core_tests.blood`). The policy is per broker, not per topic yet. Benchmark: `bench/README.md`.
 
 ### 6.4 Blood client and `works.events`
 
@@ -305,17 +308,18 @@ Works integration (works commit "Switch integration events from RabbitMQ to Arte
 Status: done except benchmarks (written separately, `bench/`).
 
 - Logs: logfmt on stderr (`broker/log.blood`) for connections, refused clients, declares, dead letters, expiry, retention and state failures, snapshots and refused admin requests.
-- Admin HTTP on `admin_listen` (default `127.0.0.1:5681`, empty turns it off), served by the same poll loop: `/health`, `/ready`, `/metrics` open; `/api/topics`, `/api/subscriptions`, `/api/peek`, `POST /api/redrive`, `/api/purge`, `/api/snapshot` need a token with `admin = true`. It is a small GET/POST-only HTTP/1.1 handler with query parameters and no bodies, not `pkg/http`, so the broker keeps one thread and one loop. `/ready` is always ready once the broker listens, since recovery finishes before it does; the disk watermark it was meant to report is still missing (6.3).
+- Admin HTTP on `admin_listen` (default `127.0.0.1:5681`, empty turns it off), served by the same poll loop: `/health`, `/ready`, `/metrics` open; `/api/topics`, `/api/subscriptions`, `/api/clients`, `/api/logs`, `/api/peek`, `POST /api/redrive`, `/api/purge`, `/api/snapshot` need a token with `admin = true`. It is a small GET/POST-only HTTP/1.1 handler with query parameters and no bodies, not `pkg/http`, so the broker keeps one thread and one loop. `/ready` is always ready once the broker listens, since recovery finishes before it does; the disk watermark it was meant to report is still missing (6.3). The broker keeps a bounded in-memory ring of recent logfmt entries for `/api/logs` (2,000 lines, trimmed to half when full) and tracks open sessions for `/api/clients` (`greeting`, `ready`, `closing`, plus attached subscriptions).
 - Metrics: connections; per topic messages, bytes, published and expired; per subscription lag, in flight, retrying, consumers, delivered, dead-lettered and pending dead letters.
 - Dead letters: each subscription keeps a dead letter floor in `subs/<name>/dlq.floor`. Redrive copies pending dead letters (or one offset) to `$redrive.<name>`, which only that subscription reads, without the `x-` headers and with `x-original-topic` and `x-redriven-at`; purge moves the floor; retention deletes `$dlq` segments below it.
 - Snapshot: syncs every topic and journal, then copies `data_dir` to `backup_dir/arteria-<ms>` with each file fsynced. The loop does nothing else meanwhile, so the copy is consistent; a copy opens as a broker data directory.
-- `arteria ctl` (`broker/ctl.blood`): status table, topics, subscriptions, peek, dlq, redrive, purge, snapshot.
+- `arteria ctl` (`broker/ctl.blood`): status table, topics, subscriptions, clients, logs, peek, dlq, redrive, purge, snapshot.
+- `arteria tui` (`broker/tui.blood`): full-screen terminal dashboard over the admin HTTP API, client-side like `ctl`, so it runs over SSH or against a published container admin port. Overview with published/delivered messages/s graphs, Topics and Queues tables with per-row sparklines and selected detail charts, Connected clients, Logs, and a virtual command line running `ctl` commands. It samples the admin API once per second, keeps 90 seconds of rate history, and renders headless-testable panels in `broker/tui_tests.blood`; key bindings, views, API fields and container usage are documented in `docs/admin.md`.
 - Container: `deploy/Containerfile` copies the host-built binary into an openSUSE Tumbleweed image (the binary needs glibc 2.42 for `cfgetispeed`), runs as a system user with `/data` as a volume and stops on SIGTERM. Built and run once: health answered and the broker stopped cleanly with `podman stop`.
-- Tests: `broker/admin_tests.blood` (request parsing, open and protected routes, peek/redrive/purge with the floor surviving a restart, snapshot that reopens as a broker, logfmt, ctl argument mapping). Checked by hand against a running broker: `curl /metrics`, every `ctl` command, a refused token.
+- Tests: `broker/admin_tests.blood` (request parsing, open and protected routes, clients/logs endpoints and filters, peek/redrive/purge with the floor surviving a restart, snapshot that reopens as a broker, logfmt, ctl argument mapping) and `broker/tui_tests.blood` (arguments, rate sampling, console parsing, rendered views and graphs). Checked by hand against a running broker: `curl /metrics`, every `ctl` command, a refused token, and `arteria tui` driven in a pty (all tabs, console command execution, clean exit).
 
 ### Not in v1
 
-Replication or failover, native TLS (until `pkg/tls` is fit for production), scheduled or delayed publish, per-key concurrency inside `ordered` partitions, header-based filters, priorities, a web UI.
+Replication or failover (draft plan for after v1: `docs/cluster.md`), native TLS (until `pkg/tls` is fit for production), scheduled or delayed publish, per-key concurrency inside `ordered` partitions, header-based filters, priorities, a web UI.
 
 ## 7. Risks
 

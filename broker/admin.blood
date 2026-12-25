@@ -1,7 +1,8 @@
 /// The admin HTTP server's requests and answers, without sockets. One request per connection,
 /// no bodies: parameters go in the query string. `/health`, `/ready` and `/metrics` are open
 /// (the server listens on localhost by default); `/api/*` needs `Authorization: Bearer <token>`
-/// of a token with `admin = true`.
+/// of a token with `admin = true`. `/api/topics`, `/api/subscriptions`, `/api/clients`,
+/// `/api/logs`, `/api/peek`; POST `/api/redrive`, `/api/purge`, `/api/snapshot`.
 namespace arteria
 
 /// The largest request the admin server reads.
@@ -133,6 +134,14 @@ priv fn api(mut b: Broker, req: HttpRequest, now_ms: u64) -> HttpResponse needs 
     let route = "${req.method} ${req.path}"
     if route == "GET /api/topics" { return json(std.json.encode(b.topic_infos())) }
     if route == "GET /api/subscriptions" { return json(std.json.encode(b.subscription_infos())) }
+    if route == "GET /api/clients" { return json(std.json.encode(b.client_infos(now_ms))) }
+    if route == "GET /api/logs" {
+        let count = number(req, "count")? ?? number(req, "limit")? ?? 200
+        if count > 1000 { fail AdminError { status: 400, text: "count is at most 1000" } }
+        let level = param(req, "level") ?? ""
+        let grep = param(req, "grep") ?? param(req, "q") ?? ""
+        return json(std.json.encode(b.log_entries(count, level, grep)))
+    }
     if route == "GET /api/peek" {
         let topic = required(req, "topic")?
         let partition = number(req, "partition")? ?? 0

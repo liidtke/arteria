@@ -18,13 +18,21 @@ pub struct Token {
     pub declare: bool = false,
     /// Whether it may use the admin API (`/api/*`, `arteria ctl`).
     pub admin: bool = false,
+    /// A cluster node's token for peer links (`docs/cluster.md`): it may publish, consume and
+    /// declare anything, since the entry node already checked its client's token.
+    pub peer: bool = false,
 }
 
 /// How publishes become durable before `CONFIRM`.
 @derive(Copy, Eq, Show)
 pub enum SyncPolicy {
-    /// One fsync per poll batch, then the confirms for that batch.
+    /// One fsync per poll batch, then the confirms for that batch: a confirm survives a power
+    /// loss.
     Group
+    /// The default. Confirms once written to the page cache; written topics are fsynced every
+    /// `sync_interval_ms`. A machine crash (not a broker crash) can lose what was confirmed in
+    /// the last interval, as with RabbitMQ classic queues.
+    Interval
     /// No fsync: for tests and throwaway data.
     Off
 }
@@ -47,13 +55,42 @@ pub struct SubscriptionConfig {
     pub retry: arteria.wire.Retry = arteria.wire.Retry {},
 }
 
+/// One node of a cluster (`[[cluster.nodes]]`).
+@derive(Eq, Show)
+pub struct ClusterNode {
+    /// Stable id; placement hashes it, so a node can change address without moving partitions.
+    pub id: str,
+    /// Client port of the node, which peer links connect to.
+    pub addr: str,
+    pub port: u16,
+    /// Its admin HTTP `address:port` for `arteria ctl`, or empty.
+    pub admin: str = "",
+    /// A draining node takes no new partitions and keeps serving what it stores.
+    pub drain: bool = false,
+}
+
+/// `[cluster]`: this node's id and every node. No nodes means a single broker, as before.
+@derive(Eq, Show)
+pub struct ClusterConfig {
+    pub node: str = "",
+    pub nodes: Vec<ClusterNode> = [],
+    /// Pings on peer links; three missed beats mark the link down.
+    pub peer_heartbeat_ms: u32 = 1_000,
+    /// How long a peer may take to confirm a forwarded publish before its link is closed.
+    pub forward_timeout_ms: u32 = 5_000,
+    /// Unconfirmed messages a peer link may have.
+    pub peer_max_inflight: u32 = 8_192,
+}
+
 @derive(Eq, Show)
 pub struct Config {
     /// IPv4 address and port to listen on.
     pub addr: str = "127.0.0.1",
     pub port: u16 = DEFAULT_PORT,
     pub data_dir: str = "data",
-    pub sync: SyncPolicy = SyncPolicy.Group,
+    pub sync: SyncPolicy = SyncPolicy.Interval,
+    /// How often `sync = "interval"` fsyncs written topics.
+    pub sync_interval_ms: u64 = 100,
     /// IPv4 address and port of the admin HTTP server; empty `admin_addr` turns it off.
     pub admin_addr: str = "127.0.0.1",
     pub admin_port: u16 = 5681,
@@ -79,6 +116,12 @@ pub struct Config {
     pub segment_bytes: u64 = 67_108_864,
     pub topics: Vec<TopicConfig> = [],
     pub subscriptions: Vec<SubscriptionConfig> = [],
+    pub cluster: ClusterConfig = ClusterConfig {},
+}
+
+/// Whether this broker is a node of a cluster.
+pub fn Config.clustered(cfg: Config) -> bool {
+    !cfg.cluster.nodes.is_empty()
 }
 
 @derive(Eq, Show)
@@ -160,7 +203,7 @@ priv fn parse_token(t: toml.Value) -> Token fails { ConfigError } {
     let hex = string(t, "sha256", "")?
     let digest = std.enc.hex_decode_vec(hex) ?? fail bad("token $name: sha256 is not hex")
     if digest.len() != 32 { fail bad("token $name: sha256 must be 64 hex characters (arteria hash-token)") }
-    Token { name, digest, publish: strings(t, "publish")?, consume: strings(t, "consume")?, declare: t.get_bool("declare") ?? false, admin: t.get_bool("admin") ?? false }
+    Token { name, digest, publish: strings(t, "publish")?, consume: strings(t, "consume")?, declare: t.get_bool("declare") ?? false, admin: t.get_bool("admin") ?? false, peer: t.get_bool("peer") ?? false }
 }
 
 priv fn parse_mode(s: str, where: str) -> arteria.wire.Mode fails { ConfigError } {
@@ -191,6 +234,38 @@ priv fn address(text: str, key: str) -> (str, u16) fails { ConfigError } {
     (text[0..colon].clone(), port.to_u16())
 }
 
+priv fn parse_node(t: toml.Value) -> ClusterNode fails { ConfigError } {
+    let id = string(t, "id", "")?
+    if !arteria.wire.is_name(id) { fail bad("cluster node id '$id' must match [A-Za-z0-9_-][A-Za-z0-9._-]{0,199}") }
+    let (addr, port) = address(string(t, "addr", "")?, "cluster node $id addr")?
+    let admin = string(t, "admin", "")?
+    if !admin.is_empty() { let _ = address(admin, "cluster node $id admin")? }
+    ClusterNode { id, addr, port, admin, drain: t.get_bool("drain") ?? false }
+}
+
+priv fn parse_cluster(c: toml.Value, tokens: [Token]) -> ClusterConfig fails { ConfigError } {
+    let out = ClusterConfig {
+        node: string(c, "node", "")?,
+        peer_heartbeat_ms: int_in(c, "peer_heartbeat_ms", 100, 60_000, 1_000)?.to_u32(),
+        forward_timeout_ms: int_in(c, "forward_timeout_ms", 100, 600_000, 5_000)?.to_u32(),
+        peer_max_inflight: int_in(c, "peer_max_inflight", 1, 1_000_000, 8_192)?.to_u32(),
+    }
+    let ids: Set<str> = []
+    for t in tables(c, "nodes")? {
+        let n = parse_node(t)?
+        if !ids.insert(n.id.clone()) { fail bad("cluster node ${n.id} is listed twice") }
+        out.nodes.push(n)
+    }
+    if out.nodes.is_empty() { fail bad("[cluster] needs at least one [[cluster.nodes]]") }
+    if !ids.contains(out.node) { fail bad("cluster node '${out.node}' is not in [[cluster.nodes]]") }
+    let peers: u64 = 0
+    for t in tokens {
+        if t.peer { peers += 1 }
+    }
+    if peers == 0 { fail bad("[cluster] needs a [[token]] with peer = true") }
+    out
+}
+
 /// Parses `arteria.toml`. Unknown keys are not errors, so a newer file still loads.
 pub fn Config.parse(text: str) -> Config fails { ConfigError } {
     let doc = try { toml.parse(text)? } catch { toml.Error { line, col, msg, .. } => fail bad("line $line, column $col: $msg") }
@@ -208,8 +283,9 @@ pub fn Config.parse(text: str) -> Config fails { ConfigError } {
     }
     cfg.backup_dir = string(doc, "backup_dir", "")?
     cfg.data_dir = string(doc, "data_dir", "data")?
-    let sync = string(doc, "sync", "group")?
-    cfg.sync = if sync == "group" { .Group } else if sync == "off" { .Off } else { fail bad("sync must be group or off") }
+    let sync = string(doc, "sync", "interval")?
+    cfg.sync = if sync == "group" { .Group } else if sync == "interval" { .Interval } else if sync == "off" { .Off } else { fail bad("sync must be group, interval or off") }
+    cfg.sync_interval_ms = int_in(doc, "sync_interval_ms", 1, 60_000, 100)?
     if doc.get_table("limits") is .Some(l) {
         cfg.max_frame = int_in(l, "max_frame", 65536, 67_108_864, 1_114_112)?.to_u32()
         cfg.max_inflight = int_in(l, "max_inflight", 1, 1_000_000, 256)?.to_u32()
@@ -238,6 +314,9 @@ pub fn Config.parse(text: str) -> Config fails { ConfigError } {
     }
     for t in tables(doc, "subscription")? {
         cfg.subscriptions.push(parse_subscription(t)?)
+    }
+    if doc.get_table("cluster") is .Some(c) {
+        cfg.cluster = parse_cluster(c, cfg.tokens)?
     }
     cfg
 }
@@ -282,9 +361,13 @@ priv fn any_glob(patterns: [str], name: str) -> bool {
 }
 
 pub fn Token.can_publish(t: Token, topic: str) -> bool {
-    any_glob(t.publish, topic)
+    t.peer || any_glob(t.publish, topic)
 }
 
 pub fn Token.can_consume(t: Token, subscription: str) -> bool {
-    any_glob(t.consume, subscription)
+    t.peer || any_glob(t.consume, subscription)
+}
+
+pub fn Token.can_declare(t: Token) -> bool {
+    t.peer || t.declare
 }

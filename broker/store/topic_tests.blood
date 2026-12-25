@@ -24,6 +24,23 @@ test "one key always lands in one partition; no key spreads round-robin" {
     }
 }
 
+test "in a cluster a message without a key goes where its id hashes" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = Topic.open("/data", "PaymentConfirmed", 4, Options {})?
+        t.place_by_id()
+        let seen: Set<u16> = []
+        for i in 0..32 {
+            let p = t.append(0, msg("", i))?.partition
+            assert p.to_u64() == id_partition(arteria.wire.Id { hi: 0, lo: i }, 4)
+            assert t.append(0, msg("", i))?.partition == p
+            let _ = seen.insert(p)
+        }
+        assert seen.len() == 4
+        assert t.append(0, msg("org-2", 99))?.partition.to_u64() == key_partition("org-2", 4)
+        t.close()
+    }
+}
+
 test "a topic reopens with its partition count and refuses another" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let t = Topic.open("/data", "UserCreated", 3, Options {})?
@@ -53,4 +70,107 @@ test "topic names are safe directory names" {
     assert !is_topic_name("$$..")
     assert !is_topic_name("a/b")
     assert !is_topic_name("$$")
+}
+
+/// Appends to two topics of two partitions at random, flushes a random set of them together
+/// with `sync_topics`, crashes the disk at random, and checks that every record of a flushed
+/// topic survived.
+priv fn crash_topics(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { Error } {
+    std.sim.TapeCtrl.seed(seed)
+    let root = "/data/crash$seed"
+    let names: Vec<str> = ["A", "B"]
+    let topics: Vec<Topic> = []
+    for n in names {
+        topics.push(Topic.open(root, n, 2, Options {})?)
+    }
+    // Per topic and partition: records appended, and records a flush covered.
+    let appended: Vec<u64> = [0 for _ in 0..4]
+    let synced: Vec<u64> = [0 for _ in 0..4]
+    let crashes: u64 = 0
+    for _ in 0..40 {
+        match std.sim.TapeCtrl.pick(8) {
+            0 => {
+                let which: Vec<u64> = []
+                for t in 0..2 {
+                    if std.sim.TapeCtrl.pick(2) == 0 { which.push(t) }
+                }
+                let results = sync_topics(mut topics, which)
+                for k in 0..which.len() {
+                    assert results[k].is_none()
+                    for p in 0..2 {
+                        synced[which[k] * 2 + p] = appended[which[k] * 2 + p]
+                    }
+                }
+            },
+            1 => {
+                std.sim.Env.disk_crash()
+                crashes += 1
+                // The crash dropped every descriptor; the old handles are gone with them.
+                let _ = std.mem.take(mut topics)
+                for t in 0..2 {
+                    topics.push(Topic.open(root, names[t], 2, Options {})?)
+                    for p in 0..2 {
+                        let i = t * 2 + p
+                        let n = topics[t].next_offset(p.to_u16())
+                        assert n >= synced[i] && n <= appended[i]
+                        appended[i] = n
+                        synced[i] = std.num.min(synced[i], n)
+                    }
+                }
+            },
+            _ => {
+                let t = std.sim.TapeCtrl.pick(2)
+                let at = topics[t].append(0, msg("", appended[t * 2] + appended[t * 2 + 1]))?
+                appended[t * 2 + at.partition.to_u64()] += 1
+            },
+        }
+    }
+    for t in move topics {
+        t.close()
+    }
+    crashes
+}
+
+/// Crashes over seeds `from` to `to`. Each seed's flushes run on VM fibers, which take enough memory that one
+/// test holds only a few seeds.
+priv fn crash_seeds(from: u64, to: u64) -> u64 fails { Error } {
+    let crashes: u64 = 0
+    for seed in from..to {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+            crashes += crash_topics(seed)?
+        }
+    }
+    crashes
+}
+
+test "topics flushed together keep every record after a crash" {
+    assert crash_seeds(0, 4)? > 5
+}
+
+test "topics flushed together keep every record after a crash, more seeds" {
+    assert crash_seeds(4, 8)? > 5
+}
+
+test "sync_topics flushes on pool threads on the real file system" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let tmp = std.r#test.TempDir.with_prefix("arteria-topics")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let topics: Vec<Topic> = []
+        for n in ["A", "B", "C", "D"] {
+            topics.push(Topic.open(tmp.path(), n, 2, Options {})?)
+        }
+        for i in 0..40 {
+            let _ = topics[i % 4].append(0, msg("", i))?
+        }
+        let which: Vec<u64> = [0, 1, 2, 3]
+        let results = sync_topics(mut topics, which)
+        assert results.len() == 4 && results.filter { r => r.is_some() }.is_empty()
+        assert sync_topics(mut topics, which).filter { r => r.is_some() }.is_empty()
+        for t in move topics {
+            t.close()
+        }
+        let again = Topic.open(tmp.path(), "C", 2, Options {})?
+        assert again.next_offset(0) + again.next_offset(1) == 10
+        again.close()
+    }
 }

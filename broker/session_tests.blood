@@ -176,3 +176,62 @@ test "tokens are matched by their digest" {
     assert cfg().accepts("Secret") == .None
     assert std.enc.hex_str(token_digest("secret")) == "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
 }
+
+/// `cfg` plus a peer token `p` in a cluster with its own limits.
+priv fn peer_session_cfg() -> Config {
+    let c = cfg()
+    c.tokens.push(Token { name: "cluster", digest: token_digest("p").to_vec(), peer: true })
+    c.cluster = ClusterConfig { node: "a", nodes: [ClusterNode { id: "a", addr: "127.0.0.1", port: 5680 }], peer_heartbeat_ms: 1_000, peer_max_inflight: 4 }
+    c
+}
+
+priv fn peer_hello(token: str) -> arteria.wire.Body {
+    .Hello { version: arteria.wire.VERSION, features: arteria.wire.FEATURE_PEER, name: "node:b", token: token.clone() }
+}
+
+test "a peer link needs a peer token and gets the peer limits" {
+    let s = Session.new(1, 0)
+    push(mut s, 1, peer_hello("p"))?
+    let _ = s.receive(peer_session_cfg(), 0)
+    let got = drain(mut s)?
+    assert got[0].body == arteria.wire.Body.Welcome { version: 1, features: arteria.wire.FEATURE_PEER, max_frame: 1_114_112, max_inflight: 4, heartbeat_ms: 1_000 }
+    assert s.peer && s.phase == .Ready
+    let plain = Session.new(2, 0)
+    push(mut plain, 1, peer_hello("secret"))?
+    let _ = plain.receive(peer_session_cfg(), 0)
+    assert error_code(drain(mut plain)?[0]) == .Some(.Denied)
+    assert plain.phase == .Closing
+    // A peer token without the bit is an ordinary client.
+    let quiet = Session.new(3, 0)
+    push(mut quiet, 1, hello("p"))?
+    let _ = quiet.receive(peer_session_cfg(), 0)
+    assert !quiet.peer
+}
+
+test "peer frames are refused on a client connection and passed on a peer link" {
+    let c = Session.new(1, 0)
+    push(mut c, 1, hello("secret"))?
+    push(mut c, 2, .PeerCredit { consumer: 1, credit: 1 })?
+    let reqs = c.receive(peer_session_cfg(), 0)
+    assert reqs.is_empty()
+    let got = drain(mut c)?
+    assert error_code(got[1]) == .Some(.Protocol) && c.phase == .Closing
+    let p = Session.new(2, 0)
+    push(mut p, 1, peer_hello("p"))?
+    push(mut p, 2, .PeerCredit { consumer: 1, credit: 1 })?
+    push(mut p, 3, .PeerBlocked(1))?
+    let passed = p.receive(peer_session_cfg(), 0)
+    assert passed.len() == 1 && passed[0].corr == 2
+    assert error_code(drain(mut p)?[1]) == .Some(.Protocol)
+}
+
+test "a peer link pings on the peer heartbeat" {
+    let s = Session.new(1, 0)
+    push(mut s, 1, peer_hello("p"))?
+    let _ = s.receive(peer_session_cfg(), 0)
+    let _ = drain(mut s)?
+    s.tick(peer_session_cfg(), 1_000_000_000)
+    assert drain(mut s)?[0].body == arteria.wire.Body.Ping
+    s.tick(peer_session_cfg(), 3_000_000_000)
+    assert s.phase == .Closing
+}
