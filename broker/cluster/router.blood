@@ -209,19 +209,19 @@ pub fn Router.take_events(mut r: Router) -> Vec<arteria.LogEvent> {
     std.mem.take(mut r.events)
 }
 
-pub fn Router.is_up(r: Router, node: u64) -> bool {
+priv fn link_is_up(r: Router, node: u64) -> bool {
     r.up.get_cloned(node) ?? false
 }
 
-pub fn Router.forwarded(r: Router, node: u64) -> u64 {
+priv fn count_forwarded(r: Router, node: u64) -> u64 {
     r.forwarded.get_cloned(node) ?? 0
 }
 
-pub fn Router.fallbacks(r: Router, node: u64) -> u64 {
+priv fn count_fallbacks(r: Router, node: u64) -> u64 {
     r.fallbacks.get_cloned(node) ?? 0
 }
 
-pub fn Router.conflicts(r: Router) -> u64 {
+priv fn count_conflicts(r: Router) -> u64 {
     r.conflicts
 }
 
@@ -818,7 +818,6 @@ pub fn Router.link_down(mut r: Router, b: arteria.Broker, node: u64, now_ms: u64
     if node >= r.up.len() || node == r.me || !r.up[node] { return }
     r.up[node] = false
     let name = node_name(r, node)
-    log(mut r, "warn", "peer link down", [("node", name.clone())])
     let parts: Vec<(u64, Vec<u64>)> = []
     for k in r.calls.keys_view().to_vec() {
         if k >> 32 != node { continue }

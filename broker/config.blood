@@ -80,6 +80,9 @@ pub struct ClusterConfig {
     pub forward_timeout_ms: u32 = 5_000,
     /// Unconfirmed messages a peer link may have.
     pub peer_max_inflight: u32 = 8_192,
+    /// The plain cluster token this node sends to its peers: from `$ARTERIA_CLUSTER_TOKEN`,
+    /// never from the file.
+    pub secret: str = "",
 }
 
 @derive(Eq, Show)

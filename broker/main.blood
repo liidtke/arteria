@@ -10,7 +10,7 @@ priv fn config_path(args: [str]) -> str needs { std.sys.Env } {
     std.sys.Env.var("ARTERIA_CONFIG") ?? "arteria.toml"
 }
 
-priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.tasks.Tasks } {
+priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.tasks.Tasks } {
     let loaded: Result<Config, ConfigError> = try Config.load(path)
     let cfg = match move loaded {
         .Ok(c) => move c,
@@ -21,6 +21,18 @@ priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.
     }
     if cfg.tokens.is_empty() {
         std.sys.Stdio.eprintln("arteria: $path has no [[token]]; every client will be refused")
+    }
+    if cfg.clustered() {
+        let .Some(secret) = cluster_token else {
+            std.sys.Stdio.eprintln("arteria: $path has [cluster]; set ARTERIA_CLUSTER_TOKEN to the token of its peer = true [[token]]")
+            return 2
+        }
+        let peer = if cfg.accepts(secret) is .Some(i) { cfg.tokens[i].peer } else { false }
+        if !peer {
+            std.sys.Stdio.eprintln("arteria: ARTERIA_CLUSTER_TOKEN does not match a [[token]] with peer = true in $path")
+            return 2
+        }
+        cfg.cluster.secret = secret.clone()
     }
     let failed = try {
         serve(cfg)?
@@ -41,7 +53,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
     let args = std.os.args()
     if args.is_empty() || args[0] == "serve" {
         // Pool threads flush the files of one batch at once (`arteria.fsio.sync_all`).
-        return provide { std.tasks.PoolTasks } { run_serve(config_path(args)) }
+        let path = config_path(args)
+        let cluster_token = std.sys.Env.var("ARTERIA_CLUSTER_TOKEN")
+        return provide { std.tasks.PoolTasks } { run_serve(path, cluster_token) }
     }
     if args[0] == "hash-token" && args.len() == 2 {
         let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("${std.enc.hex_str(token_digest(args[1]))}\n"))

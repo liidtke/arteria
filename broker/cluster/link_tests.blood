@@ -1,0 +1,77 @@
+namespace arteria.cluster
+
+priv fn feed(mut l: Link, move body: arteria.wire.Body, corr: u32) fails { arteria.wire.Error } {
+    arteria.wire.encode(arteria.wire.Frame { corr, body }, mut l.inbox)?
+}
+
+priv fn sent(mut l: Link) -> Vec<arteria.wire.Frame> fails { arteria.wire.Error } {
+    let out: Vec<arteria.wire.Frame> = []
+    loop {
+        let .Some(n) = arteria.wire.frame_len(l.outbox, std.u32.MAX)? else { break }
+        out.push(arteria.wire.decode(l.outbox.view_of()[..n])?)
+        l.outbox.consume(n)
+        continue
+    }
+    out
+}
+
+priv fn welcome(features: u64) -> arteria.wire.Body {
+    .Welcome { version: 1, features, max_frame: 1_114_112, max_inflight: 8192, heartbeat_ms: 1000 }
+}
+
+test "a link says HELLO with the peer bit and opens on WELCOME" {
+    let l = Link.new(2)
+    l.opened(7, true, "a", "secret", 0)
+    let hello = sent(mut l)?
+    assert hello[0].body == arteria.wire.Body.Hello { version: 1, features: arteria.wire.FEATURE_PEER, name: "node:a", token: "secret" }
+    assert l.phase == .Greeting
+    feed(mut l, welcome(arteria.wire.FEATURE_PEER), 1)?
+    feed(mut l, .PeerBlocked(3), 0)?
+    let got = l.receive(1_114_112, 10)
+    assert got.opened && got.failure.is_empty()
+    assert l.phase == .Up
+    assert got.frames.len() == 1 && got.frames[0].body == arteria.wire.Body.PeerBlocked(3)
+}
+
+test "a link refuses a node that does not take peers or refuses the token" {
+    let l = Link.new(1)
+    l.opened(7, true, "a", "secret", 0)
+    feed(mut l, welcome(0), 1)?
+    assert l.receive(1_114_112, 0).failure.contains("peer")
+    let m = Link.new(1)
+    m.opened(8, true, "a", "wrong", 0)
+    feed(mut m, .Error { code: .Denied, text: "no" }, 1)?
+    assert m.receive(1_114_112, 0).failure.contains("refused")
+}
+
+test "a link answers pings, pings when idle and fails after three silent beats" {
+    let l = Link.new(1)
+    l.opened(7, true, "a", "s", 0)
+    feed(mut l, welcome(arteria.wire.FEATURE_PEER), 1)?
+    let _ = l.receive(1_114_112, 0)
+    let _ = sent(mut l)?
+    feed(mut l, .Ping, 0)?
+    let got = l.receive(1_114_112, 0)
+    assert got.frames.is_empty()
+    assert sent(mut l)?[0].body == arteria.wire.Body.Pong
+    assert l.tick(1000, 5000, 999_000_000) == ""
+    assert sent(mut l)?.is_empty()
+    assert l.tick(1000, 5000, 1_000_000_000) == ""
+    assert sent(mut l)?[0].body == arteria.wire.Body.Ping
+    assert l.tick(1000, 5000, 3_000_000_000) == "heartbeat timeout"
+}
+
+test "a handshake has a deadline and a reset backs off" {
+    let l = Link.new(1)
+    l.opened(7, false, "a", "s", 0)
+    assert l.phase == .Connecting && sent(mut l)?.is_empty()
+    assert l.tick(1000, 5000, 4_000_000_000) == ""
+    assert l.tick(1000, 5000, 5_000_000_000) == "no handshake in time"
+    l.reset(5_000_000_000)
+    assert l.phase == .Down && l.fd == -1
+    assert l.retry_ns == 5_100_000_000 && l.backoff_ms == 200
+    for _ in 0..10 {
+        l.reset(0)
+    }
+    assert l.backoff_ms == LINK_BACKOFF_MAX_MS
+}

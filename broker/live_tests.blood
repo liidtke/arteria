@@ -82,3 +82,57 @@ test "live: publish, deliver and ack through a running broker" {
         assert found
     }
 }
+
+priv fn hello_live(fd: std.os.Fd, token: str, mut buf: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError, arteria.wire.Error } {
+    send_frame(fd, 1, .Hello { version: arteria.wire.VERSION, features: 0, name: "live-test", token: token.clone() })?
+    let _ = read_frame(fd, mut buf)?
+}
+
+/// Publishes through the first node of a running cluster and consumes through the last
+/// (`ARTERIA_TEST_CLUSTER=host:port,host:port,...`): every message arrives, wherever its
+/// partition lives.
+test "live: a cluster delivers on one node what another node took" {
+    provide { std.sys.Host } {
+        let configured = std.sys.Env.var("ARTERIA_TEST_CLUSTER")
+        let .Some(list) = configured else {
+            assert configured.is_none()
+            return
+        }
+        let nodes = list.split(",")
+        let token = std.sys.Env.var("ARTERIA_TEST_TOKEN") ?? "secret"
+        let pbuf = std.bytes.Bytes.new()
+        let p = std.sys.Net.connect(std.sys.SocketAddr.parse(nodes[0])?, .None)?
+        defer std.sys.Net.close_quiet(move p)
+        hello_live(p, token, mut pbuf)?
+        send_frame(p, 2, .DeclareTopic { name: "LiveCluster", partitions: 6, max_bytes: 0, max_age_ms: 0 })?
+        assert read_frame(p, mut pbuf)?.body == arteria.wire.Body.Ok
+        let topics: Vec<str> = ["LiveCluster"]
+        send_frame(p, 3, .DeclareSubscription { name: "live-cluster", topics, mode: .Shared, retry: arteria.wire.Retry {} })?
+        assert read_frame(p, mut pbuf)?.body == arteria.wire.Body.Ok
+        let run = std.time.wall_ns().to_u64()
+        let ms: Vec<arteria.wire.Message> = [arteria.wire.Message { topic: "LiveCluster", id: arteria.wire.Id { hi: run, lo: k }, body: std.bytes.of_str("m$k") } for k in 0..60]
+        send_frame(p, 4, .Publish(ms))?
+        let confirm = read_frame(p, mut pbuf)?
+        let .Confirm(outcomes) = confirm.body else { fail arteria.wire.Error.new(.Protocol, "no confirm") }
+        assert outcomes.len() == 60
+        for o in outcomes {
+            assert o.code == 0
+        }
+        let cbuf = std.bytes.Bytes.new()
+        let c = std.sys.Net.connect(std.sys.SocketAddr.parse(nodes[nodes.len() - 1])?, .None)?
+        defer std.sys.Net.close_quiet(move c)
+        hello_live(c, token, mut cbuf)?
+        send_frame(c, 5, .Subscribe { subscription: "live-cluster", credit: 8 })?
+        assert read_frame(c, mut cbuf)?.body == arteria.wire.Body.Ok
+        let seen: Set<u64> = []
+        loop (n: u64 = 0) {
+            if seen.len() == 60 || n > 10_000 { break }
+            let f = read_frame(c, mut cbuf)?
+            let .Deliver(d) = f.body else { continue(n + 1) }
+            send_frame(c, 0, .Ack([d.tag]))?
+            if d.id.hi == run { let _ = seen.insert(d.id.lo) }
+            continue(n + 1)
+        }
+        assert seen.len() == 60
+    }
+}

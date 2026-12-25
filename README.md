@@ -41,6 +41,34 @@ blood build arteria.main -o arteria
 
 `deploy/arteria.toml` lists every setting with its default. Without a `[[token]]`, every client is refused. There is no TLS yet; listen on localhost or a private network. SIGTERM or SIGINT stops the broker cleanly.
 
+## Cluster
+
+Several nodes can act as one broker ([`docs/cluster.md`](docs/cluster.md)). Each node owns the partitions that rendezvous hashing gives it; the node a client is connected to forwards publishes to their owner, or to the next node when the owner is unreachable, and runs the client's consumers on every node. Nodes share no state but topology, so the cluster keeps serving with any number of nodes down; messages stored on a down node wait for it.
+
+Give every node the same `[cluster]` list and a `[[token]]` with `peer = true`, set `node` to its own id, and start each with the plain peer token in `ARTERIA_CLUSTER_TOKEN`:
+
+```toml
+[cluster]
+node = "a"
+[[cluster.nodes]]
+id = "a"
+addr = "10.0.0.1:5680"
+[[cluster.nodes]]
+id = "b"
+addr = "10.0.0.2:5680"
+
+[[token]]
+name = "cluster"
+sha256 = "..."                 # ./arteria hash-token "$ARTERIA_CLUSTER_TOKEN"
+peer = true
+```
+
+```sh
+ARTERIA_CLUSTER_TOKEN=... ./arteria serve a.toml
+```
+
+Peer links run on the client port without TLS: keep the nodes on a private network or WireGuard. Clients connect to any node.
+
 ## Operate
 
 The broker logs one logfmt line per event on stderr (`ts=... level=info msg="client connected" conn=1 name=works-app`): connections, refused clients, declares, dead letters, retention, snapshots and failures it survives.
@@ -93,5 +121,7 @@ sed 's/consume = \["works-app"\]/consume = ["works-app", "live-*"]/' deploy/arte
 ARTERIA_TEST=127.0.0.1:5680 blood test broker/live_tests.blood
 ARTERIA_TEST=127.0.0.1:5680 dotnet test client/dotnet
 ```
+
+`ARTERIA_TEST_CLUSTER=host:port,host:port,...` runs the cluster live test: it publishes through the first node and consumes everything through the last.
 
 After a deliberate protocol change, rewrite the golden frames with `ARTERIA_WRITE_GOLDEN=1 blood test wire/ -k golden`, then update the F# samples in `client/dotnet/Arteria.Client.Tests/WireTests.fs`.

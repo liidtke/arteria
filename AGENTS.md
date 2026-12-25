@@ -7,6 +7,6 @@ Self-hosted message broker, lighter than RabbitMQ. The broker and the Blood clie
 - **Inner loop:** `blood test path/file_tests.blood`. **Finish gate:** `blood check` and `blood lint` (plus `blood build arteria.main` for the binary).
 - **Protocol changes** touch `docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs` and the golden frames in `testdata/frames/` in the same commit.
 - **.NET:** F#, `net10.0`, NUnit, 2-space indentation, same style as `~/Projects/works`. `cd client/dotnet && dotnet test`.
-- **Live tests** (`live:` prefix) run only with `ARTERIA_TEST=host:port` set; see `README.md` for the config they need.
+- **Live tests** (`live:` prefix) run only with `ARTERIA_TEST=host:port` set (`ARTERIA_TEST_CLUSTER=host:port,...` for the cluster one); see `README.md` for the config they need.
 - **Config keys** live in `broker/config.blood` and `deploy/arteria.toml`; change both together.
 - **First consumer:** `~/Projects/works` (`Works.App`, `Works.App.Accounting`, and the Blood rewrite in `works/blood`, whose `works.events` package is the integration point).
