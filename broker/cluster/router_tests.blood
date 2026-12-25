@@ -1,0 +1,581 @@
+namespace arteria.cluster
+
+// ---- a whole cluster in one process ----
+
+/// The peer token's index in every node's config.
+priv const PEER_TOKEN: u64 = 2
+
+priv const DEBUG: bool = false
+
+priv const NODE_IDS: [str; 5] = ["a", "b", "c", "d", "e"]
+
+priv fn nodes_of(n: u64) -> Vec<arteria.ClusterNode> {
+    [arteria.ClusterNode { id: NODE_IDS[i], addr: "127.0.0.1", port: (5680 + i).to_u16() } for i in 0..n]
+}
+
+priv fn node_cfg(n: u64, i: u64) -> arteria.Config {
+    let app = arteria.Token { name: "app", digest: arteria.token_digest("a").to_vec(), publish: ["*"], consume: ["*"], declare: true }
+    let reader = arteria.Token { name: "reader", digest: arteria.token_digest("r").to_vec(), consume: ["works-*"] }
+    let peer = arteria.Token { name: "cluster", digest: arteria.token_digest("p").to_vec(), peer: true }
+    arteria.Config {
+        data_dir: "/data/${NODE_IDS[i]}",
+        // No fsync, so nothing forks: the tests run on the native engine with `PoolTasks`.
+        sync: .Off,
+        tokens: [app, reader, peer],
+        cluster: arteria.ClusterConfig { node: NODE_IDS[i], nodes: nodes_of(n) },
+    }
+}
+
+/// The connection id node `to`'s broker sees for the link from node `from`.
+priv fn link_conn(from: u64) -> u64 {
+    1000 + from
+}
+
+priv fn pair(a: u64, b: u64) -> u64 {
+    std.num.min(a, b) * 16 + std.num.max(a, b)
+}
+
+/// A frame a node sent to one of its clients.
+priv struct Got {
+    node: u64,
+    conn: u64,
+    frame: arteria.wire.Frame,
+}
+
+priv struct Sim {
+    brokers: Vec<arteria.Broker>,
+    routers: Vec<Router>,
+    /// Pairs whose links are closed.
+    cut: Set<u64>,
+    /// Pairs whose links stay open but lose every frame.
+    silent: Set<u64>,
+    got: Vec<Got>,
+    now: u64,
+}
+
+priv fn sim(n: u64) -> Sim needs { std.sys.Fs } fails { arteria.OpenError } {
+    let s = Sim { brokers: [], routers: [], cut: [], silent: [], got: [], now: 0 }
+    for i in 0..n {
+        s.brokers.push(arteria.Broker.open(node_cfg(n, i), std.crypto.SipKey.from_bytes([0; 16]))?)
+        s.routers.push(Router.new(node_cfg(n, i)))
+    }
+    for a in 0..n {
+        for b in 0..n {
+            if a != b { s.routers[a].link_up(b, s.brokers[a].declares(), 0) }
+        }
+    }
+    s
+}
+
+priv fn lost(s: Sim, a: u64, b: u64) -> bool {
+    s.cut.contains(pair(a, b)) || s.silent.contains(pair(a, b))
+}
+
+/// Moves frames between routers and brokers until nothing moves.
+priv fn pump(mut s: Sim) needs { std.sys.Fs, std.tasks.Tasks } {
+    let n = s.brokers.len()
+    for _ in 0..200 {
+        let moved = false
+        for i in 0..n {
+            for lo in s.routers[i].take_links() {
+                moved = true
+                if DEBUG { let _ = dbg("link $i -> ${lo.node}: ${std.text.show(lo.frame)}") }
+                if lo.node == i {
+                    s.brokers[i].handle(SELF_CONN, PEER_TOKEN, lo.frame, s.now)
+                } else if !lost(s, i, lo.node) {
+                    s.brokers[lo.node].handle(link_conn(i), PEER_TOKEN, lo.frame, s.now)
+                }
+            }
+        }
+        for i in 0..n {
+            for o in s.brokers[i].settle(s.now) {
+                let .Some(f) = o.frame else { continue }
+                moved = true
+                if DEBUG { let _ = dbg("broker $i -> conn ${o.conn}: ${std.text.show(f.body.kind())}") }
+                if o.conn == SELF_CONN {
+                    s.routers[i].on_link(i, f, s.now)
+                } else if o.conn >= 1000 && o.conn < 1000 + n {
+                    let from = o.conn - 1000
+                    if !lost(s, from, i) { s.routers[from].on_link(i, f, s.now) }
+                } else {
+                    s.got.push(Got { node: i, conn: o.conn, frame: f.clone() })
+                }
+            }
+        }
+        for i in 0..n {
+            for o in s.routers[i].take_out() {
+                let .Some(f) = o.frame else { continue }
+                moved = true
+                s.got.push(Got { node: i, conn: o.conn, frame: f.clone() })
+            }
+        }
+        if !moved { return }
+    }
+}
+
+priv fn request(mut s: Sim, node: u64, conn: u64, corr: u32, move body: arteria.wire.Body) needs { std.sys.Fs, std.tasks.Tasks } {
+    s.routers[node].handle(s.brokers[node], conn, 0, arteria.wire.Frame { corr, body }, s.now)
+    pump(mut s)
+}
+
+/// Takes the frames node `node` sent to client `conn`.
+priv fn take(mut s: Sim, node: u64, conn: u64) -> Vec<arteria.wire.Frame> {
+    let out: Vec<arteria.wire.Frame> = []
+    let rest: Vec<Got> = []
+    let all = std.mem.take(mut s.got)
+    for g in move all {
+        if g.node == node && g.conn == conn { out.push(g.frame.clone()) } else { rest.push(g) }
+    }
+    s.got = rest
+    out
+}
+
+priv fn deliveries(frames: [arteria.wire.Frame]) -> Vec<arteria.wire.Delivery> {
+    let out: Vec<arteria.wire.Delivery> = []
+    for f in frames {
+        if f.body is .Deliver(d) { out.push(d.clone()) }
+    }
+    out
+}
+
+priv fn close_link(mut s: Sim, a: u64, b: u64) {
+    let _ = s.cut.insert(pair(a, b))
+    s.routers[a].link_down(s.brokers[a], b, s.now)
+    s.routers[b].link_down(s.brokers[b], a, s.now)
+    s.brokers[b].disconnect(link_conn(a), s.now)
+    s.brokers[a].disconnect(link_conn(b), s.now)
+}
+
+priv fn open_link(mut s: Sim, a: u64, b: u64) {
+    let _ = s.cut.remove(pair(a, b))
+    s.routers[a].link_up(b, s.brokers[a].declares(), s.now)
+    s.routers[b].link_up(a, s.brokers[b].declares(), s.now)
+}
+
+priv fn msg(topic: str, key: str, n: u64) -> arteria.wire.Message {
+    arteria.wire.Message { topic: topic.clone(), key: key.clone(), id: arteria.wire.Id { hi: 7, lo: n }, body: std.bytes.of_str("m$n") }
+}
+
+/// Declares topic `T` with `partitions` and subscription `works-s` on it from node 0.
+priv fn declare(mut s: Sim, partitions: u16) needs { std.sys.Fs, std.tasks.Tasks } {
+    request(mut s, 0, 1, 1, .DeclareTopic { name: "T", partitions, max_bytes: 0, max_age_ms: 0 })
+    let topics: Vec<str> = ["T"]
+    request(mut s, 0, 1, 2, .DeclareSubscription { name: "works-s", topics, mode: .Shared, retry: arteria.wire.Retry { max_attempts: 1000, min_ms: 10, max_ms: 10, lease_ms: 5_000 } })
+    let _ = take(mut s, 0, 1)
+}
+
+priv fn stored(s: Sim) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == s.brokers.len() { break acc }
+        continue(i + 1, acc + s.brokers[i].stored("T"))
+    }
+}
+
+priv fn lag(s: Sim) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == s.brokers.len() { break acc }
+        continue(i + 1, acc + s.brokers[i].lag("works-s"))
+    }
+}
+
+priv fn confirm_codes(frames: [arteria.wire.Frame], corr: u32) -> Vec<u16> {
+    for f in frames {
+        if f.corr == corr && f.body is .Confirm(os) { return [o.code for o in os] }
+    }
+    []
+}
+
+/// Moves time on by `ms`, runs every router's timers and closes the links they gave up on.
+priv fn advance(mut s: Sim, ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    s.now += ms
+    for i in 0..s.routers.len() {
+        s.routers[i].tick(s.brokers[i], s.now)
+        for node in s.routers[i].take_closes() {
+            close_link(mut s, i, node)
+        }
+    }
+    pump(mut s)
+}
+
+priv fn audit_all(s: Sim) -> str {
+    for i in 0..s.routers.len() {
+        let e = router_audit(s.routers[i])
+        if !e.is_empty() { return "node $i: $e" }
+    }
+    ""
+}
+
+/// Acks every delivery client `conn` on `node` got, for `rounds` rounds or until `want`
+/// distinct ids arrived; returns the ids. Time moves on so released messages are retried.
+priv fn consume(mut s: Sim, node: u64, conn: u64, credit: u32, want: u64, rounds: u64) -> Set<u64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let seen: Set<u64> = []
+    for _ in 0..rounds {
+        let ds = deliveries(take(mut s, node, conn))
+        assert ds.len().to_u32() <= credit
+        for d in ds {
+            let _ = seen.insert(d.id.lo)
+        }
+        if !ds.is_empty() { request(mut s, node, conn, 0, .Ack([d.tag for d in ds])) }
+        assert audit_all(s) == ""
+        if seen.len() >= want && ds.is_empty() { break }
+        advance(mut s, 50)
+    }
+    seen
+}
+
+// ---- placement ----
+
+test "placement spreads partitions and moves few when a node joins" {
+    let three = nodes_of(3)
+    let four = nodes_of(4)
+    let owners: Vec<u64> = [0, 0, 0]
+    let moved: u64 = 0
+    for p in 0..600 {
+        let o3 = placement(three, "T", p)
+        assert o3.len() == 3 && placement(three, "T", p) == o3
+        owners[o3[0]] += 1
+        let o4 = placement(four, "T", p)
+        if o4[0] != o3[0] {
+            moved += 1
+            // A partition only moves to the new node.
+            assert o4[0] == 3
+        }
+    }
+    for c in owners {
+        assert c > 120 && c < 280
+    }
+    assert moved > 90 && moved < 210
+    let drained = nodes_of(3)
+    drained[1].drain = true
+    for p in 0..50 {
+        let o = placement(drained, "T", p)
+        assert o.len() == 2 && !o.contains(1)
+    }
+}
+
+// ---- publish ----
+
+test "a publish is split over the owners and confirmed in order" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        declare(mut s, 6)
+        for i in 0..3 {
+            assert s.brokers[i].partitions_of("T") == .Some(6) && s.brokers[i].has_subscription("works-s")
+        }
+        let ms: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..30]
+        request(mut s, 0, 1, 9, .Publish(ms))
+        let got = take(mut s, 0, 1)
+        let codes = confirm_codes(got, 9)
+        assert codes.len() == 30 && codes.filter { c => c != 0 }.is_empty()
+        assert stored(s) == 30
+        let holding = [i for i in 0..3].filter { i => s.brokers[i].stored("T") > 0 }
+        assert holding.len() >= 2
+        assert s.routers[0].forwarded(1) + s.routers[0].forwarded(2) == 30 - s.brokers[0].stored("T")
+        // The same ids again take the same routes and are recognized.
+        let again: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..30]
+        request(mut s, 0, 1, 10, .Publish(again))
+        assert confirm_codes(take(mut s, 0, 1), 10).len() == 30
+        assert stored(s) == 30
+    }
+}
+
+test "refusals come from the entry node" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(2)?
+        declare(mut s, 2)
+        let ms: Vec<arteria.wire.Message> = [msg("T", "k", 1), msg("Nope", "", 2)]
+        request(mut s, 1, 5, 3, .Publish(ms))
+        let codes = confirm_codes(take(mut s, 1, 5), 3)
+        assert codes == [0, arteria.wire.Code.UnknownTopic.to_u16()]
+        s.routers[1].handle(s.brokers[1], 6, 1, arteria.wire.Frame { corr: 4, body: .Publish([msg("T", "", 3)]) }, 0)
+        pump(mut s)
+        assert confirm_codes(take(mut s, 1, 6), 4) == [arteria.wire.Code.Denied.to_u16()]
+        s.routers[1].handle(s.brokers[1], 6, 1, arteria.wire.Frame { corr: 5, body: .Subscribe { subscription: "other", credit: 1 } }, 0)
+        pump(mut s)
+        let f = take(mut s, 1, 6)
+        assert f[0].body is .Error { code: .Denied, .. }
+    }
+}
+
+test "an unreachable owner's messages go to the next node" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        declare(mut s, 6)
+        close_link(mut s, 0, 2)
+        let ms: Vec<arteria.wire.Message> = [msg("T", "org-${k % 7}", k) for k in 0..40]
+        request(mut s, 0, 1, 9, .Publish(ms))
+        let codes = confirm_codes(take(mut s, 0, 1), 9)
+        assert codes.len() == 40 && codes.filter { c => c != 0 }.is_empty()
+        assert s.brokers[2].stored("T") == 0
+        assert s.routers[0].fallbacks(2) > 0
+        open_link(mut s, 0, 2)
+        request(mut s, 1, 2, 1, .Subscribe { subscription: "works-s", credit: 5 })
+        let seen = consume(mut s, 1, 2, 5, 40, 200)
+        assert seen.len() == 40
+        assert lag(s) == 0
+    }
+}
+
+test "a peer that stops answering is cut off and its publishes go elsewhere" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        declare(mut s, 6)
+        let _ = s.silent.insert(pair(0, 2))
+        let ms: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..30]
+        request(mut s, 0, 1, 9, .Publish(ms))
+        assert confirm_codes(take(mut s, 0, 1), 9).is_empty()
+        s.now += 5_000
+        s.routers[0].tick(s.brokers[0], s.now)
+        assert s.routers[0].take_closes() == [2]
+        assert !s.routers[0].is_up(2)
+        pump(mut s)
+        let codes = confirm_codes(take(mut s, 0, 1), 9)
+        assert codes.len() == 30 && codes.filter { c => c != 0 }.is_empty()
+    }
+}
+
+// ---- consume ----
+
+test "a consumer on one node gets every node's messages within its credit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        declare(mut s, 6)
+        request(mut s, 1, 2, 1, .Subscribe { subscription: "works-s", credit: 4 })
+        assert take(mut s, 1, 2)[0].body == arteria.wire.Body.Ok
+        let ms: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..30]
+        request(mut s, 0, 1, 9, .Publish(ms))
+        let seen = consume(mut s, 1, 2, 4, 30, 200)
+        assert seen.len() == 30
+        assert lag(s) == 0
+    }
+}
+
+test "credit smaller than the node count still reaches every node" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(4)?
+        declare(mut s, 8)
+        request(mut s, 3, 2, 1, .Subscribe { subscription: "works-s", credit: 1 })
+        let ms: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..24]
+        request(mut s, 0, 1, 9, .Publish(ms))
+        let seen = consume(mut s, 3, 2, 1, 24, 400)
+        assert seen.len() == 24
+        assert lag(s) == 0
+    }
+}
+
+/// Deliveries client `conn` on `node` gets, without acking, until `want` arrived.
+priv fn collect(mut s: Sim, node: u64, conn: u64, want: u64, rounds: u64) -> Vec<arteria.wire.Delivery> needs { std.sys.Fs, std.tasks.Tasks } {
+    let out: Vec<arteria.wire.Delivery> = []
+    for _ in 0..rounds {
+        for d in deliveries(take(mut s, node, conn)) {
+            out.push(d.clone())
+        }
+        if out.len() >= want { break }
+        advance(mut s, 50)
+    }
+    out
+}
+
+test "deliveries from a lost link come again, and count until the client is done" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        declare(mut s, 6)
+        let ms: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..30]
+        request(mut s, 0, 1, 9, .Publish(ms))
+        request(mut s, 1, 2, 1, .Subscribe { subscription: "works-s", credit: 30 })
+        let first = collect(mut s, 1, 2, 30, 40)
+        assert first.len() == 30
+        let from_c = s.brokers[2].stored("T")
+        assert from_c > 0
+        close_link(mut s, 1, 2)
+        assert audit_all(s) == ""
+        // Node c's messages wait for the link; the client's credit is still all taken.
+        assert s.brokers[2].lag("works-s") == from_c
+        assert deliveries(take(mut s, 1, 2)).is_empty()
+        open_link(mut s, 1, 2)
+        pump(mut s)
+        assert deliveries(take(mut s, 1, 2)).is_empty()
+        // Finishing them refuses the ones from c and frees the credit for their second delivery.
+        request(mut s, 1, 2, 5, .Ack([d.tag for d in first]))
+        assert take(mut s, 1, 2)[0].body is .Error { code: .UnknownTag, .. }
+        let seen = consume(mut s, 1, 2, 30, from_c, 200)
+        assert seen.len() == from_c
+        assert lag(s) == 0
+    }
+}
+
+test "two consumers on different nodes share the messages" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        declare(mut s, 6)
+        request(mut s, 0, 2, 1, .Subscribe { subscription: "works-s", credit: 3 })
+        request(mut s, 2, 3, 1, .Subscribe { subscription: "works-s", credit: 3 })
+        let ms: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..60]
+        request(mut s, 1, 1, 9, .Publish(ms))
+        let all: Set<u64> = []
+        let one: u64 = 0
+        let two: u64 = 0
+        for _ in 0..300 {
+            let d1 = deliveries(take(mut s, 0, 2))
+            let d2 = deliveries(take(mut s, 2, 3))
+            assert d1.len() <= 3 && d2.len() <= 3
+            one += d1.len()
+            two += d2.len()
+            for d in d1 {
+                let _ = all.insert(d.id.lo)
+            }
+            for d in d2 {
+                let _ = all.insert(d.id.lo)
+            }
+            if !d1.is_empty() { request(mut s, 0, 2, 0, .Ack([d.tag for d in d1])) }
+            if !d2.is_empty() { request(mut s, 2, 3, 0, .Ack([d.tag for d in d2])) }
+            assert audit_all(s) == ""
+            if all.len() == 60 { break }
+            advance(mut s, 50)
+        }
+        assert all.len() == 60
+        assert one > 0 && two > 0
+        assert lag(s) == 0
+    }
+}
+
+// ---- topology ----
+
+test "declares reach every node, and nodes that missed them merge on reconnect" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        close_link(mut s, 0, 2)
+        close_link(mut s, 1, 2)
+        request(mut s, 0, 1, 1, .DeclareTopic { name: "X", partitions: 2, max_bytes: 0, max_age_ms: 0 })
+        assert take(mut s, 0, 1)[0].body == arteria.wire.Body.Ok
+        assert s.brokers[1].partitions_of("X") == .Some(2) && s.brokers[2].partitions_of("X").is_none()
+        // Node c, cut off, takes another definition of X.
+        request(mut s, 2, 1, 1, .DeclareTopic { name: "X", partitions: 3, max_bytes: 0, max_age_ms: 0 })
+        assert take(mut s, 2, 1)[0].body == arteria.wire.Body.Ok
+        request(mut s, 2, 1, 2, .DeclareTopic { name: "Y", partitions: 1, max_bytes: 0, max_age_ms: 0 })
+        open_link(mut s, 0, 2)
+        open_link(mut s, 1, 2)
+        pump(mut s)
+        for i in 0..3 {
+            assert s.brokers[i].partitions_of("Y") == .Some(1)
+        }
+        assert s.routers[0].conflicts() + s.routers[2].conflicts() > 0
+        // A declare that conflicts somewhere is refused to the client.
+        request(mut s, 0, 1, 3, .DeclareTopic { name: "X", partitions: 2, max_bytes: 0, max_age_ms: 0 })
+        let f = take(mut s, 0, 1)
+        assert f[0].body is .Error { code: .Conflict, .. }
+    }
+}
+
+// ---- randomized ----
+
+priv fn next_rand(seed: u64) -> u64 {
+    let x = seed
+    x ^= x << 13
+    x ^= x >> 7
+    x ^= x << 17
+    x
+}
+
+/// Random publishes, acks and link failures on 3 nodes with two consumers that hold their
+/// deliveries a few steps. After every step no client holds more than its credit; at the end,
+/// with every link back, every confirmed message has been delivered and nothing is left.
+test "random link failures keep credit and lose no confirmed message" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        for seed in 1..13 {
+            let s = sim(3)?
+            declare(mut s, 4)
+            let credits: Vec<u32> = [1 + (seed % 3).to_u32(), 2]
+            let conns: Vec<(u64, u64)> = [(0, 2), (2, 3)]
+            request(mut s, 0, 2, 1, .Subscribe { subscription: "works-s", credit: credits[0] })
+            request(mut s, 2, 3, 1, .Subscribe { subscription: "works-s", credit: credits[1] })
+            let rng = seed * 0x9e37_79b9
+            let confirmed: Set<u64> = []
+            let seen: Set<u64> = []
+            // Per consumer: tags it holds and the step it got each.
+            let holding: Vec<Vec<(u64, u64)>> = [[], []]
+            let next_id: u64 = 0
+            for step in 0..120 {
+                rng = next_rand(rng)
+                let op = rng % 10
+                if op < 4 {
+                    let node = (rng >> 8) % 3
+                    let k = 1 + (rng >> 16) % 4
+                    let ms: Vec<arteria.wire.Message> = []
+                    for j in 0..k {
+                        let key = if (rng >> (20 + j)) % 2 == 0 { "" } else { "key-${(rng >> 24) % 5}" }
+                        ms.push(msg("T", key, next_id + j))
+                    }
+                    let corr = (100 + step).to_u32()
+                    request(mut s, node, 1, corr, .Publish(ms))
+                    let codes = confirm_codes(take(mut s, node, 1), corr)
+                    for j in 0..codes.len() {
+                        if codes[j] == 0 { let _ = confirmed.insert(next_id + j) }
+                    }
+                    next_id += k
+                } else if op < 6 {
+                    let a = (rng >> 8) % 3
+                    let b = (a + 1 + (rng >> 12) % 2) % 3
+                    if s.cut.contains(pair(a, b)) { open_link(mut s, a, b) } else { close_link(mut s, a, b) }
+                    pump(mut s)
+                } else {
+                    advance(mut s, 50)
+                }
+                for ci in 0..2 {
+                    let (node, conn) = conns[ci]
+                    for d in deliveries(take(mut s, node, conn)) {
+                        let _ = seen.insert(d.id.lo)
+                        holding[ci].push((d.tag, step))
+                    }
+                    assert holding[ci].len().to_u32() <= credits[ci]
+                    // Finish what was held for long enough (at most 3 steps, well within the lease).
+                    let hold = (rng >> (30 + ci)) % 4
+                    let done: Vec<u64> = []
+                    let keep: Vec<(u64, u64)> = []
+                    for h in holding[ci] {
+                        if step - h.1 >= hold { done.push(h.0) } else { keep.push(h) }
+                    }
+                    holding[ci] = keep
+                    if !done.is_empty() {
+                        request(mut s, node, conn, 0, .Ack(done))
+                        let _ = take(mut s, node, conn).filter { f => !(f.body is .Deliver(_)) }
+                    }
+                }
+                assert audit_all(s) == ""
+            }
+            for a in 0..3 {
+                for b in a + 1..3 {
+                    if s.cut.contains(pair(a, b)) { open_link(mut s, a, b) }
+                }
+            }
+            for ci in 0..2 {
+                let (node, conn) = conns[ci]
+                let tags: Vec<u64> = [h.0 for h in holding[ci]]
+                if !tags.is_empty() { request(mut s, node, conn, 0, .Ack(tags)) }
+            }
+            pump(mut s)
+            for _ in 0..400 {
+                let quiet = true
+                for ci in 0..2 {
+                    let (node, conn) = conns[ci]
+                    let ds = deliveries(take(mut s, node, conn))
+                    assert ds.len().to_u32() <= credits[ci]
+                    for d in ds {
+                        let _ = seen.insert(d.id.lo)
+                    }
+                    if !ds.is_empty() {
+                        quiet = false
+                        request(mut s, node, conn, 0, .Ack([d.tag for d in ds]))
+                    }
+                }
+                if quiet && lag(s) == 0 { break }
+                advance(mut s, 50)
+            }
+            for id in confirmed.items_view() {
+                assert seen.contains(id)
+            }
+            assert lag(s) == 0
+        }
+    }
+}
+

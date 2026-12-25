@@ -964,3 +964,33 @@ pub fn Broker.stored(b: Broker, name: str) -> u64 {
         continue(p + 1, acc + b.topics[i].next_offset(p) - b.topics[i].start(p))
     }
 }
+
+/// The partition count of topic `name`, if it exists.
+pub fn Broker.partitions_of(b: Broker, name: str) -> Option<u16> {
+    let i = b.topic_index.lookup(name) ?? return .None
+    .Some(b.topic_specs[i].partitions)
+}
+
+/// The lease of subscription `name`, `0` when there is none.
+pub fn Broker.lease_ms(b: Broker, name: str) -> u64 {
+    let i = b.sub_index.lookup(name) ?? return 0
+    b.subs[i].spec.lease_ms.to_u64()
+}
+
+pub fn Broker.has_subscription(b: Broker, name: str) -> bool {
+    b.sub_index.contains(name)
+}
+
+/// The stored topology as declares, topics first, for a peer to merge (`docs/cluster.md#34-topology`).
+pub fn Broker.declares(b: Broker) -> Vec<arteria.wire.Body> {
+    let out: Vec<arteria.wire.Body> = []
+    for t in b.topology.topics {
+        out.push(.DeclareTopic { name: t.name.clone(), partitions: t.partitions, max_bytes: t.max_bytes, max_age_ms: t.max_age_ms })
+    }
+    for s in b.topology.subscriptions {
+        let backoff: arteria.wire.Backoff = if s.backoff == "fixed" { .Fixed } else { .Exponential }
+        let retry = arteria.wire.Retry { max_attempts: s.max_attempts, backoff, min_ms: s.min_ms, max_ms: s.max_ms, lease_ms: s.lease_ms }
+        out.push(.DeclareSubscription { name: s.name.clone(), topics: s.topics.clone(), mode: s.mode_of(), retry })
+    }
+    out
+}

@@ -34,7 +34,7 @@ The Raft options keep every confirmed message through the loss of a disk, but st
 ### 3.1 Nodes and placement
 
 - `[cluster]` in `arteria.toml` names this node's id and lists every node with its id, client address and admin address (3.10). The list is the same file on every node.
-- Each topic partition has an **order** of nodes: all nodes sorted by `xxh64("<node id>\0<topic>\0<partition>")`, highest first. The first is the partition's owner, the rest are its fallbacks in turn.
+- Each topic partition has an **order** of nodes: all nodes sorted by `xxh64("<node id>\n<topic>\n<partition>")`, highest first. The first is the partition's owner, the rest are its fallbacks in turn.
 - Node ids, not addresses, go into the hash, so moving a node to a new address moves no partitions. Adding or removing a node changes the owner of about 1/N of the partitions and leaves the others where they are.
 - Every node can store any partition. Fallback writes land in the fallback node's own log for that partition.
 - Arteria has one topic per message type, so topics with one partition still spread over the nodes.
@@ -56,10 +56,13 @@ The Raft options keep every confirmed message through the loss of a disk, but st
 - The entry node gives the client its own delivery tags and keeps a map from each tag to the node and that node's tag. `ACK`, `NACK` and `EXTEND` go back to the node the delivery came from.
 - **Credit:** the client must never hold more unacked deliveries than its credit, as today (`plan.md` 3.3). The F# client runs that many handlers at once and relies on it. The entry node splits the credit across the nodes:
   - A peer consumer starts with a window of 0. A node that has a message ready for a peer consumer with no free window sends `PEER_BLOCKED` once.
-  - The entry node gives free credit to blocked nodes. When none is free, it lowers the window of a node that has unused window and is not blocked, waits for that node's `OK`, then gives the freed credit to the blocked node. TCP keeps frames in order on a link, so every delivery sent before the `OK` has arrived by then, and the sum of the windows never exceeds the client's credit.
-  - An ack returns credit to the node the delivery came from, so a busy node keeps its window without a round trip per message.
+  - The entry node gives free credit to blocked nodes, at most a fair share (credit divided by the nodes that are up) at a time, so the first node to ask does not take everything; a node that used its share and still has messages asks again.
+  - When no credit is free and a node is blocked, the entry node lowers the window of nodes that left a grant unused for 200 ms, waits for that node's `OK`, then gives the freed credit to the blocked node. TCP keeps frames in order on a link, so every delivery sent before the `OK` has arrived by then. What a node may send counts as the larger of its window and what the client holds from it, and the sum stays within the client's credit.
+  - An ack returns credit to the node the delivery came from, so a busy node keeps its window without a round trip per message. When another node waits with no window at all, the acked node gives one back instead, so a credit smaller than the node count still reaches every node.
+  - The router's timer moves credit that sits unused while a node waits, and the window of a node whose link closes goes to the others.
   - Cost: after a quiet period, the first message from a node whose window was taken away waits one round trip on the link.
-- **Disconnects:** when a client disconnects or unsubscribes, the entry node unsubscribes its peer consumers, and every node releases their leases as failed attempts (`Sub.detach`), as today. When a peer link breaks, the far node does the same for every peer consumer on it, and the entry node drops the tags it mapped to that node. A later `ACK` of such a tag answers `UnknownTag`, as after a reconnect today, and the message comes again.
+- **Disconnects:** when a client disconnects or unsubscribes, the entry node unsubscribes its peer consumers, and every node releases their leases as failed attempts (`Sub.detach`), as today. When a peer link breaks, the far node does the same for every peer consumer on it. The entry node keeps counting the deliveries the client still holds from that node against the client's credit until the client finishes them; their `ACK`, `NACK` or `EXTEND` answers `UnknownTag`, as after a reconnect today, and the message comes again.
+- **Leases:** a node only sends within its window, so a delivery that arrives while the client already holds a full window from that node means the node let a lease run out. The entry node then forgets that consumer's oldest tag from the node, as a single broker frees the credit of an expired lease. Its timer also forgets tags whose lease ended a forward timeout ago.
 - **New subscriptions** start at the end of each node's logs when that node learns about them (3.4). Works declares its subscriptions at startup before it publishes, so nothing is missed. The rule to document: messages a node stores before it knows a subscription are not delivered to it, as on one node today.
 
 ### 3.4 Topology
@@ -167,14 +170,14 @@ peer = true
 
 ### 3.12 Changes to the broker code
 
-- `broker/cluster.blood` (new, socket-free like `session.blood`): placement, routing with fallback, splitting and joining `PUBLISH`, the tag map, the credit split, topology merge. Tests drive it with frames, link events and a clock value.
+- `broker/cluster/router.blood` (new, socket-free like `session.blood`): placement, routing with fallback, splitting and joining `PUBLISH`, the tag map, the credit split, topology merge. Tests drive it with frames, link events and a clock value.
 - `broker/core.blood`: a consumer is identified by connection and consumer id instead of by connection, so one peer link holds many consumers; `PEER_BLOCKED` comes from the subscription when a consumer has no free window and a message is ready; unkeyed placement by `xxh64(id)` in a cluster.
 - `broker/server.blood`: outbound peer connections with reconnect and backoff, in the same poll loop. It still only moves bytes.
 - `broker/subs/` and `broker/store/`: no change.
 
 ## 4. Testing
 
-- **Router alone** (`broker/cluster_tests.blood`): placement, the order of fallbacks, a split `PUBLISH` answered in order, the tag map, conflicts, and the credit split, driven with frames and link events.
+- **Router alone** (`broker/cluster/router_tests.blood`): placement, the order of fallbacks, a split `PUBLISH` answered in order, the tag map, conflicts, and the credit split, driven with frames and link events.
 - **Credit property test:** random publishes on random nodes, consumers attaching and leaving, acks, links failing and returning. After every step, no client holds more unacked deliveries than its credit, and no node's window for a peer consumer is above what the entry node granted. Planted bugs (moving credit before the `OK`, an ack that returns credit to the wrong node) must make it fail.
 - **Whole cluster simulation:** N brokers on `std.sim.SimDisk`, their routers joined by in-memory links that the test drops, delays and splits, clients publishing, consuming, acking, nacking and declaring, nodes crashing with `disk_crash()` and restarting, seeded. Checks after each run:
   - every confirmed message is stored on some node (a lost confirm is a failure);
@@ -205,14 +208,20 @@ Each phase ends with `blood check`, `blood lint` and its tests passing (and `dot
    - Core: a consumer id is the connection id for a client, or `PEER_CONSUMER | conn << 32 | consumer` for a peer consumer, so `arteria.subs` is unchanged apart from `holder`, `consumer_ids` and `starved`. Acks, nacks and extends find the lease's consumer by tag and check its connection. `PEER_BLOCKED` goes out after the deliveries of a batch, once per window change. A peer link's connection id must stay below 2^31; past it the core refuses its peer frames.
    - Store: `id_partition` and `key_partition`; a clustered broker places messages without a key by id.
    - Tests: core tests drive two peer consumers over one link (deliveries, blocked reports, tags per link, disconnect and redelivery), window changes, refusals and placement by id; session, config, `Sub` and topic tests cover the rest.
-2. **Router:** `broker/cluster.blood` with its tests and the credit property test.
+2. **Router:** `broker/cluster/router.blood` with its tests and the credit property test.
+
+   Status: done.
+   - `broker/cluster/router.blood` (namespace `arteria.cluster`): placement by rendezvous hashing, publishes split by destination and confirmed in the client's order, fallback to the next reachable node, re-routing when a link closes or a peer misses `forward_timeout_ms`, declares to every node with this node's answer first, topology merge on link up with conflicts counted, peer consumers on every node, client tags mapped to node tags, and the credit split of 3.3.
+   - The local node is a link like the others: the router's frames for it go to the local broker as connection `SELF_CONN` with the peer token, and the broker's answers come back the same way. So tests run a whole cluster in one process (`router_tests.blood`) with the real brokers on `std.sim.SimDisk`, and the server in phase 3 only moves those frames.
+   - Tests: placement spread and the 1/N move when a node joins, drained nodes, a split publish confirmed in order and deduplicated on a resend, refusals on the entry node, fallback with a cut link, a silent peer cut off by the timeout, a consumer on one node reading every node, credit below the node count, deliveries from a lost link still counted until the client finishes them, two consumers on different nodes, declares and topology merge with a conflict. A randomized test (12 seeds, 120 steps each) publishes, cuts and heals links and holds deliveries for a few steps; after every step no client holds more than its credit and `router_audit` passes, and at the end every confirmed message was delivered and no lag is left. Planted bugs (moving credit before the `OK`, an ack that does not free the window) make it fail.
+   - The nodes in these tests run with `sync = "off"`: with fsync, `Broker.settle` needs `Tasks.Deterministic`, whose VM runs out of its 64 MiB budget with three brokers. Durability per node is covered by the storage and core crash tests.
 3. **Cluster:** peer links in the server loop, `[cluster]` config, the cluster token, topology merge, membership with `drain`. Done when the whole cluster simulation passes for 10,000 seeds.
 4. **Clients:** address lists in the F# and Blood clients. Done when the live tests pass.
 5. **Operations:** `ctl` over many nodes, `ctl cluster status`, metrics, logs, a three-node example in `deploy/`, the benchmark.
 
 ## 7. Risks
 
-- **Credit split.** It is the one piece of real coordination and the most likely to hide a bug. It stays in `cluster.blood`, socket-free, behind the property test.
+- **Credit split.** It is the one piece of real coordination and the most likely to hide a bug. It stays in `broker/cluster/router.blood`, socket-free, behind the property test.
 - **Single thread.** Forwarding and peer heartbeats share the poll loop with clients. A long fsync must not delay heartbeats past three beats, so peer heartbeats are generous (1 s, 3 misses) and fsyncs already run on pool threads.
 - **Order during failures.** Fallback breaks per-key order while an owner is unreachable. Users of `ordered` subscriptions must know it; the docs say it, and `arteria_cluster_fallback_total` shows when it happened.
 - **Link count.** Each node holds N - 1 outbound and N - 1 inbound peer links, and a consumer has a peer consumer on every node. With many nodes, a subscription's mostly idle peer consumers on nodes that store none of its topics cost memory and `PEER_SUBSCRIBE` traffic at connect. If that shows in measurements, the entry node can skip nodes that report no data for the subscription's topics.
