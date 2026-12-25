@@ -48,3 +48,95 @@ let ``live: an unknown token is refused`` () =
     with BrokerError(code, _) ->
       Assert.That(code, Is.EqualTo Code.Unauthorized)
   }
+
+let private client () =
+  task {
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection = options (token ()) }
+      )
+
+    do! c.StartAsync()
+    return c
+  }
+
+let private unique (prefix: string) = $"{prefix}-{Guid.NewGuid():N}"
+
+[<Test>]
+let ``live: concurrent publishes are batched, confirmed and all delivered once`` () =
+  task {
+    let! c = client ()
+    let topic = unique "LiveDotnet"
+    let sub = unique "live-dotnet"
+    do! c.DeclareTopicAsync(topic, 2us)
+    do! c.DeclareSubscriptionAsync(sub, [ topic ])
+    let n = 500
+
+    let! outcomes =
+      [ for i in 1..n -> c.PublishAsync(topic, Text.Encoding.UTF8.GetBytes $"m{i}", key = $"k{i % 7}") ]
+      |> Threading.Tasks.Task.WhenAll
+
+    Assert.That(outcomes |> Array.forall (fun o -> o.code = 0us), Is.True)
+    let seen = Collections.Concurrent.ConcurrentDictionary<string, int>()
+    let all = Threading.Tasks.TaskCompletionSource()
+
+    do!
+      c.SubscribeAsync(
+        sub,
+        32u,
+        fun d ->
+          task {
+            let body = Text.Encoding.UTF8.GetString d.body
+            seen.AddOrUpdate(body, 1, fun _ v -> v + 1) |> ignore
+            if seen.Count = n then all.TrySetResult() |> ignore
+          }
+      )
+
+    do! all.Task.WaitAsync(TimeSpan.FromSeconds 20.0)
+    Assert.That(seen.Values |> Seq.forall (fun v -> v = 1), Is.True)
+    do! c.DisposeAsync()
+  }
+
+[<Test>]
+let ``live: a failing handler gets the message again with the next attempt`` () =
+  task {
+    let! c = client ()
+    let topic = unique "LiveDotnet"
+    let sub = unique "live-dotnet"
+    do! c.DeclareTopicAsync topic
+    do! c.DeclareSubscriptionAsync(sub, [ topic ], retry = { Retry.Default with minMs = 50u; maxMs = 50u })
+    let! _ = c.PublishAsync(topic, [| 1uy |])
+    let attempts = Collections.Concurrent.ConcurrentQueue<uint16>()
+    let done' = Threading.Tasks.TaskCompletionSource()
+
+    do!
+      c.SubscribeAsync(
+        sub,
+        1u,
+        fun d ->
+          task {
+            attempts.Enqueue d.attempt
+            if d.attempt = 1us then failwith "first try fails"
+            done'.TrySetResult() |> ignore
+          }
+      )
+
+    do! done'.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
+    Assert.That((List.ofSeq attempts = [ 1us; 2us ]), Is.True)
+    do! c.DisposeAsync()
+  }
+
+[<Test>]
+let ``live: publishing to an unknown topic is refused with its code`` () =
+  task {
+    let! c = client ()
+
+    try
+      let! _ = c.PublishAsync(unique "NoSuchTopic", [| 1uy |])
+      Assert.Fail "expected UnknownTopic"
+    with BrokerError(code, _) ->
+      Assert.That(code, Is.EqualTo Code.UnknownTopic)
+
+    do! c.DisposeAsync()
+  }

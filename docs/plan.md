@@ -281,6 +281,15 @@ Measured on the development machine (release build, btrfs on NVMe, one client on
   - Spike first: a transport with one sender and one listener in a console host, to confirm the 6.63 transport API (`BrokerTransport<TEndpoint>`, `ISender`, `IListener`) covers inline sends with confirms and manual ack. `EnableWolverineControlQueues` is dropped: it is RabbitMQ-specific and Works does not rely on it.
 - Done when the `BrokerOutbox` outage test (60 messages, broker killed and restarted) passes on Arteria with all messages delivered once, a run with two `Works.App` instances handles each message on exactly one of them, and Works plus Accounting run without `some-rabbit`.
 
+Status: client and transport done; the Works integration is not started.
+
+- `Arteria.Client` (`Client.fs`): `ArteriaClient` reconnects with backoff, replays declares and consumers on every new connection, batches concurrent publishes into one `PUBLISH` within the broker's `max_inflight`, and fails a publish at once while disconnected so an outbox can keep the message. `SubscribeAsync` acks on success, retries on an exception and dead-letters on `DeadLetter`. Corr-0 broker errors (an ack of a tag a lost connection held) go to the log instead of closing the connection.
+- `Arteria.Wolverine`: `UseArteria` adds the transport and a routing convention. Types without a local handler go to the topic named after their message type name; handled types bind to one subscription per app, named after `ServiceName` and shared by its instances. The subscription endpoint is inline, so acks follow the handler and failures reach `ISupportDeadLetterQueue`; with `RetryInBroker` (default) they go back to the broker for its retry policy.
+- Spike answers: Wolverine 6.63's `TransportBase`/`Endpoint`/`ISender`/`IListener` cover inline sends with confirms and manual acks; the SharedMemory transport was the template. In buffered mode Wolverine settles failures through its own dead letter storage, which is why the endpoint is inline.
+- Tests against a running broker: 5 client tests (handshake, refused token, 500 concurrent publishes delivered exactly once, a failing handler retried, an unknown topic refused) and 2 Wolverine tests with in-process hosts (two instances of the handling app split 40 events with none lost or duplicated; a handler failure is retried by the broker and succeeds). A manual run restarted the broker under a connected client: it reconnected, resubscribed and received a message published after the restart.
+
+Left for the Works integration: swap `UseRabbitMq` for `UseArteria` in both `configureEventBus` functions, check `BrokerOutbox` against it, run the 60-message outage test and two `Works.App` instances, and drop `some-rabbit`.
+
 ### 6.6 Operability and release
 
 - Admin HTTP, metrics, `ctl` (lag, peek, DLQ redrive and purge, snapshot), structured logs, `Containerfile`, example `arteria.toml`, README.

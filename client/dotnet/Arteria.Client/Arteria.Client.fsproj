@@ -10,6 +10,7 @@
   <ItemGroup>
     <Compile Include="Wire.fs" />
     <Compile Include="Connection.fs" />
+    <Compile Include="Client.fs" />
   </ItemGroup>
 
 </Project>

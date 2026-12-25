@@ -1,0 +1,307 @@
+namespace Arteria
+
+open System
+open System.Collections.Concurrent
+open System.Collections.Generic
+open System.Threading
+open System.Threading.Channels
+open System.Threading.Tasks
+open Arteria.Wire
+
+type ClientOptions =
+  { connection: ConnectionOptions
+    /// First delay before reconnecting; it doubles up to `reconnectMax`.
+    reconnectMin: TimeSpan
+    reconnectMax: TimeSpan
+    /// Messages per PUBLISH frame when publishes queue up.
+    maxBatch: int
+    /// Called with what the client does on its own: reconnects, errors the broker sent with corr 0.
+    log: string -> unit }
+
+  static member Default =
+    { connection = ConnectionOptions.Default
+      reconnectMin = TimeSpan.FromMilliseconds 200.0
+      reconnectMax = TimeSpan.FromSeconds 10.0
+      maxBatch = 256
+      log = ignore }
+
+/// Raise from a `SubscribeAsync` handler to dead-letter the message instead of retrying it.
+exception DeadLetter of reason: string
+
+type private PendingPublish =
+  { message: Message
+    reply: TaskCompletionSource<Outcome> }
+
+type private Consumer =
+  { subscription: string
+    credit: uint32
+    onDelivery: Delivery -> unit }
+
+/// A connection to the broker that comes back after failures. Declares and consumers are
+/// replayed on every new connection. Publishes are batched: concurrent `PublishAsync` calls
+/// share one PUBLISH frame and one broker fsync.
+///
+/// While the broker is unreachable, `PublishAsync` fails at once with BrokerError, so a caller
+/// with an outbox can store the message; it does not wait for the reconnect.
+type ArteriaClient(options: ClientOptions) =
+  let stop = new CancellationTokenSource()
+  let declares = List<Body>()
+  let consumers = ConcurrentDictionary<string, Consumer>()
+  let queue = Channel.CreateUnbounded<PendingPublish>(UnboundedChannelOptions(SingleReader = true))
+  let firstConnect = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+  let mutable current: Connection option = None
+  let mutable window: SemaphoreSlim = new SemaphoreSlim(256, 256)
+  let mutable loops: Task list = []
+
+  let log = options.log
+
+  let connected () =
+    match current with
+    | Some c when c.IsOpen -> c
+    | _ -> raise (BrokerError(Code.Protocol, "not connected to the broker"))
+
+  let route (d: Delivery) =
+    match consumers.TryGetValue d.subscription with
+    | true, c -> c.onDelivery d
+    | _ -> ()
+
+  let attach (c: Connection) (consumer: Consumer) =
+    task {
+      let! _ = c.Request(Subscribe(consumer.subscription, consumer.credit))
+      ()
+    }
+
+  let setUp (c: Connection) =
+    task {
+      c.OnDelivery <- route
+      c.OnError <- fun code text -> log $"broker error {code}: {text}"
+
+      let replay = lock declares (fun () -> List.ofSeq declares)
+
+      for d in replay do
+        let! _ = c.Request d
+        ()
+
+      for consumer in consumers.Values do
+        do! attach c consumer
+
+      window <- new SemaphoreSlim(int c.Session.maxInflight, int c.Session.maxInflight)
+      current <- Some c
+    }
+
+  let connectLoop () =
+    task {
+      let mutable delay = options.reconnectMin
+
+      while not stop.IsCancellationRequested do
+        try
+          let! c = Connection.ConnectAsync(options.connection, stop.Token)
+
+          try
+            do! setUp c
+          with e ->
+            do! c.CloseAsync()
+            raise e
+
+          firstConnect.TrySetResult() |> ignore
+          log $"connected to {options.connection.host}:{options.connection.port}"
+          delay <- options.reconnectMin
+          let! why = c.Closed
+          current <- None
+
+          if not stop.IsCancellationRequested then
+            log $"connection lost: {why.Message}"
+        with
+        | :? OperationCanceledException when stop.IsCancellationRequested -> ()
+        | e ->
+          log $"cannot connect: {e.Message}"
+
+          try
+            do! Task.Delay(delay, stop.Token)
+          with :? OperationCanceledException ->
+            ()
+
+          delay <- min options.reconnectMax (delay * 2.0)
+    }
+
+  let failAll (batch: PendingPublish list) (e: exn) =
+    for p in batch do
+      p.reply.TrySetException e |> ignore
+
+  let sendBatch (batch: PendingPublish list) =
+    task {
+      try
+        let c = connected ()
+
+        match! c.Request(Publish(batch |> List.map _.message)) with
+        | Confirm outcomes when outcomes.Length = batch.Length ->
+          for p, o in List.zip batch outcomes do
+            if o.code = 0us then
+              p.reply.TrySetResult o |> ignore
+            else
+              let code = LanguagePrimitives.EnumOfValue<uint16, Code> o.code
+              p.reply.TrySetException(BrokerError(code, $"publish to {p.message.topic} refused")) |> ignore
+        | other -> failAll batch (BrokerError(Code.Protocol, $"expected CONFIRM, got {other}"))
+      with e ->
+        failAll batch e
+    }
+
+  /// Takes queued publishes in batches and sends each batch without waiting for the previous
+  /// confirm; the window (`max_inflight`) bounds how many are out.
+  let publishLoop () =
+    task {
+      try
+        while not stop.IsCancellationRequested do
+          let! first = queue.Reader.ReadAsync(stop.Token)
+          let batch = List<PendingPublish>([ first ])
+          let mutable more = Unchecked.defaultof<PendingPublish>
+
+          while batch.Count < options.maxBatch && queue.Reader.TryRead(&more) do
+            batch.Add more
+
+          sendBatch (List.ofSeq batch) |> ignore
+      with :? OperationCanceledException ->
+        ()
+    }
+
+  /// Starts connecting and waits for the first connection, up to `timeout`. The client keeps
+  /// reconnecting in the background either way.
+  member _.StartAsync(?timeout: TimeSpan) : Task =
+    task {
+      if loops.IsEmpty then
+        loops <- [ Task.Run(fun () -> connectLoop () :> Task); Task.Run(fun () -> publishLoop () :> Task) ]
+
+      let wait = defaultArg timeout (TimeSpan.FromSeconds 10.0)
+
+      try
+        do! firstConnect.Task.WaitAsync(wait)
+      with :? TimeoutException ->
+        raise (BrokerError(Code.Protocol, $"broker at {options.connection.host}:{options.connection.port} not reachable in {wait}"))
+    }
+
+  member _.IsConnected =
+    match current with
+    | Some c -> c.IsOpen
+    | None -> false
+
+  member private _.Declare(body: Body) =
+    task {
+      lock declares (fun () -> if not (declares.Contains body) then declares.Add body)
+      let! _ = (connected ()).Request body
+      ()
+    }
+
+  /// Creates topic `name` if missing; `0` takes the broker default.
+  member this.DeclareTopicAsync(name: string, ?partitions: uint16) : Task =
+    this.Declare(DeclareTopic(name, defaultArg partitions 0us, 0UL, 0UL))
+
+  member this.DeclareSubscriptionAsync(name: string, topics: string list, ?mode: Mode, ?retry: Retry) : Task =
+    this.Declare(DeclareSubscription(name, List.sort topics, defaultArg mode Mode.Shared, defaultArg retry Retry.Default))
+
+  /// Publishes `message` and returns once the broker stored it durably. A refusal raises
+  /// BrokerError with the broker's code.
+  member _.PublishAsync(message: Message) : Task<Outcome> =
+    task {
+      connected () |> ignore
+      let w = window
+      do! w.WaitAsync()
+
+      try
+        let reply = TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        if not (queue.Writer.TryWrite { message = message; reply = reply }) then
+          raise (BrokerError(Code.ShuttingDown, "client is stopping"))
+
+        return! reply.Task
+      finally
+        w.Release() |> ignore
+    }
+
+  member this.PublishAsync(topic: string, body: byte[], ?key: string, ?headers: Header list, ?id: Id) : Task<Outcome> =
+    this.PublishAsync
+      { topic = topic
+        key = defaultArg key ""
+        id = defaultArg id (Id.New())
+        headers = defaultArg headers []
+        body = body }
+
+  /// Receives deliveries of `subscription` with `onDelivery`, called on the connection's read
+  /// loop. The caller acks or nacks each tag. Survives reconnects; tags of a lost connection are
+  /// no longer valid and the broker sends those messages again.
+  member _.Consume(subscription: string, credit: uint32, onDelivery: Delivery -> unit) : Task =
+    task {
+      let consumer =
+        { subscription = subscription
+          credit = credit
+          onDelivery = onDelivery }
+
+      consumers[subscription] <- consumer
+
+      match current with
+      | Some c when c.IsOpen -> do! attach c consumer
+      | _ -> ()
+    }
+
+  member _.StopConsuming(subscription: string) : Task =
+    task {
+      consumers.TryRemove subscription |> ignore
+
+      match current with
+      | Some c when c.IsOpen ->
+        let! _ = c.Request(Unsubscribe subscription)
+        ()
+      | _ -> ()
+    }
+
+  /// Acks without waiting; a broker refusal goes to `options.log`.
+  member _.AckAsync(tag: uint64) : Task = (connected ()).Send(Ack [ tag ])
+
+  member _.NackAsync(tag: uint64, dead: bool, reason: string, ?delay: TimeSpan) : Task =
+    let delayMs =
+      match delay with
+      | Some d -> uint32 (max 0.0 d.TotalMilliseconds)
+      | None -> 0u
+
+    let reasonText = if reason.Length > 1000 then reason.Substring(0, 1000) else reason
+    (connected ()).Send(Nack(tag, (if dead then Action.Dead else Action.Retry), delayMs, reasonText))
+
+  member _.ExtendAsync(tag: uint64, lease: TimeSpan) : Task =
+    (connected ()).Send(Extend(tag, uint32 lease.TotalMilliseconds))
+
+  /// Runs `handler` for every delivery, up to `credit` at a time. Success acks; DeadLetter
+  /// dead-letters; any other exception nacks for a retry with the exception message.
+  member this.SubscribeAsync(subscription: string, credit: uint32, handler: Delivery -> Task) : Task =
+    let run (d: Delivery) =
+      task {
+        try
+          try
+            do! handler d
+            do! this.AckAsync d.tag
+          with
+          | DeadLetter reason -> do! this.NackAsync(d.tag, true, reason)
+          | e -> do! this.NackAsync(d.tag, false, e.Message)
+        with e ->
+          log $"cannot settle delivery {d.tag}: {e.Message}"
+      }
+
+    this.Consume(subscription, credit, fun d -> Task.Run(fun () -> run d :> Task) |> ignore)
+
+  member _.DisposeAsync() : ValueTask =
+    ValueTask(
+      task {
+        stop.Cancel()
+        queue.Writer.TryComplete() |> ignore
+
+        match current with
+        | Some c -> do! c.CloseAsync()
+        | None -> ()
+
+        try
+          do! Task.WhenAll(loops)
+        with _ ->
+          ()
+      }
+    )
+
+  interface IAsyncDisposable with
+    member this.DisposeAsync() = this.DisposeAsync()

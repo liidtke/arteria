@@ -22,7 +22,7 @@ type ConnectionOptions =
       token = ""
       connectTimeout = TimeSpan.FromSeconds 5.0 }
 
-/// The broker refused a request, or closed the connection.
+/// The broker refused a request, or the connection failed.
 exception BrokerError of code: Code * text: string
 
 /// What the broker announced in WELCOME.
@@ -33,19 +33,24 @@ type Session =
 
 /// One TCP connection to the broker. Requests are matched to replies by `corr`; the broker's
 /// PINGs are answered, and the connection fails after three heartbeats without any frame.
+/// Deliveries and errors the broker sends with `corr` 0 go to `OnDelivery` and `OnError`.
 type Connection private (client: TcpClient, stream: NetworkStream, session: Session) =
   let pending = ConcurrentDictionary<uint32, TaskCompletionSource<Body>>()
   let writeLock = new SemaphoreSlim(1, 1)
   let stop = new CancellationTokenSource()
+  let closed = TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
   let mutable nextCorr = 0u
-  let mutable failure: exn option = None
-  let mutable reader: Task = Task.CompletedTask
+  let mutable onDelivery: Delivery -> unit = ignore
+  let mutable onError: Code -> string -> unit = fun _ _ -> ()
 
   let fail (e: exn) =
-    if failure.IsNone then failure <- Some e
+    if closed.TrySetResult e then
+      stop.Cancel()
 
-    for KeyValue(corr, tcs) in pending do
-      if pending.TryRemove corr |> fst then tcs.TrySetException e |> ignore
+      for KeyValue(corr, tcs) in pending do
+        if pending.TryRemove corr |> fst then tcs.TrySetException e |> ignore
+
+      client.Dispose()
 
   let write (frame: Frame) =
     task {
@@ -62,6 +67,7 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
     task {
       match frame.body with
       | Ping -> do! write { corr = frame.corr; body = Pong }
+      | Deliver d -> onDelivery d
       | Close(code, text) when frame.corr = 0u ->
         fail (BrokerError(LanguagePrimitives.EnumOfValue<uint16, Code> code, $"broker closed the connection: {text}"))
       | body ->
@@ -69,7 +75,7 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
         | true, tcs -> tcs.TrySetResult body |> ignore
         | _ ->
           match body with
-          | Error(code, text) -> fail (BrokerError(code, text))
+          | Error(code, text) -> onError code text
           | _ -> ()
     }
 
@@ -100,34 +106,62 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
       | e -> fail e
     }
 
-  member private _.Start() = reader <- Task.Run(fun () -> readLoop () :> Task)
+  member private _.Start() =
+    Task.Run(fun () -> readLoop () :> Task) |> ignore
 
   member _.Session = session
+
+  /// Called on the read loop for every DELIVER; keep it short.
+  member _.OnDelivery
+    with set (f: Delivery -> unit) = onDelivery <- f
+
+  /// Called for an ERROR with corr 0, such as an ACK of a tag that is no longer in flight.
+  member _.OnError
+    with set (f: Code -> string -> unit) = onError <- f
+
+  /// Completes with the reason once the connection is gone.
+  member _.Closed: Task<exn> = closed.Task
+
+  member _.IsOpen = not closed.Task.IsCompleted
 
   /// Sends `body` and waits for the broker's reply. An ERROR reply raises BrokerError.
   member _.Request(body: Body) : Task<Body> =
     task {
-      match failure with
-      | Some e -> return raise e
-      | None ->
-        let corr =
-          match Interlocked.Increment &nextCorr with
-          | 0u -> Interlocked.Increment &nextCorr
-          | c -> c
+      if closed.Task.IsCompleted then raise closed.Task.Result
 
-        let tcs =
-          TaskCompletionSource<Body>(TaskCreationOptions.RunContinuationsAsynchronously)
+      let corr =
+        match Interlocked.Increment &nextCorr with
+        | 0u -> Interlocked.Increment &nextCorr
+        | c -> c
 
-        pending[corr] <- tcs
+      let tcs =
+        TaskCompletionSource<Body>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+      pending[corr] <- tcs
+
+      try
         do! write { corr = corr; body = body }
+      with e ->
+        pending.TryRemove corr |> ignore
+        fail e
+        raise e
 
-        match! tcs.Task with
-        | Error(code, text) -> return raise (BrokerError(code, text))
-        | reply -> return reply
+      match! tcs.Task with
+      | Error(code, text) -> return raise (BrokerError(code, text))
+      | reply -> return reply
     }
 
-  /// Sends `body` with corr 0: the broker answers only if it fails.
-  member _.Send(body: Body) : Task = write { corr = 0u; body = body }
+  /// Sends `body` with corr 0: the broker answers only if it fails (to `OnError`).
+  member _.Send(body: Body) : Task =
+    task {
+      if closed.Task.IsCompleted then raise closed.Task.Result
+
+      try
+        do! write { corr = 0u; body = body }
+      with e ->
+        fail e
+        raise e
+    }
 
   member this.PingAsync() : Task =
     task {
@@ -136,29 +170,21 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
       | other -> raise (BrokerError(Code.Protocol, $"expected PONG, got {other}"))
     }
 
+  /// Closes the connection, telling the broker first when it can.
   member this.CloseAsync() : Task =
     task {
-      try
-        let! _ = this.Request(Close(0us, "")).WaitAsync(TimeSpan.FromSeconds 5.0)
-        ()
-      finally
-        stop.Cancel()
-        client.Dispose()
+      if this.IsOpen then
+        try
+          let! _ = this.Request(Close(0us, "")).WaitAsync(TimeSpan.FromSeconds 5.0)
+          ()
+        with _ ->
+          ()
+
+      fail (BrokerError(Code.Protocol, "connection closed"))
     }
 
   interface IAsyncDisposable with
-    member this.DisposeAsync() =
-      if client.Connected then
-        ValueTask(
-          task {
-            try
-              do! this.CloseAsync()
-            with _ ->
-              ()
-          }
-        )
-      else
-        ValueTask.CompletedTask
+    member this.DisposeAsync() = ValueTask(this.CloseAsync())
 
   /// Connects, sends HELLO and waits for WELCOME.
   static member ConnectAsync(options: ConnectionOptions, ?cancel: CancellationToken) : Task<Connection> =

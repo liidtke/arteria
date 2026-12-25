@@ -1,4 +1,6 @@
 <Solution>
   <Project Path="Arteria.Client.Tests/Arteria.Client.Tests.fsproj" />
   <Project Path="Arteria.Client/Arteria.Client.fsproj" />
+  <Project Path="Arteria.Wolverine.Tests/Arteria.Wolverine.Tests.fsproj" />
+  <Project Path="Arteria.Wolverine/Arteria.Wolverine.fsproj" />
 </Solution>
