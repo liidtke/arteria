@@ -182,6 +182,9 @@ and ArteriaTopic(transport: ArteriaTransport, name: string) as this =
   do
     this.BrokerRole <- "topic"
     this.EndpointName <- name
+    // Inline: a send waits for the broker's confirm, and a failure reaches the sending failure
+    // policies (an application outbox) instead of an in-memory retry buffer lost on restart.
+    this.Mode <- EndpointMode.Inline
 
   member _.TopicName = name
 
@@ -308,6 +311,19 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
       | :? ArteriaEnvelope as e -> transport.Client.NackAsync(e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
       | _ -> Task.CompletedTask
 
+/// A subscription for `messageType` marked as coming from a routing convention, like the ones
+/// Wolverine's own conventions add (`Subscription.ForConventionalType` is internal in 6.63).
+/// Unmarked, explicit routing would also treat it as a publish rule.
+module private Subscriptions =
+  let conventional (messageType: Type) =
+    let s = Subscription.ForType messageType
+
+    match typeof<Subscription>.GetProperty("IsFromConvention", Reflection.BindingFlags.NonPublic ||| Reflection.BindingFlags.Instance) with
+    | null -> ()
+    | p -> p.SetValue(s, true)
+
+    s
+
 /// Sends each message type no local handler takes to its topic, and binds every handled type
 /// to the app's subscription.
 type ArteriaRoutingConvention(transport: ArteriaTransport) =
@@ -341,11 +357,19 @@ type ArteriaRoutingConvention(transport: ArteriaTransport) =
 
         sub.IsListener <- true
 
-    member _.DiscoverSenders(messageType, _) =
+    member _.DiscoverSenders(messageType, runtime) =
       if handled.Contains messageType then
         Seq.empty
       else
-        Seq.singleton (transport.Topic(Naming.topicForType messageType) :> Endpoint)
+        let topic = transport.Topic(Naming.topicForType messageType)
+
+        // A subscription marks the endpoint as a sender, so `AllSenders` policies (the Works
+        // outbox's inline send and failure handling) apply when Wolverine compiles it.
+        lock topic (fun () ->
+          if not (topic.Subscriptions |> Seq.exists (fun s -> s.Matches messageType)) then
+            topic.Subscriptions.Add(Subscriptions.conventional messageType))
+
+        Seq.singleton (runtime.Endpoints.GetOrBuildSendingAgent(topic.Uri).Endpoint)
 
 [<Extension>]
 type ArteriaExtensions =

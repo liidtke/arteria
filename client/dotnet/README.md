@@ -33,7 +33,7 @@ opts.UseArteria(fun a ->
 |> ignore
 ```
 
-- **Sending:** a message type the app has no handler for is published to the topic named after its Wolverine message type name (characters outside `[A-Za-z0-9._-]` become `_`). The send waits for the broker's confirm, so a broker failure reaches Wolverine's sending failure policies (and `BrokerOutbox` in Works).
+- **Sending:** a message type the app has no handler for is published to the topic named after its Wolverine message type name (characters outside `[A-Za-z0-9._-]` become `_`). Topic endpoints are inline and carry a conventional subscription, so `AllSenders` policies apply to them; a send waits for the broker's confirm, and a broker failure reaches Wolverine's sending failure policies (and `BrokerOutbox` in Works).
 - **Receiving:** the app gets one subscription named after `WolverineOptions.ServiceName` (or `SubscriptionName`), bound to the topic of every type it handles. Every instance of the app shares it, so each message reaches one instance.
 - The subscription endpoint processes inline: the ack follows the handler. Parallelism comes from `Credit` (default 64).
 - **Failures:** when Wolverine gives up on a message (its default is at the first exception), the transport hands it back to the broker for a retry under `Retry`, and the broker dead-letters it after `max_attempts`. Set `RetryInBroker <- false` to dead-letter at once. Raising `Arteria.DeadLetter` always dead-letters.

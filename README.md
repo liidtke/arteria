@@ -2,7 +2,7 @@
 
 A small self-hosted message broker: one binary, at-least-once delivery, retries and dead letters, fanout to subscriptions and competing consumers inside each. Design: `docs/plan.md`. Wire protocol: `docs/protocol.md`.
 
-Status: phases 0 to 3 and most of 5. The broker runs: declare topics and subscriptions, publish with confirms after fsync, consume with credit, ack, nack with retry and dead letters, ordered and shared subscriptions, token permissions and clean shutdown. The F# client and a Wolverine transport work against it (`client/dotnet/README.md`). Operations: structured logs, Prometheus metrics, an admin API with `arteria ctl` (status, peek, dead letter redrive and purge, snapshots) and a container image. Not done: the Blood client (phase 4) and wiring Works to Arteria.
+Status: phases 0 to 3 and most of 5. The broker runs: declare topics and subscriptions, publish with confirms after fsync, consume with credit, ack, nack with retry and dead letters, ordered and shared subscriptions, token permissions and clean shutdown. The F# client and a Wolverine transport work against it (`client/dotnet/README.md`). Operations: structured logs, Prometheus metrics, an admin API with `arteria ctl` (status, peek, dead letter redrive and purge, snapshots) and a container image. Works (`~/Projects/works`) uses it for its integration events. Not done: the Blood client (phase 4).
 
 | Path | What |
 | --- | --- |
