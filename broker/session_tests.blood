@@ -1,0 +1,163 @@
+namespace arteria
+
+priv fn cfg() -> Config {
+    Config { tokens: [token_digest("secret")] }
+}
+
+priv fn push(mut s: Session, corr: u32, move body: arteria.wire.Body) fails { arteria.wire.Error } {
+    arteria.wire.encode(arteria.wire.Frame { corr, body }, mut s.inbox)?
+}
+
+priv fn hello(token: str) -> arteria.wire.Body {
+    .Hello { version: arteria.wire.VERSION, features: 0, name: "test", token: token.clone() }
+}
+
+/// Decodes every frame the session wrote and empties its outbox.
+priv fn drain(mut s: Session) -> Vec<arteria.wire.Frame> fails { arteria.wire.Error } {
+    let out: Vec<arteria.wire.Frame> = []
+    loop {
+        let .Some(n) = arteria.wire.frame_len(s.outbox, std.u32.MAX)? else { break }
+        out.push(arteria.wire.decode(s.outbox.view_of()[..n])?)
+        s.outbox.consume(n)
+        continue
+    }
+    out
+}
+
+priv fn ready(now: u64) -> Session fails { arteria.wire.Error } {
+    let s = Session.new(now)
+    push(mut s, 1, hello("secret"))?
+    s.receive(cfg(), now)
+    let _ = drain(mut s)?
+    s
+}
+
+priv fn error_code(f: arteria.wire.Frame) -> Option<arteria.wire.Code> {
+    match f.body {
+        .Error { code, .. } => .Some(code),
+        _ => .None,
+    }
+}
+
+test "HELLO with a known token gets WELCOME" {
+    let s = Session.new(0)
+    push(mut s, 7, hello("secret"))?
+    s.receive(cfg(), 0)
+    let got = drain(mut s)?
+    assert got.len() == 1
+    assert got[0].corr == 7
+    assert got[0].body == arteria.wire.Body.Welcome { version: 1, features: 0, max_frame: 1_114_112, max_inflight: 256, heartbeat_ms: 10_000 }
+    assert s.phase == .Ready
+    assert s.name == "test"
+}
+
+test "an unknown token is refused and the connection closes" {
+    let s = Session.new(0)
+    push(mut s, 1, hello("wrong"))?
+    s.receive(cfg(), 0)
+    let got = drain(mut s)?
+    assert error_code(got[0]) == .Some(arteria.wire.Code.Unauthorized)
+    assert s.phase == .Closing
+}
+
+test "no configured tokens refuses everyone" {
+    let s = Session.new(0)
+    push(mut s, 1, hello(""))?
+    s.receive(Config {}, 0)
+    assert error_code(drain(mut s)?[0]) == .Some(arteria.wire.Code.Unauthorized)
+}
+
+test "another version is refused" {
+    let s = Session.new(0)
+    push(mut s, 1, .Hello { version: 2, features: 0, name: "x", token: "secret" })?
+    s.receive(cfg(), 0)
+    assert error_code(drain(mut s)?[0]) == .Some(arteria.wire.Code.UnsupportedVersion)
+    assert s.phase == .Closing
+}
+
+test "anything before HELLO is a protocol error" {
+    let s = Session.new(0)
+    push(mut s, 1, .Ping)?
+    s.receive(cfg(), 0)
+    assert error_code(drain(mut s)?[0]) == .Some(arteria.wire.Code.Protocol)
+    assert s.phase == .Closing
+}
+
+test "a large frame before HELLO is refused from its length" {
+    let s = Session.new(0)
+    s.inbox.push_u32_be(arteria.wire.MAX_PREAUTH_FRAME + 1)
+    s.receive(cfg(), 0)
+    assert error_code(drain(mut s)?[0]) == .Some(arteria.wire.Code.TooLarge)
+    assert s.phase == .Closing
+}
+
+test "PING gets PONG with the same corr, and frames split across reads are joined" {
+    let s = ready(0)?
+    let whole = std.bytes.Bytes.new()
+    arteria.wire.encode(arteria.wire.Frame { corr: 42, body: .Ping }, mut whole)?
+    arteria.wire.encode(arteria.wire.Frame { corr: 43, body: .Ping }, mut whole)?
+    s.inbox.push_bytes(whole.view_of()[..5])
+    s.receive(cfg(), 1)
+    assert drain(mut s)?.is_empty()
+    s.inbox.push_bytes(whole.view_of()[5..])
+    s.receive(cfg(), 2)
+    let got = drain(mut s)?
+    assert got == [arteria.wire.Frame { corr: 42, body: .Pong }, arteria.wire.Frame { corr: 43, body: .Pong }]
+}
+
+test "CLOSE is answered and closes" {
+    let s = ready(0)?
+    push(mut s, 3, .Close { code: 0, text: "bye" })?
+    s.receive(cfg(), 1)
+    assert drain(mut s)? == [arteria.wire.Frame { corr: 3, body: .Close { code: 0, text: "" } }]
+    assert s.phase == .Closing
+}
+
+test "frames only the broker sends are refused" {
+    let s = ready(0)?
+    push(mut s, 3, .Ok)?
+    s.receive(cfg(), 1)
+    assert error_code(drain(mut s)?[0]) == .Some(arteria.wire.Code.Protocol)
+    assert s.phase == .Closing
+}
+
+test "a connection that never says HELLO is closed after the timeout" {
+    let s = Session.new(0)
+    s.tick(cfg(), 4_999_000_000)
+    assert s.phase == .Greeting
+    s.tick(cfg(), 5_000_000_000)
+    assert s.phase == .Closing
+    assert error_code(drain(mut s)?[0]) == .Some(arteria.wire.Code.Unauthorized)
+}
+
+test "an idle connection is pinged once, then closed after three heartbeats" {
+    let s = ready(0)?
+    s.tick(cfg(), 9_000_000_000)
+    assert drain(mut s)?.is_empty()
+    s.tick(cfg(), 10_000_000_000)
+    assert drain(mut s)? == [arteria.wire.Frame { corr: 0, body: .Ping }]
+    s.tick(cfg(), 20_000_000_000)
+    assert drain(mut s)?.is_empty()
+    s.tick(cfg(), 30_000_000_000)
+    assert s.phase == .Closing
+}
+
+test "any frame from the client resets the heartbeat" {
+    let s = ready(0)?
+    s.tick(cfg(), 10_000_000_000)
+    let _ = drain(mut s)?
+    push(mut s, 0, .Pong)?
+    s.receive(cfg(), 11_000_000_000)
+    s.tick(cfg(), 20_000_000_000)
+    assert drain(mut s)?.is_empty()
+    s.tick(cfg(), 21_000_000_000)
+    assert drain(mut s)? == [arteria.wire.Frame { corr: 0, body: .Ping }]
+    s.tick(cfg(), 40_000_000_000)
+    assert s.phase == .Ready
+}
+
+test "config reads tokens from the environment format" {
+    assert cfg().accepts("secret")
+    assert !cfg().accepts("Secret")
+    assert std.enc.hex_str(token_digest("secret")) == "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+}

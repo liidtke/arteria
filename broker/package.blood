@@ -1,0 +1,11 @@
+/// The Arteria broker: `arteria serve` and `arteria ctl` (`namespace arteria`).
+Package {
+    name: "arteria"
+    version: "0.1.0"
+    entry: "arteria.main"
+    deps: [
+        Dep { name: "arteria.wire", source: .Path { path: "../wire" }, caps: [] },
+    ]
+    caps: [.Net, .Clock, .Env, .Stdio]
+    test_caps: [.Net, .Clock, .Env, .Stdio]
+}

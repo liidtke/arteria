@@ -1,0 +1,223 @@
+/// The I/O loop: one thread, non-blocking sockets on one `std.sys.Poll` queue (epoll on Linux,
+/// kqueue on macOS), after `examples/kqueue_server.blood`. All broker state lives on this thread.
+namespace arteria
+
+/// The listener's poll token. A client's token is its descriptor plus one, below `2^31`.
+priv const LISTENER: u64 = 9223372036854775808
+
+/// How long one `wait` may block, so timers run at least this often.
+priv const TICK_NS: u64 = 250_000_000
+
+/// Bytes read from a socket per readiness event.
+priv const READ_CHUNK: u64 = 65536
+
+pub struct Server {
+    priv cfg: Config,
+    priv conns: Map<i32, Session>,
+}
+
+/// What one socket call did.
+@derive(Copy)
+priv enum Step {
+    Moved(u64)
+    Blocked
+    Ended
+    Failed
+}
+
+priv fn step_of(err: std.sys.IoError) -> Step {
+    match err.kind {
+        .WouldBlock => .Blocked,
+        .Other(code) => if code == std.os.EINTR { .Blocked } else { .Failed },
+        _ => .Failed,
+    }
+}
+
+priv fn watch_token(mut poll: std.sys.Poller, fd: i32, raw: u64, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            try {
+                std.sys.Poll.register(mut poll, fd, token, interest)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        },
+    }
+}
+
+priv fn watch(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
+    watch_token(mut poll, fd, fd.to_u64() + 1, interest)
+}
+
+priv fn close_fd(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let got: Step = try {
+        let n = std.sys.Net.recv_upto(f, mut into, READ_CHUNK)?
+        if n == 0 { .Ended } else { .Moved(n) }
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    got
+}
+
+priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let put: Step = try {
+        .Moved(std.sys.Net.send_from(f, tx, from)?)
+    } catch { err => step_of(err) }
+    let _ = std.os.into_raw(move f)
+    put
+}
+
+/// Writes the outbox until it is empty or the socket is full, then watches the socket for what
+/// comes next: writable while bytes remain (reads pause, which pushes back on the client),
+/// readable otherwise. Returns whether the connection stays open.
+priv fn flush(mut poll: std.sys.Poller, fd: i32, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net } {
+    let sent: Step = loop (at: u64 = 0) {
+        if at == s.outbox.len() { break .Moved(at) }
+        match write_some(fd, s.outbox, at) {
+            .Moved(n) => continue(at + n),
+            .Blocked => break .Moved(at),
+            _ => break .Failed,
+        }
+    }
+    let .Moved(n) = sent else { return false }
+    s.outbox.consume(n)
+    if s.outbox.is_empty() && s.phase == .Closing { return false }
+    let interest = if s.outbox.is_empty() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+    watch(mut poll, fd, interest)
+}
+
+priv fn hang_up(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+    std.sys.Poll.deregister(mut poll, fd) ?? ()
+    close_fd(fd)
+}
+
+priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    loop {
+        let l = std.os.from_raw(listener)
+        let next: Option<std.os.Fd> = try {
+            .Some(std.sys.Net.accept_nonblocking(l)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let _ = std.os.into_raw(move l)
+        let .Some(client) = next else { break }
+        let fd = std.os.into_raw(move client)
+        if srv.conns.len() >= srv.cfg.max_connections {
+            close_fd(fd)
+        } else if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+            srv.conns.insert(fd, Session.new(std.sys.Clock.now()))
+        } else {
+            close_fd(fd)
+        }
+        continue
+    }
+}
+
+priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let .Some(s) = srv.conns.remove(fd) else { return }
+    if ev.error {
+        hang_up(mut poll, fd)
+        return
+    }
+    if ev.readable && s.phase != .Closing {
+        match read_some(fd, mut s.inbox) {
+            .Moved(_) => s.receive(srv.cfg, std.sys.Clock.now()),
+            .Blocked => {},
+            _ => {
+                hang_up(mut poll, fd)
+                return
+            },
+        }
+    }
+    if flush(mut poll, fd, mut s) {
+        srv.conns.insert(fd, move s)
+    } else {
+        hang_up(mut poll, fd)
+    }
+}
+
+/// Runs every connection's timers and writes what they queued.
+priv fn tick_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let fds: Vec<i32> = srv.conns.keys_view().to_vec()
+    for fd in fds {
+        let .Some(s) = srv.conns.remove(fd) else { continue }
+        let before = s.outbox.len()
+        s.tick(srv.cfg, now)
+        let open = if s.outbox.len() > before || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
+        if open {
+            srv.conns.insert(fd, move s)
+        } else {
+            hang_up(mut poll, fd)
+        }
+    }
+}
+
+/// Serves on raw `listener` until waiting on the poll queue fails, and returns that failure.
+priv fn run(cfg: Config, listener: i32, mut poll: std.sys.Poller) -> std.sys.IoError needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+    let srv = Server { cfg: cfg.clone(), conns: Map.new() }
+    if !watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable)) {
+        return std.sys.io(std.sys.IoKind.Invalid, "listener")
+    }
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let last_tick = std.sys.Clock.now()
+    loop {
+        let failed: Option<std.sys.IoError> = try {
+            let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(TICK_NS))?
+            for ev in ready {
+                if ev.token.raw == LISTENER {
+                    accept_all(mut srv, mut poll, listener)
+                } else {
+                    on_client(mut srv, mut poll, (ev.token.raw - 1).to_i32(), ev)
+                }
+            }
+            let now = std.sys.Clock.now()
+            if now - last_tick >= TICK_NS {
+                tick_all(mut srv, mut poll)
+                last_tick = now
+            }
+            .None
+        } catch {
+            err => .Some(err),
+        }
+        if failed is .Some(e) { break e }
+        continue
+    }
+}
+
+/// Listens on `cfg.addr:cfg.port` and serves until the poll queue fails.
+pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } fails { std.sys.IoError, std.Malformed } {
+    let addr = std.sys.SocketAddr.parse_ip(cfg.addr, cfg.port)?
+    let listener = std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    let blocked: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
+    let raw = std.os.into_raw(move listener)
+    if blocked is .Err(e) {
+        close_fd(raw)
+        fail e
+    }
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    match move opened {
+        .Err(e) => {
+            close_fd(raw)
+            fail e
+        },
+        .Ok(queue) => {
+            let q = queue
+            let stopped = run(cfg, raw, mut q)
+            std.sys.Poll.close(mut q) ?? ()
+            close_fd(raw)
+            fail stopped
+        },
+    }
+}

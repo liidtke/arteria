@@ -1,0 +1,75 @@
+/// Broker settings. Phase 0 reads them from the environment; `arteria.toml` replaces that in
+/// phase 3 (`docs/plan.md#63-broker`).
+namespace arteria
+
+pub const DEFAULT_PORT: u16 = 5680
+
+/// Broker limits and timers. Every field has a default; none grows without bound.
+pub struct Config {
+    /// IPv4 address to listen on.
+    pub addr: str = "127.0.0.1",
+    pub port: u16 = DEFAULT_PORT,
+    /// SHA-256 digests of the accepted tokens. Empty refuses every client.
+    pub tokens: Vec<[u8; 32]> = [],
+    /// Largest frame after `WELCOME`: a 1 MiB body plus room for its headers.
+    pub max_frame: u32 = 1_114_112,
+    /// Unconfirmed publishes a connection may have.
+    pub max_inflight: u32 = 256,
+    pub heartbeat_ms: u32 = 10_000,
+    /// How long a connection may stay before `HELLO`.
+    pub hello_timeout_ms: u32 = 5_000,
+    pub max_connections: u64 = 1024,
+}
+
+@derive(Eq, Show)
+pub struct ConfigError {
+    pub text: str,
+}
+
+/// The SHA-256 digest a config stores for `token`.
+pub fn token_digest(token: str) -> [u8; 32] {
+    std.crypto.sha256(std.bytes.of_str(token))
+}
+
+priv fn parse_digest(hex: str) -> [u8; 32] fails { ConfigError } {
+    let raw = std.enc.hex_decode_vec(hex) ?? fail ConfigError { text: "token digest is not hex: $hex" }
+    if raw.len() != 32 { fail ConfigError { text: "token digest must be 64 hex characters: $hex" } }
+    let out: [u8; 32] = [0; 32]
+    for i in 0..32 {
+        out[i] = raw[i]
+    }
+    out
+}
+
+/// Reads `ARTERIA_ADDR`, `ARTERIA_PORT` and `ARTERIA_TOKENS` (comma-separated SHA-256 hex
+/// digests, from `arteria hash-token`).
+pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
+    let cfg = Config {}
+    if std.sys.Env.var("ARTERIA_ADDR") is .Some(a) {
+        cfg.addr = a.trim()
+    }
+    if std.sys.Env.var("ARTERIA_PORT") is .Some(p) {
+        let n = std.num.parse_u64(p.trim()) ?? 0
+        if n == 0 || n > 65535 { fail ConfigError { text: "ARTERIA_PORT must be 1 to 65535" } }
+        cfg.port = n.to_u16()
+    }
+    if std.sys.Env.var("ARTERIA_TOKENS") is .Some(list) {
+        for part in list.split(",") {
+            let hex = part.trim()
+            if !hex.is_empty() {
+                cfg.tokens.push(parse_digest(hex)?)
+            }
+        }
+    }
+    cfg
+}
+
+/// Whether `token` is one of the configured tokens, compared in constant time per digest.
+pub fn Config.accepts(cfg: Config, token: str) -> bool {
+    let digest = token_digest(token)
+    let found = false
+    for t in cfg.tokens {
+        if std.crypto.ct_eq(t, digest) { found = true }
+    }
+    found
+}

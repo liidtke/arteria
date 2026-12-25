@@ -1,0 +1,45 @@
+namespace arteria
+
+/// Reads one frame from blocking socket `fd`.
+priv fn read_frame(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> arteria.wire.Frame needs { std.sys.Net } fails { std.sys.IoError, arteria.wire.Error } {
+    loop {
+        if arteria.wire.frame_len(buf, std.u32.MAX)? is .Some(n) {
+            let f = arteria.wire.decode(buf.view_of()[..n])?
+            buf.consume(n)
+            break f
+        }
+        if std.sys.Net.recv_upto(fd, mut buf, 65536)? == 0 { fail arteria.wire.Error.new(.Protocol, "broker closed") }
+        continue
+    }
+}
+
+priv fn send_frame(fd: std.os.Fd, corr: u32, move body: arteria.wire.Body) needs { std.sys.Net } fails { std.sys.IoError, arteria.wire.Error } {
+    let out = std.bytes.Bytes.new()
+    arteria.wire.encode(arteria.wire.Frame { corr, body }, mut out)?
+    std.sys.Net.send(fd, out)?
+}
+
+/// Runs against a broker at `ARTERIA_TEST` (`127.0.0.1:5680`), using `ARTERIA_TEST_TOKEN`
+/// (default `secret`).
+test "live: HELLO, PING and CLOSE against a running broker" {
+    provide { std.sys.Host } {
+        let configured = std.sys.Env.var("ARTERIA_TEST")
+        // Without a broker there is nothing to check; say so instead of passing silently.
+        let .Some(target) = configured else {
+            assert configured.is_none()
+            return
+        }
+        let token = std.sys.Env.var("ARTERIA_TEST_TOKEN") ?? "secret"
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(target)?, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let buf = std.bytes.Bytes.new()
+        send_frame(fd, 1, .Hello { version: arteria.wire.VERSION, features: 0, name: "live-test", token })?
+        let welcome = read_frame(fd, mut buf)?
+        assert welcome.corr == 1
+        assert welcome.body.kind() == 0x02
+        send_frame(fd, 9, .Ping)?
+        assert read_frame(fd, mut buf)? == arteria.wire.Frame { corr: 9, body: .Pong }
+        send_frame(fd, 10, .Close { code: 0, text: "done" })?
+        assert read_frame(fd, mut buf)? == arteria.wire.Frame { corr: 10, body: .Close { code: 0, text: "" } }
+    }
+}

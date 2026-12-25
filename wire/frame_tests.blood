@@ -1,0 +1,170 @@
+namespace arteria.wire
+
+priv fn id1() -> Id {
+    Id { hi: 0x0102030405060708, lo: 0x090a0b0c0d0e0f10 }
+}
+
+priv fn round_trip(f: Frame) -> Frame fails { Error } {
+    let out = std.bytes.Bytes.new()
+    encode(f, mut out)?
+    let n = frame_len(out, 1_048_576)? ?? fail Error.new(.Protocol, "incomplete")
+    assert n == out.len()
+    decode(out)?
+}
+
+/// One frame of every kind, named after its golden file in `testdata/frames/`.
+priv struct Sample {
+    name: str,
+    frame: Frame,
+}
+
+priv fn samples() -> Vec<Sample> {
+    [
+        Sample { name: "hello", frame: Frame { corr: 1, body: .Hello { version: VERSION, features: 0, name: "works-app", token: "secret" } } },
+        Sample { name: "welcome", frame: Frame { corr: 1, body: .Welcome { version: VERSION, features: 0, max_frame: 1_048_576, max_inflight: 256, heartbeat_ms: 10_000 } } },
+        Sample { name: "ok", frame: Frame { corr: 2, body: .Ok } },
+        Sample { name: "error", frame: Frame { corr: 3, body: .Error { code: .Conflict, text: "partitions differ" } } },
+        Sample { name: "ping", frame: Frame { corr: 4, body: .Ping } },
+        Sample { name: "pong", frame: Frame { corr: 4, body: .Pong } },
+        Sample { name: "close", frame: Frame { corr: 0, body: .Close { code: 0, text: "bye" } } },
+        Sample { name: "declare_topic", frame: Frame { corr: 5, body: .DeclareTopic { name: "PaymentConfirmed", partitions: 4, max_bytes: 0, max_age_ms: 604_800_000 } } },
+        Sample { name: "declare_subscription", frame: Frame { corr: 6, body: .DeclareSubscription { name: "works-app", topics: ["PaymentConfirmed", "UserCreated"], mode: .Ordered, retry: Retry { max_attempts: 5, min_ms: 1000, max_ms: 300_000 } } } },
+        Sample { name: "publish", frame: Frame { corr: 7, body: .Publish([
+            Message { topic: "PaymentConfirmed", key: "org-2", id: id1(), headers: [Header { key: "type", value: "PaymentConfirmed" }], body: std.bytes.of_str("{\"id\":1}") },
+            Message { topic: "UserCreated", id: Id { hi: 0, lo: 1 } },
+        ]) } },
+        Sample { name: "confirm", frame: Frame { corr: 7, body: .Confirm([Outcome { partition: 1, offset: 42 }, Outcome { code: Code.Full.to_u16() }]) } },
+        Sample { name: "subscribe", frame: Frame { corr: 8, body: .Subscribe { subscription: "works-app", credit: 16 } } },
+        Sample { name: "credit", frame: Frame { corr: 0, body: .Credit { subscription: "works-app", credit: 32 } } },
+        Sample { name: "deliver", frame: Frame { corr: 0, body: .Deliver(Delivery { tag: 9, subscription: "works-app", topic: "PaymentConfirmed", partition: 1, offset: 42, attempt: 2, timestamp_ms: 1_766_000_000_000, id: id1(), key: "org-2", headers: [Header { key: "type", value: "PaymentConfirmed" }], body: std.bytes.of_str("{}") }) } },
+        Sample { name: "ack", frame: Frame { corr: 0, body: .Ack([9, 10, 11]) } },
+        Sample { name: "nack", frame: Frame { corr: 10, body: .Nack { tag: 9, action: .Dead, delay_ms: 0, reason: "invalid document" } } },
+        Sample { name: "extend", frame: Frame { corr: 11, body: .Extend { tag: 9, lease_ms: 60_000 } } },
+        Sample { name: "unsubscribe", frame: Frame { corr: 12, body: .Unsubscribe("works-app") } },
+    ]
+}
+
+test "every frame kind round-trips" {
+    for s in samples() {
+        assert round_trip(s.frame)? == s.frame
+    }
+}
+
+test "kinds are distinct" {
+    let seen: Set<u8> = []
+    for s in samples() {
+        let _ = seen.insert(s.frame.body.kind())
+    }
+    assert seen.len() == 18
+}
+
+test "codes map to their wire values" {
+    assert Code.Protocol.to_u16() == 1
+    assert Code.Internal.to_u16() == 13
+    assert Code.from_u16(8) == .Some(Code.Full)
+    assert Code.from_u16(0) == .None
+    assert Code.from_u16(14) == .None
+}
+
+test "a ping is nine bytes" {
+    let out = std.bytes.Bytes.new()
+    encode(Frame { corr: 0x01020304, body: .Ping }, mut out)?
+    assert std.enc.hex_str(out) == "000000050501020304"
+}
+
+test "frame_len waits for the whole frame" {
+    let out = std.bytes.Bytes.new()
+    encode(Frame { corr: 1, body: .Unsubscribe("abc") }, mut out)?
+    assert frame_len(out.view_of()[..3], 1024)? == .None
+    assert frame_len(out.view_of()[..out.len() - 1], 1024)? == .None
+    assert frame_len(out, 1024)? == .Some(out.len())
+}
+
+test "frame_len reads the first of two frames" {
+    let out = std.bytes.Bytes.new()
+    encode(Frame { corr: 1, body: .Ping }, mut out)?
+    encode(Frame { corr: 2, body: .Pong }, mut out)?
+    assert frame_len(out, 1024)? == .Some(9)
+    let second = decode(out.view_of()[9..])?
+    assert second == Frame { corr: 2, body: .Pong }
+}
+
+priv fn refusal(raw: [u8], max_frame: u32) -> Code {
+    try {
+        let n = frame_len(raw, max_frame)? ?? 0
+        let _ = decode(raw[..n])?
+        Code.Internal
+    } catch {
+        Error { code, .. } => code,
+    }
+}
+
+priv fn hex(s: str) -> Vec<u8> {
+    std.enc.hex_decode_vec(s) ?? []
+}
+
+test "malformed frames are refused" {
+    // length below the minimum
+    assert refusal(hex("000000040500000000"), 1024) == Code.Protocol
+    // length over the limit, refused from the first four bytes
+    assert refusal(hex("00010000"), 1024) == Code.TooLarge
+    // unknown kind
+    assert refusal(hex("00000005ff00000000"), 1024) == Code.Protocol
+    // PING with a trailing byte
+    assert refusal(hex("000000060500000000aa"), 1024) == Code.Protocol
+    // UNSUBSCRIBE whose string runs past the frame
+    assert refusal(hex("00000008360000000000ff61"), 1024) == Code.Protocol
+    // UNSUBSCRIBE with invalid UTF-8
+    assert refusal(hex("0000000836000000000001ff"), 1024) == Code.Protocol
+    // ERROR with an unknown code
+    assert refusal(hex("00000009040000000000630000"), 1024) == Code.Protocol
+}
+
+test "encode refuses strings over 65535 bytes and leaves the buffer as it was" {
+    let out = std.bytes.Bytes.new()
+    encode(Frame { corr: 1, body: .Ping }, mut out)?
+    let long = std.text.repeat("a", 65536)
+    let failed = try {
+        encode(Frame { corr: 2, body: .Unsubscribe(long) }, mut out)?
+        false
+    } catch {
+        Error { code, .. } => code == Code.Invalid,
+    }
+    assert failed
+    assert out.len() == 9
+}
+
+test "names" {
+    assert is_name("PaymentConfirmed")
+    assert is_name("works-app.v2_x")
+    assert !is_name("")
+    assert !is_name("$$dlq.works-app")
+    assert !is_name("a b")
+    assert !is_name(std.text.repeat("a", 201))
+}
+
+/// The golden frame directory, from the workspace root or from `wire/`.
+priv fn golden_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists("testdata/frames")? { "testdata/frames" } else { "../testdata/frames" }
+}
+
+/// Every client encodes and decodes these bytes exactly (`testdata/frames/*.hex`). Set
+/// `ARTERIA_WRITE_GOLDEN=1` to rewrite them after a deliberate protocol change.
+test "frames match their golden files" {
+    provide { std.sys.Host } {
+        let dir = golden_dir()?
+        let write = std.sys.Env.var("ARTERIA_WRITE_GOLDEN") is .Some(_)
+        for s in samples() {
+            let out = std.bytes.Bytes.new()
+            encode(s.frame, mut out)?
+            let hex = std.enc.hex_str(out)
+            let path = std.path.join(dir, "${s.name}.hex")
+            if write {
+                std.sys.write_text(path, "$hex\n")?
+            }
+            let golden = std.sys.Fs.read_text(path)?.trim()
+            assert hex == golden
+            assert decode(std.enc.hex_decode_vec(golden)?)? == s.frame
+        }
+    }
+}

@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Arteria.Client.Tests/Arteria.Client.Tests.fsproj" />
+  <Project Path="Arteria.Client/Arteria.Client.fsproj" />
+</Solution>

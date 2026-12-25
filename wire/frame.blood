@@ -1,0 +1,480 @@
+/// Frames: `len u32 | kind u8 | corr u32 | payload` (`docs/protocol.md#frame`).
+namespace arteria.wire
+
+/// The payload of a frame, one variant per kind.
+@derive(Eq, Show)
+pub enum Body {
+    Hello { version: u16, features: u64, name: str, token: str }
+    Welcome { version: u16, features: u64, max_frame: u32, max_inflight: u32, heartbeat_ms: u32 }
+    Ok
+    Error { code: Code, text: str }
+    Ping
+    Pong
+    Close { code: u16, text: str }
+    DeclareTopic { name: str, partitions: u16, max_bytes: u64, max_age_ms: u64 }
+    DeclareSubscription { name: str, topics: Vec<str>, mode: Mode, retry: Retry }
+    Publish(Vec<Message>)
+    Confirm(Vec<Outcome>)
+    Subscribe { subscription: str, credit: u32 }
+    Credit { subscription: str, credit: u32 }
+    Deliver(Delivery)
+    Ack(Vec<u64>)
+    Nack { tag: u64, action: Action, delay_ms: u32, reason: str }
+    Extend { tag: u64, lease_ms: u32 }
+    Unsubscribe(str)
+}
+
+@derive(Eq, Show)
+pub struct Frame {
+    pub corr: u32,
+    pub body: Body,
+}
+
+pub fn Body.kind(b: Body) -> u8 {
+    match b {
+        .Hello { .. } => 0x01,
+        .Welcome { .. } => 0x02,
+        .Ok => 0x03,
+        .Error { .. } => 0x04,
+        .Ping => 0x05,
+        .Pong => 0x06,
+        .Close { .. } => 0x07,
+        .DeclareTopic { .. } => 0x10,
+        .DeclareSubscription { .. } => 0x11,
+        .Publish(_) => 0x20,
+        .Confirm(_) => 0x21,
+        .Subscribe { .. } => 0x30,
+        .Credit { .. } => 0x31,
+        .Deliver(_) => 0x32,
+        .Ack(_) => 0x33,
+        .Nack { .. } => 0x34,
+        .Extend { .. } => 0x35,
+        .Unsubscribe(_) => 0x36,
+    }
+}
+
+/// An `ERROR` frame body for `e`.
+pub fn Body.of_error(e: Error) -> Body {
+    Body.Error { code: e.code, text: e.text.clone() }
+}
+
+// ---- encoding ----
+
+priv fn too_long(what: str) -> Error {
+    Error.new(.Invalid, "$what is too long")
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) fails { Error } {
+    if s.len() > MAX_SHORT { fail too_long("string") }
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn put_bytes(mut out: std.bytes.Bytes, b: [u8]) fails { Error } {
+    if b.len() > std.u32.MAX.to_u64() { fail too_long("body") }
+    out.push_u32_be(b.len().to_u32())
+    out.push_bytes(b)
+}
+
+priv fn put_count(mut out: std.bytes.Bytes, n: u64) fails { Error } {
+    if n > MAX_SHORT { fail too_long("list") }
+    out.push_u16_be(n.to_u16())
+}
+
+priv fn put_id(mut out: std.bytes.Bytes, id: Id) {
+    out.push_u64_be(id.hi)
+    out.push_u64_be(id.lo)
+}
+
+priv fn put_headers(mut out: std.bytes.Bytes, hs: [Header]) fails { Error } {
+    put_count(mut out, hs.len())?
+    for h in hs {
+        put_str(mut out, h.key)?
+        put_str(mut out, h.value)?
+    }
+}
+
+priv fn mode_byte(m: Mode) -> u8 {
+    match m {
+        .Shared => 0,
+        .Ordered => 1,
+    }
+}
+
+priv fn backoff_byte(b: Backoff) -> u8 {
+    match b {
+        .Exponential => 0,
+        .Fixed => 1,
+    }
+}
+
+priv fn action_byte(a: Action) -> u8 {
+    match a {
+        .Retry => 0,
+        .Dead => 1,
+    }
+}
+
+priv fn put_retry(mut out: std.bytes.Bytes, r: Retry) {
+    out.push_u16_be(r.max_attempts)
+    out.push_byte(backoff_byte(r.backoff))
+    out.push_u32_be(r.min_ms)
+    out.push_u32_be(r.max_ms)
+    out.push_u32_be(r.lease_ms)
+}
+
+priv fn put_message(mut out: std.bytes.Bytes, m: Message) fails { Error } {
+    put_str(mut out, m.topic)?
+    put_str(mut out, m.key)?
+    put_id(mut out, m.id)
+    put_headers(mut out, m.headers)?
+    put_bytes(mut out, m.body)?
+}
+
+priv fn put_delivery(mut out: std.bytes.Bytes, d: Delivery) fails { Error } {
+    out.push_u64_be(d.tag)
+    put_str(mut out, d.subscription)?
+    put_str(mut out, d.topic)?
+    out.push_u16_be(d.partition)
+    out.push_u64_be(d.offset)
+    out.push_u16_be(d.attempt)
+    out.push_u64_be(d.timestamp_ms)
+    put_id(mut out, d.id)
+    put_str(mut out, d.key)?
+    put_headers(mut out, d.headers)?
+    put_bytes(mut out, d.body)?
+}
+
+priv fn put_body(mut out: std.bytes.Bytes, b: Body) fails { Error } {
+    match b {
+        .Hello { version, features, name, token } => {
+            out.push_u16_be(version)
+            out.push_u64_be(features)
+            put_str(mut out, name)?
+            put_str(mut out, token)?
+        },
+        .Welcome { version, features, max_frame, max_inflight, heartbeat_ms } => {
+            out.push_u16_be(version)
+            out.push_u64_be(features)
+            out.push_u32_be(max_frame)
+            out.push_u32_be(max_inflight)
+            out.push_u32_be(heartbeat_ms)
+        },
+        .Ok | .Ping | .Pong => {},
+        .Error { code, text } => {
+            out.push_u16_be(code.to_u16())
+            put_str(mut out, text)?
+        },
+        .Close { code, text } => {
+            out.push_u16_be(code)
+            put_str(mut out, text)?
+        },
+        .DeclareTopic { name, partitions, max_bytes, max_age_ms } => {
+            put_str(mut out, name)?
+            out.push_u16_be(partitions)
+            out.push_u64_be(max_bytes)
+            out.push_u64_be(max_age_ms)
+        },
+        .DeclareSubscription { name, topics, mode, retry } => {
+            put_str(mut out, name)?
+            put_count(mut out, topics.len())?
+            for t in topics {
+                put_str(mut out, t)?
+            }
+            out.push_byte(mode_byte(mode))
+            put_retry(mut out, retry)
+        },
+        .Publish(messages) => {
+            put_count(mut out, messages.len())?
+            for m in messages {
+                put_message(mut out, m)?
+            }
+        },
+        .Confirm(outcomes) => {
+            put_count(mut out, outcomes.len())?
+            for o in outcomes {
+                out.push_u16_be(o.code)
+                out.push_u16_be(o.partition)
+                out.push_u64_be(o.offset)
+            }
+        },
+        .Subscribe { subscription, credit } | .Credit { subscription, credit } => {
+            put_str(mut out, subscription)?
+            out.push_u32_be(credit)
+        },
+        .Deliver(d) => put_delivery(mut out, d)?,
+        .Ack(tags) => {
+            put_count(mut out, tags.len())?
+            for t in tags {
+                out.push_u64_be(t)
+            }
+        },
+        .Nack { tag, action, delay_ms, reason } => {
+            out.push_u64_be(tag)
+            out.push_byte(action_byte(action))
+            out.push_u32_be(delay_ms)
+            put_str(mut out, reason)?
+        },
+        .Extend { tag, lease_ms } => {
+            out.push_u64_be(tag)
+            out.push_u32_be(lease_ms)
+        },
+        .Unsubscribe(subscription) => put_str(mut out, subscription)?,
+    }
+}
+
+/// Appends `f` to `out`. On failure `out` is left as it was.
+pub fn encode(f: Frame, mut out: std.bytes.Bytes) fails { Error } {
+    let start = out.len()
+    out.push_u32_be(0)
+    out.push_byte(f.body.kind())
+    out.push_u32_be(f.corr)
+    let done: Result<(), Error> = try put_body(mut out, f.body)
+    if done is .Err(e) {
+        out.truncate(start)
+        fail e
+    }
+    let len = out.len() - start - 4
+    if len > std.u32.MAX.to_u64() {
+        out.truncate(start)
+        fail too_long("frame")
+    }
+    out.put_u32_be(start, len.to_u32())
+}
+
+// ---- decoding ----
+
+/// The length of the first frame in `buf`, including its `len` field, or `.None` when `buf`
+/// does not hold all of it yet. Fails `TooLarge` past `max_frame` and `Protocol` under the
+/// minimum length, before the rest of the frame arrives.
+pub fn frame_len(buf: [u8], max_frame: u32) -> Option<u64> fails { Error } {
+    if buf.len() < 4 { return .None }
+    let len = std.bytes.load_u32_be(buf, 0)
+    if len < 5 { fail Error.new(.Protocol, "frame length $len is below 5") }
+    if len > max_frame { fail Error.new(.TooLarge, "frame length $len is over $max_frame") }
+    let total = len.to_u64() + 4
+    if buf.len() < total { .None } else { .Some(total) }
+}
+
+priv fn short() -> Error {
+    Error.new(.Protocol, "frame ended early")
+}
+
+priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
+    r.u8() ?? fail short()
+}
+
+priv fn get_u16(mut r: std.bytes.Reader) -> u16 fails { Error } {
+    r.u16_be() ?? fail short()
+}
+
+priv fn get_u32(mut r: std.bytes.Reader) -> u32 fails { Error } {
+    r.u32_be() ?? fail short()
+}
+
+priv fn get_u64(mut r: std.bytes.Reader) -> u64 fails { Error } {
+    r.u64_be() ?? fail short()
+}
+
+priv fn get_str(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = get_u16(mut r)?.to_u64()
+    let raw = r.take(n) ?? fail short()
+    std.text.from_utf8_slice(raw) ?? fail Error.new(.Protocol, "string is not UTF-8")
+}
+
+priv fn get_bytes(mut r: std.bytes.Reader) -> Vec<u8> fails { Error } {
+    let n = get_u32(mut r)?.to_u64()
+    let raw = r.take(n) ?? fail short()
+    raw.to_vec()
+}
+
+priv fn get_id(mut r: std.bytes.Reader) -> Id fails { Error } {
+    let hi = get_u64(mut r)?
+    let lo = get_u64(mut r)?
+    Id { hi, lo }
+}
+
+priv fn get_headers(mut r: std.bytes.Reader) -> Vec<Header> fails { Error } {
+    let n = get_u16(mut r)?.to_u64()
+    let out: Vec<Header> = []
+    for _ in 0..n {
+        let key = get_str(mut r)?
+        let value = get_str(mut r)?
+        out.push(Header { key, value })
+    }
+    out
+}
+
+priv fn get_mode(mut r: std.bytes.Reader) -> Mode fails { Error } {
+    match get_u8(mut r)? {
+        0 => .Shared,
+        1 => .Ordered,
+        n => fail Error.new(.Protocol, "unknown mode $n"),
+    }
+}
+
+priv fn get_action(mut r: std.bytes.Reader) -> Action fails { Error } {
+    match get_u8(mut r)? {
+        0 => .Retry,
+        1 => .Dead,
+        n => fail Error.new(.Protocol, "unknown action $n"),
+    }
+}
+
+priv fn get_retry(mut r: std.bytes.Reader) -> Retry fails { Error } {
+    let max_attempts = get_u16(mut r)?
+    let backoff: Backoff = match get_u8(mut r)? {
+        0 => .Exponential,
+        1 => .Fixed,
+        n => fail Error.new(.Protocol, "unknown backoff $n"),
+    }
+    let min_ms = get_u32(mut r)?
+    let max_ms = get_u32(mut r)?
+    let lease_ms = get_u32(mut r)?
+    Retry { max_attempts, backoff, min_ms, max_ms, lease_ms }
+}
+
+priv fn get_code(mut r: std.bytes.Reader) -> Code fails { Error } {
+    let n = get_u16(mut r)?
+    Code.from_u16(n) ?? fail Error.new(.Protocol, "unknown error code $n")
+}
+
+priv fn get_message(mut r: std.bytes.Reader) -> Message fails { Error } {
+    let topic = get_str(mut r)?
+    let key = get_str(mut r)?
+    let id = get_id(mut r)?
+    let headers = get_headers(mut r)?
+    let body = get_bytes(mut r)?
+    Message { topic, key, id, headers, body }
+}
+
+priv fn get_delivery(mut r: std.bytes.Reader) -> Delivery fails { Error } {
+    let tag = get_u64(mut r)?
+    let subscription = get_str(mut r)?
+    let topic = get_str(mut r)?
+    let partition = get_u16(mut r)?
+    let offset = get_u64(mut r)?
+    let attempt = get_u16(mut r)?
+    let timestamp_ms = get_u64(mut r)?
+    let id = get_id(mut r)?
+    let key = get_str(mut r)?
+    let headers = get_headers(mut r)?
+    let body = get_bytes(mut r)?
+    Delivery { tag, subscription, topic, partition, offset, attempt, timestamp_ms, id, key, headers, body }
+}
+
+priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
+    match kind {
+        0x01 => {
+            let version = get_u16(mut r)?
+            let features = get_u64(mut r)?
+            let name = get_str(mut r)?
+            let token = get_str(mut r)?
+            .Hello { version, features, name, token }
+        },
+        0x02 => {
+            let version = get_u16(mut r)?
+            let features = get_u64(mut r)?
+            let max_frame = get_u32(mut r)?
+            let max_inflight = get_u32(mut r)?
+            let heartbeat_ms = get_u32(mut r)?
+            .Welcome { version, features, max_frame, max_inflight, heartbeat_ms }
+        },
+        0x03 => .Ok,
+        0x04 => {
+            let code = get_code(mut r)?
+            let text = get_str(mut r)?
+            .Error { code, text }
+        },
+        0x05 => .Ping,
+        0x06 => .Pong,
+        0x07 => {
+            let code = get_u16(mut r)?
+            let text = get_str(mut r)?
+            .Close { code, text }
+        },
+        0x10 => {
+            let name = get_str(mut r)?
+            let partitions = get_u16(mut r)?
+            let max_bytes = get_u64(mut r)?
+            let max_age_ms = get_u64(mut r)?
+            .DeclareTopic { name, partitions, max_bytes, max_age_ms }
+        },
+        0x11 => {
+            let name = get_str(mut r)?
+            let n = get_u16(mut r)?.to_u64()
+            let topics: Vec<str> = []
+            for _ in 0..n {
+                topics.push(get_str(mut r)?)
+            }
+            let mode = get_mode(mut r)?
+            let retry = get_retry(mut r)?
+            .DeclareSubscription { name, topics, mode, retry }
+        },
+        0x20 => {
+            let n = get_u16(mut r)?.to_u64()
+            let messages: Vec<Message> = []
+            for _ in 0..n {
+                messages.push(get_message(mut r)?)
+            }
+            .Publish(messages)
+        },
+        0x21 => {
+            let n = get_u16(mut r)?.to_u64()
+            let outcomes: Vec<Outcome> = []
+            for _ in 0..n {
+                let code = get_u16(mut r)?
+                let partition = get_u16(mut r)?
+                let offset = get_u64(mut r)?
+                outcomes.push(Outcome { code, partition, offset })
+            }
+            .Confirm(outcomes)
+        },
+        0x30 => {
+            let subscription = get_str(mut r)?
+            let credit = get_u32(mut r)?
+            .Subscribe { subscription, credit }
+        },
+        0x31 => {
+            let subscription = get_str(mut r)?
+            let credit = get_u32(mut r)?
+            .Credit { subscription, credit }
+        },
+        0x32 => .Deliver(get_delivery(mut r)?),
+        0x33 => {
+            let n = get_u16(mut r)?.to_u64()
+            let tags: Vec<u64> = []
+            for _ in 0..n {
+                tags.push(get_u64(mut r)?)
+            }
+            .Ack(tags)
+        },
+        0x34 => {
+            let tag = get_u64(mut r)?
+            let action = get_action(mut r)?
+            let delay_ms = get_u32(mut r)?
+            let reason = get_str(mut r)?
+            .Nack { tag, action, delay_ms, reason }
+        },
+        0x35 => {
+            let tag = get_u64(mut r)?
+            let lease_ms = get_u32(mut r)?
+            .Extend { tag, lease_ms }
+        },
+        0x36 => .Unsubscribe(get_str(mut r)?),
+        _ => fail Error.new(.Protocol, "unknown frame kind $kind"),
+    }
+}
+
+/// Decodes one whole frame: `raw` is exactly the bytes `frame_len` measured.
+pub fn decode(raw: [u8]) -> Frame fails { Error } {
+    if raw.len() < HEADER_LEN { fail short() }
+    let len = std.bytes.load_u32_be(raw, 0).to_u64()
+    if len + 4 != raw.len() { fail Error.new(.Protocol, "frame length does not match its bytes") }
+    let kind = raw[4]
+    let corr = std.bytes.load_u32_be(raw, 5)
+    let r = std.bytes.Reader.new(raw[HEADER_LEN..])
+    let body = get_body(kind, mut r)?
+    if !r.is_empty() { fail Error.new(.Protocol, "frame kind $kind has trailing bytes") }
+    Frame { corr, body }
+}

@@ -1,0 +1,162 @@
+/// Protocol values: error codes, ids, messages and the other records frames carry.
+namespace arteria.wire
+
+/// The protocol version this codec speaks.
+pub const VERSION: u16 = 1
+
+/// Bytes before the payload: `len u32`, `kind u8`, `corr u32`.
+pub const HEADER_LEN: u64 = 9
+
+/// The largest frame a peer may send before `WELCOME`.
+pub const MAX_PREAUTH_FRAME: u32 = 65536
+
+/// The longest `str` and `list<T>` the encodings allow.
+pub const MAX_SHORT: u64 = 65535
+
+/// Error codes carried by `ERROR`, `CLOSE` and `Outcome` (`docs/protocol.md#error-codes`).
+@derive(Copy, Eq, Show)
+pub enum Code {
+    Protocol
+    UnsupportedVersion
+    Unauthorized
+    Denied
+    UnknownTopic
+    UnknownSubscription
+    Conflict
+    Full
+    TooLarge
+    Invalid
+    UnknownTag
+    ShuttingDown
+    Internal
+}
+
+/// Wire value `i + 1` is `CODES[i]`.
+priv const CODES: [Code; 13] = [
+    Code.Protocol,
+    Code.UnsupportedVersion,
+    Code.Unauthorized,
+    Code.Denied,
+    Code.UnknownTopic,
+    Code.UnknownSubscription,
+    Code.Conflict,
+    Code.Full,
+    Code.TooLarge,
+    Code.Invalid,
+    Code.UnknownTag,
+    Code.ShuttingDown,
+    Code.Internal,
+]
+
+pub fn Code.to_u16(c: Code) -> u16 {
+    for i in 0..CODES.len() {
+        if CODES[i] == c { return (i + 1).to_u16() }
+    }
+    0
+}
+
+/// The code for wire value `n`; `.None` for `0` and values this version does not define.
+pub fn Code.from_u16(n: u16) -> Option<Code> {
+    let i = n.to_u64()
+    if i >= 1 && i <= CODES.len() { .Some(CODES[i - 1]) } else { .None }
+}
+
+/// A failure to encode or decode, or a broker refusal: the code and a human-readable text.
+@derive(Eq, Show)
+pub struct Error {
+    pub code: Code,
+    pub text: str,
+}
+
+pub fn Error.new(code: Code, text: str) -> Error {
+    Error { code, text: text.clone() }
+}
+
+/// A message id: 16 bytes, sent as `hi` then `lo` big-endian (a UUID in network byte order).
+@derive(Copy, Eq, Show, Hash)
+pub struct Id {
+    pub hi: u64,
+    pub lo: u64,
+}
+
+/// How a subscription hands out messages (`docs/plan.md#32-ordering-and-partitioning`).
+@derive(Copy, Eq, Show)
+pub enum Mode {
+    Shared
+    Ordered
+}
+
+@derive(Copy, Eq, Show)
+pub enum Backoff {
+    Exponential
+    Fixed
+}
+
+/// What a `NACK` asks for.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Retry
+    Dead
+}
+
+/// A subscription's retry policy; `0` in any field means the broker default.
+@derive(Copy, Eq, Show)
+pub struct Retry {
+    pub max_attempts: u16 = 0,
+    pub backoff: Backoff = Backoff.Exponential,
+    pub min_ms: u32 = 0,
+    pub max_ms: u32 = 0,
+    pub lease_ms: u32 = 0,
+}
+
+@derive(Eq, Show)
+pub struct Header {
+    pub key: str,
+    pub value: str,
+}
+
+/// One message in a `PUBLISH`. An empty `key` means no key.
+@derive(Eq, Show)
+pub struct Message {
+    pub topic: str,
+    pub key: str = "",
+    pub id: Id,
+    pub headers: Vec<Header> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// The broker's answer for one published message: `code` is `0` when it was stored.
+@derive(Copy, Eq, Show)
+pub struct Outcome {
+    pub code: u16 = 0,
+    pub partition: u16 = 0,
+    pub offset: u64 = 0,
+}
+
+/// One message handed to a consumer.
+@derive(Eq, Show)
+pub struct Delivery {
+    pub tag: u64,
+    pub subscription: str,
+    pub topic: str,
+    pub partition: u16 = 0,
+    pub offset: u64 = 0,
+    pub attempt: u16 = 1,
+    pub timestamp_ms: u64 = 0,
+    pub id: Id,
+    pub key: str = "",
+    pub headers: Vec<Header> = [],
+    pub body: Vec<u8> = [],
+}
+
+/// Whether `s` is a valid topic or subscription name: `[A-Za-z0-9._-]{1,200}`. Reserved
+/// broker names start with `$` and are not valid here.
+pub fn is_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 200 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}

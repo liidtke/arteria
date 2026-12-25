@@ -1,0 +1,7 @@
+/// Frame codec for the Arteria wire protocol (`docs/protocol.md`), shared by the broker and the
+/// Blood client (`namespace arteria.wire`).
+Package {
+    name: "arteria.wire"
+    version: "0.1.0"
+    test_caps: [.Fs, .Env]
+}

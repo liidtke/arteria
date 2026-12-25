@@ -1,0 +1,5 @@
+/// Arteria: the broker, its wire codec and the Blood client.
+Workspace {
+    members: ["wire", "broker"]
+    toolchain: "0.0.23"
+}
