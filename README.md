@@ -2,7 +2,7 @@
 
 A small self-hosted message broker: one binary, at-least-once delivery, retries and dead letters, fanout to subscriptions and competing consumers inside each. Design: `docs/plan.md`. Wire protocol: `docs/protocol.md`.
 
-Status: phases 0 and 1. The broker accepts connections, authenticates `HELLO`, answers `PING`, pings idle clients and closes dead ones. The storage layer (`broker/store/`) is done and crash-tested but not wired to the protocol yet. Publishing and consuming come in phases 2 and 3.
+Status: phases 0 to 2. The broker accepts connections, authenticates `HELLO`, answers `PING`, pings idle clients and closes dead ones. The storage layer (`broker/store/`) and the subscription delivery state (`broker/subs/`) are done and tested but not wired to the protocol yet; publishing and consuming over the wire come in phase 3.
 
 | Path | What |
 | --- | --- |

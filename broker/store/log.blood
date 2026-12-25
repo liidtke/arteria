@@ -58,63 +58,31 @@ priv fn io(e: std.sys.IoError) -> Error {
 }
 
 priv fn write_all_at(raw: i32, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
-    let f = std.os.from_raw(raw)
-    let done: Result<(), std.sys.IoError> = try {
-        loop (put: u64 = 0) {
-            if put == bytes.len() { break }
-            let n = std.sys.Fs.write_at(f, at + put, bytes[put..])?
-            if n == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "short write") }
-            continue(put + n)
-        }
-    }
-    let _ = std.os.into_raw(move f)
-    if done is .Err(e) { fail io(e) }
+    try { arteria.fsio.write_all_at(raw, at, bytes)? } catch { e => fail io(e) }
 }
 
-/// Appends `len` bytes of the file at `at` to `into`; fewer at the end of the file.
 priv fn read_at(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
-    let f = std.os.from_raw(raw)
-    let got: Result<u64, std.sys.IoError> = try {
-        loop (total: u64 = 0) {
-            if total == len { break total }
-            let n = std.sys.Fs.read_at(f, at + total, len - total, mut into)?
-            if n == 0 { break total }
-            continue(total + n)
-        }
-    }
-    let _ = std.os.into_raw(move f)
-    match got {
-        .Ok(n) => n,
-        .Err(e) => fail io(e),
-    }
+    try { arteria.fsio.read_at(raw, at, len, mut into)? } catch { e => fail io(e) }
 }
 
 priv fn sync_fd(raw: i32) needs { std.sys.Fs } fails { Error } {
-    let f = std.os.from_raw(raw)
-    let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(f, .Ordered)
-    let _ = std.os.into_raw(move f)
-    if done is .Err(e) { fail io(e) }
+    try { arteria.fsio.sync(raw)? } catch { e => fail io(e) }
 }
 
 priv fn truncate_fd(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
-    let f = std.os.from_raw(raw)
-    let done: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(f, len)
-    let _ = std.os.into_raw(move f)
-    if done is .Err(e) { fail io(e) }
+    try { arteria.fsio.truncate(raw, len)? } catch { e => fail io(e) }
 }
 
 priv fn close_fd(raw: i32) needs { std.sys.Fs } {
-    let f = std.os.from_raw(raw)
-    std.sys.Fs.close(move f) ?? ()
+    arteria.fsio.close(raw)
 }
 
 priv fn open_fd(path: str, how: std.sys.OpenHow) -> i32 needs { std.sys.Fs } fails { Error } {
-    let f = try { std.sys.Fs.open(path, how)? } catch { e => fail io(e) }
-    std.os.into_raw(move f)
+    try { arteria.fsio.open(path, how)? } catch { e => fail io(e) }
 }
 
 priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { Error } {
-    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io(e) }
+    try { arteria.fsio.sync_dir(dir)? } catch { e => fail io(e) }
 }
 
 /// `base` as the 20-digit file name of its segment.

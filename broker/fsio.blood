@@ -1,0 +1,66 @@
+/// File operations on raw descriptors, for structs that keep files open (`std.os.Fd` is linear,
+/// so a struct holding one would have to be linear too). Each call borrows the descriptor and
+/// gives it back.
+namespace arteria.fsio
+
+pub fn open(path: str, how: std.sys.OpenHow) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.os.into_raw(std.sys.Fs.open(path, how)?)
+}
+
+pub fn close(raw: i32) needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    std.sys.Fs.close(move f) ?? ()
+}
+
+/// Writes all of `bytes` at `at`.
+pub fn write_all_at(raw: i32, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let done: Result<(), std.sys.IoError> = try {
+        loop (put: u64 = 0) {
+            if put == bytes.len() { break }
+            let n = std.sys.Fs.write_at(f, at + put, bytes[put..])?
+            if n == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "short write") }
+            continue(put + n)
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if done is .Err(e) { fail e }
+}
+
+/// Appends up to `len` bytes from `at` to `into`; fewer at the end of the file.
+pub fn read_at(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let got: Result<u64, std.sys.IoError> = try {
+        loop (total: u64 = 0) {
+            if total == len { break total }
+            let n = std.sys.Fs.read_at(f, at + total, len - total, mut into)?
+            if n == 0 { break total }
+            continue(total + n)
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => n,
+        .Err(e) => fail e,
+    }
+}
+
+/// `fdatasync`: the file's bytes and size are durable.
+pub fn sync(raw: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(f, .Ordered)
+    let _ = std.os.into_raw(move f)
+    if done is .Err(e) { fail e }
+}
+
+pub fn truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.os.from_raw(raw)
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(f, len)
+    let _ = std.os.into_raw(move f)
+    if done is .Err(e) { fail e }
+}
+
+/// Makes the names created, renamed or removed in `dir` durable.
+pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+}

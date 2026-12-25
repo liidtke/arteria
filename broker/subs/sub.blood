@@ -1,0 +1,541 @@
+/// One subscription's delivery state, without I/O: which stored messages go to which consumer,
+/// leases, retries, dead letters and the acked floor of every partition it reads. The broker
+/// feeds it log ends and clock readings, sends what `pump` assigns, and persists `take_changes`.
+///
+/// Every offset in a stream's `floor..end` is in exactly one place: done, in flight (leased to a
+/// consumer), waiting (a retry not yet due), ready (a retry that is due), dying (handed to the
+/// broker for the dead letter topic), or not delivered yet.
+namespace arteria.subs
+
+/// One topic partition the subscription reads.
+pub struct Stream {
+    pub topic: str,
+    pub partition: u16,
+    /// Every offset below is done (acked or dead-lettered).
+    priv floor: u64,
+    /// The next offset never handed out; offsets below it that are not elsewhere are done.
+    priv cursor: u64,
+    /// The partition's next offset: messages exist below it.
+    priv end: u64,
+    priv done: Set<u64>,
+    priv inflight: Set<u64>,
+    /// Failed deliveries per offset that is not done.
+    priv failures: Map<u64, u16>,
+    /// Retry offsets and when they are due (wall-clock ms).
+    priv waiting: Map<u64, u64>,
+    /// Retries that are due, oldest first.
+    priv ready: Vec<u64>,
+    priv dying: Set<u64>,
+}
+
+priv fn Stream.new(topic: str, partition: u16) -> Stream {
+    Stream { topic: topic.clone(), partition, floor: 0, cursor: 0, end: 0, done: [], inflight: [], failures: Map.new(), waiting: Map.new(), ready: [], dying: [] }
+}
+
+/// A delivery `pump` decided on: the broker reads the record and sends `DELIVER`.
+@derive(Eq, Show)
+pub struct Assign {
+    pub consumer: u64,
+    pub tag: u64,
+    pub stream: u64,
+    pub topic: str,
+    pub partition: u16,
+    pub offset: u64,
+    pub attempt: u16,
+}
+
+/// A message to copy into the dead letter topic; then call `dead_written`.
+@derive(Eq, Show)
+pub struct Dead {
+    pub stream: u64,
+    pub topic: str,
+    pub partition: u16,
+    pub offset: u64,
+    pub attempts: u16,
+    pub reason: str,
+}
+
+/// A state change to persist, in order (`state.blood`).
+@derive(Copy, Eq, Show)
+pub enum Change {
+    /// The offset is done.
+    Done { stream: u64, offset: u64 }
+    /// A delivery failed: `attempts` failures so far, retry due at `due_ms`, or dead-lettered.
+    Failed { stream: u64, offset: u64, attempts: u16, due_ms: u64, dead: bool }
+}
+
+@derive(Copy, Eq, Show)
+priv struct Lease {
+    stream: u64,
+    offset: u64,
+    consumer: u64,
+    deadline_ms: u64,
+    attempt: u16,
+}
+
+@derive(Copy, Eq, Show)
+priv struct Consumer {
+    credit: u32,
+    held: u32,
+}
+
+/// A failure recorded before a restart (`restore`).
+@derive(Copy, Eq, Show)
+pub struct FailState {
+    pub offset: u64,
+    pub attempts: u16,
+    pub due_ms: u64,
+    pub dead: bool,
+}
+
+pub struct Sub {
+    pub name: str,
+    pub mode: arteria.wire.Mode,
+    pub policy: Policy,
+    priv streams: Vec<Stream>,
+    priv consumers: Map<u64, Consumer>,
+    priv leases: Map<u64, Lease>,
+    /// Where the next shared-mode pass starts, so no stream or consumer is always first.
+    priv rr: u64,
+    priv dead: Vec<Dead>,
+    priv changes: Vec<Change>,
+}
+
+/// A subscription reading `streams` (topic, partition), each starting at offset 0 until
+/// `restore` or `set_start` say otherwise.
+pub fn Sub.new(name: str, mode: arteria.wire.Mode, policy: Policy, streams: [(str, u16)]) -> Sub {
+    let ss: Vec<Stream> = []
+    for s in streams {
+        ss.push(Stream.new(s.0, s.1))
+    }
+    Sub { name: name.clone(), mode, policy, streams: ss, consumers: Map.new(), leases: Map.new(), rr: 0, dead: [], changes: [] }
+}
+
+pub fn Sub.stream_count(sub: Sub) -> u64 {
+    sub.streams.len()
+}
+
+/// The index of `topic`/`partition`, if the subscription reads it.
+pub fn Sub.stream_of(sub: Sub, topic: str, partition: u16) -> Option<u64> {
+    for i in 0..sub.streams.len() {
+        if sub.streams[i].topic == topic && sub.streams[i].partition == partition { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Sub.topic(sub: Sub, stream: u64) -> str {
+    sub.streams[stream].topic.clone()
+}
+
+pub fn Sub.partition(sub: Sub, stream: u64) -> u16 {
+    sub.streams[stream].partition
+}
+
+/// Every offset below this is done in `stream`: the log may delete it.
+pub fn Sub.floor(sub: Sub, stream: u64) -> u64 {
+    sub.streams[stream].floor
+}
+
+/// Messages stored but not done.
+pub fn Sub.lag(sub: Sub, stream: u64) -> u64 {
+    let s = sub.streams.get_view(stream) ?? return 0
+    s.end - s.floor - s.done.len()
+}
+
+pub fn Sub.in_flight(sub: Sub) -> u64 {
+    sub.leases.len()
+}
+
+/// Retries scheduled or due.
+pub fn Sub.retrying(sub: Sub) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == sub.streams.len() { break acc }
+        continue(i + 1, acc + sub.streams[i].waiting.len() + sub.streams[i].ready.len())
+    }
+}
+
+pub fn Sub.consumer_count(sub: Sub) -> u64 {
+    sub.consumers.len()
+}
+
+// ---- log shape ----
+
+/// The partition behind `stream` now ends at `end`.
+pub fn Sub.set_end(mut sub: Sub, stream: u64, end: u64) {
+    if end > sub.streams[stream].end { sub.streams[stream].end = end }
+}
+
+priv fn advance_floor(mut s: Stream) {
+    while s.done.remove(s.floor) {
+        s.floor += 1
+    }
+    if s.cursor < s.floor { s.cursor = s.floor }
+}
+
+/// Retention deleted everything below `start`: those offsets count as done.
+pub fn Sub.set_start(mut sub: Sub, stream: u64, start: u64) {
+    if stream >= sub.streams.len() || start <= sub.streams[stream].floor { return }
+    let gone: Vec<u64> = []
+    for o in sub.streams[stream].done.items_view() {
+        if o < start { gone.push(o) }
+    }
+    for o in sub.streams[stream].failures.keys_view() {
+        if o < start { gone.push(o) }
+    }
+    for o in gone {
+        let _ = sub.streams[stream].done.remove(o)
+        let _ = sub.streams[stream].failures.remove(o)
+        let _ = sub.streams[stream].waiting.remove(o)
+        let _ = sub.streams[stream].dying.remove(o)
+    }
+    sub.streams[stream].ready = sub.streams[stream].ready.filter { o => o >= start }
+    sub.streams[stream].floor = start
+    advance_floor(mut sub.streams[stream])
+}
+
+/// Loads the state persisted before a restart. Nothing is in flight after a restart; waiting
+/// retries keep their due time and dead-lettered ones go back to the broker.
+pub fn Sub.restore(mut sub: Sub, stream: u64, floor: u64, done: [u64], failed: [FailState]) {
+    let s = Stream.new(sub.streams[stream].topic, sub.streams[stream].partition)
+    s.floor = floor
+    s.cursor = floor
+    s.end = sub.streams[stream].end
+    for o in done {
+        if o >= floor { let _ = s.done.insert(o) }
+    }
+    for f in failed {
+        if f.offset < floor || s.done.contains(f.offset) { continue }
+        s.failures.insert(f.offset, f.attempts)
+        if f.dead || f.attempts >= sub.policy.max_attempts {
+            let _ = s.dying.insert(f.offset)
+            sub.dead.push(Dead { stream, topic: s.topic.clone(), partition: s.partition, offset: f.offset, attempts: f.attempts, reason: "dead-lettered before a restart" })
+        } else {
+            s.waiting.insert(f.offset, f.due_ms)
+        }
+    }
+    advance_floor(mut s)
+    sub.streams[stream] = s
+}
+
+// ---- consumers ----
+
+pub fn Sub.attach(mut sub: Sub, consumer: u64, credit: u32) {
+    sub.consumers.insert(consumer, Consumer { credit, held: 0 })
+}
+
+pub fn Sub.set_credit(mut sub: Sub, consumer: u64, credit: u32) -> bool {
+    let .Some(c) = sub.consumers.lookup(consumer) else { return false }
+    sub.consumers.insert(consumer, Consumer { credit, held: c.held })
+    true
+}
+
+/// The consumer left: every delivery it held counts as failed.
+pub fn Sub.detach(mut sub: Sub, consumer: u64, now_ms: u64) {
+    let _ = sub.consumers.remove(consumer)
+    let tags: Vec<u64> = []
+    for t in sub.leases.keys_view() {
+        if sub.leases.lookup(t) is .Some(l) && l.consumer == consumer { tags.push(t) }
+    }
+    for t in tags {
+        let .Some(l) = sub.leases.remove(t) else { continue }
+        let _ = sub.streams[l.stream].inflight.remove(l.offset)
+        record_failure(mut sub, l.stream, l.offset, now_ms, false, 0, "consumer disconnected")
+    }
+}
+
+// ---- outcomes ----
+
+priv fn mark_done(mut sub: Sub, stream: u64, offset: u64) {
+    let _ = sub.streams[stream].failures.remove(offset)
+    let _ = sub.streams[stream].done.insert(offset)
+    advance_floor(mut sub.streams[stream])
+    sub.changes.push(.Done { stream, offset })
+}
+
+/// Records one failed delivery of `offset`: a retry later, or the dead letter topic once the
+/// attempts run out or `dead` asks for it.
+priv fn record_failure(mut sub: Sub, stream: u64, offset: u64, now_ms: u64, dead: bool, delay_ms: u32, reason: str) {
+    let failures = (sub.streams[stream].failures.lookup(offset) ?? 0) + 1
+    sub.streams[stream].failures.insert(offset, failures)
+    if dead || failures >= sub.policy.max_attempts {
+        let _ = sub.streams[stream].dying.insert(offset)
+        sub.dead.push(Dead { stream, topic: sub.streams[stream].topic.clone(), partition: sub.streams[stream].partition, offset, attempts: failures, reason: reason.clone() })
+        sub.changes.push(.Failed { stream, offset, attempts: failures, due_ms: 0, dead: true })
+    } else {
+        let wait = if delay_ms > 0 { delay_ms.to_u64() } else { sub.policy.delay_ms(failures, offset ^ (stream << 48)) }
+        let due = now_ms + wait
+        sub.streams[stream].waiting.insert(offset, due)
+        sub.changes.push(.Failed { stream, offset, attempts: failures, due_ms: due, dead: false })
+    }
+}
+
+priv fn take_lease(mut sub: Sub, tag: u64, consumer: u64) -> Option<Lease> {
+    let .Some(l) = sub.leases.lookup(tag) else { return .None }
+    if l.consumer != consumer { return .None }
+    let _ = sub.leases.remove(tag)
+    let _ = sub.streams[l.stream].inflight.remove(l.offset)
+    if sub.consumers.lookup(consumer) is .Some(c) {
+        sub.consumers.insert(consumer, Consumer { credit: c.credit, held: c.held - 1 })
+    }
+    .Some(l)
+}
+
+/// The consumer handled `tag`. `false` when the tag is not in flight for this consumer.
+pub fn Sub.ack(mut sub: Sub, tag: u64, consumer: u64) -> bool {
+    let .Some(l) = take_lease(mut sub, tag, consumer) else { return false }
+    mark_done(mut sub, l.stream, l.offset)
+    true
+}
+
+/// The consumer failed `tag`: retry after `delay_ms` (`0`: the policy's backoff) or, with
+/// `.Dead`, dead-letter it now.
+pub fn Sub.nack(mut sub: Sub, tag: u64, consumer: u64, action: arteria.wire.Action, delay_ms: u32, reason: str, now_ms: u64) -> bool {
+    let .Some(l) = take_lease(mut sub, tag, consumer) else { return false }
+    record_failure(mut sub, l.stream, l.offset, now_ms, action == .Dead, delay_ms, reason)
+    true
+}
+
+/// Moves the lease on `tag` to `now_ms + lease_ms` (`0`: the policy's lease).
+pub fn Sub.extend(mut sub: Sub, tag: u64, consumer: u64, lease_ms: u32, now_ms: u64) -> bool {
+    let .Some(l) = sub.leases.lookup(tag) else { return false }
+    if l.consumer != consumer { return false }
+    let ms = if lease_ms == 0 { sub.policy.lease_ms } else { lease_ms }
+    sub.leases.insert(tag, Lease { deadline_ms: now_ms + ms.to_u64(), ..l })
+    true
+}
+
+/// Expires leases past their deadline, each a failed delivery.
+pub fn Sub.tick(mut sub: Sub, now_ms: u64) {
+    let expired: Vec<u64> = []
+    for t in sub.leases.keys_view() {
+        if sub.leases.lookup(t) is .Some(l) && l.deadline_ms <= now_ms { expired.push(t) }
+    }
+    expired.sort()
+    for t in expired {
+        let .Some(l) = sub.leases.lookup(t) else { continue }
+        let _ = take_lease(mut sub, t, l.consumer)
+        record_failure(mut sub, l.stream, l.offset, now_ms, false, 0, "lease expired")
+    }
+}
+
+/// Dead letters decided since the last call.
+pub fn Sub.take_dead(mut sub: Sub) -> Vec<Dead> {
+    std.mem.take(mut sub.dead)
+}
+
+/// The broker stored the dead letter for `offset` durably: it is done here.
+pub fn Sub.dead_written(mut sub: Sub, stream: u64, offset: u64) {
+    if sub.streams[stream].dying.remove(offset) { mark_done(mut sub, stream, offset) }
+}
+
+/// Changes since the last call, in order, for `state.blood` to persist.
+pub fn Sub.take_changes(mut sub: Sub) -> Vec<Change> {
+    std.mem.take(mut sub.changes)
+}
+
+// ---- delivery ----
+
+/// Moves retries due at `now_ms` to `ready`, oldest offset first.
+priv fn promote(mut s: Stream, now_ms: u64) {
+    let due: Vec<u64> = []
+    for o in s.waiting.keys_view() {
+        if s.waiting.lookup(o) is .Some(at) && at <= now_ms { due.push(o) }
+    }
+    due.sort()
+    for o in due {
+        let _ = s.waiting.remove(o)
+        s.ready.push(o)
+    }
+}
+
+priv fn is_pending(s: Stream, o: u64) -> bool {
+    s.done.contains(o) || s.inflight.contains(o) || s.waiting.contains(o) || s.dying.contains(o) || s.ready.contains(o)
+}
+
+/// Moves the cursor past offsets that are already somewhere, after a restart.
+priv fn skip_taken(mut s: Stream) {
+    while s.cursor < s.end && is_pending(s, s.cursor) {
+        s.cursor += 1
+    }
+}
+
+/// The next offset `stream` can hand out in shared mode, taken out of `ready` or the cursor.
+priv fn next_shared(mut s: Stream) -> Option<u64> {
+    if !s.ready.is_empty() {
+        return .Some(s.ready.remove(0) ?? return .None)
+    }
+    skip_taken(mut s)
+    if s.cursor >= s.end { return .None }
+    let o = s.cursor
+    s.cursor += 1
+    .Some(o)
+}
+
+/// The next offset in ordered mode: nothing while one is in flight, waiting or dying, so no
+/// message overtakes an earlier one.
+priv fn next_ordered(mut s: Stream) -> Option<u64> {
+    if !s.inflight.is_empty() || !s.waiting.is_empty() || !s.dying.is_empty() { return .None }
+    next_shared(mut s)
+}
+
+priv fn lease(mut sub: Sub, consumer: u64, stream: u64, offset: u64, now_ms: u64, mut next_tag: u64) -> Assign {
+    let tag = next_tag
+    next_tag += 1
+    let attempt = (sub.streams[stream].failures.lookup(offset) ?? 0) + 1
+    let _ = sub.streams[stream].inflight.insert(offset)
+    sub.leases.insert(tag, Lease { stream, offset, consumer, deadline_ms: now_ms + sub.policy.lease_ms.to_u64(), attempt })
+    if sub.consumers.lookup(consumer) is .Some(c) {
+        sub.consumers.insert(consumer, Consumer { credit: c.credit, held: c.held + 1 })
+    }
+    Assign { consumer, tag, stream, topic: sub.streams[stream].topic.clone(), partition: sub.streams[stream].partition, offset, attempt }
+}
+
+priv fn has_room(sub: Sub, consumer: u64) -> bool {
+    if sub.consumers.lookup(consumer) is .Some(c) { c.held < c.credit } else { false }
+}
+
+priv fn sorted_consumers(sub: Sub) -> Vec<u64> {
+    let ids: Vec<u64> = sub.consumers.keys_view().to_vec()
+    ids.sort()
+    ids
+}
+
+/// In ordered mode, the consumer that owns `stream`: streams spread round-robin over the
+/// consumers in id order.
+pub fn Sub.owner(sub: Sub, stream: u64) -> Option<u64> {
+    let ids = sorted_consumers(sub)
+    if ids.is_empty() { return .None }
+    .Some(ids[stream % ids.len()])
+}
+
+/// Hands out every delivery the consumers have credit for. Tags come from `next_tag`, which the
+/// broker shares across subscriptions so a connection never sees one twice.
+pub fn Sub.pump(mut sub: Sub, now_ms: u64, mut next_tag: u64) -> Vec<Assign> {
+    let out: Vec<Assign> = []
+    for s in mut sub.streams {
+        promote(mut s, now_ms)
+    }
+    let ids = sorted_consumers(sub)
+    if ids.is_empty() || sub.streams.is_empty() { return out }
+    match sub.mode {
+        .Ordered => {
+            for i in 0..sub.streams.len() {
+                let owner = ids[i % ids.len()]
+                // A partition moving to a new owner waits until the old owner's delivery ends.
+                if !has_room(sub, owner) || !sub.streams[i].inflight.is_empty() { continue }
+                if next_ordered(mut sub.streams[i]) is .Some(o) {
+                    out.push(lease(mut sub, owner, i, o, now_ms, mut next_tag))
+                }
+            }
+        },
+        .Shared => {
+            let n = sub.streams.len()
+            // One message per consumer per round, so the work spreads evenly.
+            loop {
+                let gave = false
+                for ci in 0..ids.len() {
+                    let c = ids[(ci + sub.rr) % ids.len()]
+                    if !has_room(sub, c) { continue }
+                    for k in 0..n {
+                        let si = (k + sub.rr) % n
+                        if next_shared(mut sub.streams[si]) is .Some(o) {
+                            out.push(lease(mut sub, c, si, o, now_ms, mut next_tag))
+                            gave = true
+                            break
+                        }
+                    }
+                }
+                if !gave { break }
+                continue
+            }
+            sub.rr += 1
+        },
+    }
+    out
+}
+
+// ---- persistence view ----
+
+/// One stream's durable state, as `state.blood` stores it.
+@derive(Eq, Show)
+pub struct StreamState {
+    pub topic: str,
+    pub partition: u16,
+    pub floor: u64,
+    pub done: Vec<u64>,
+    pub failed: Vec<FailState>,
+}
+
+/// Everything a restart needs. Leases are left out: after a restart nothing is in flight.
+pub fn Sub.snapshot(sub: Sub) -> Vec<StreamState> {
+    let out: Vec<StreamState> = []
+    for s in sub.streams {
+        let done: Vec<u64> = s.done.items_view().to_vec()
+        done.sort()
+        let failed: Vec<FailState> = []
+        for o in s.failures.keys_view() {
+            let attempts = s.failures.lookup(o) ?? 0
+            let dead = s.dying.contains(o)
+            let due = s.waiting.lookup(o) ?? 0
+            failed.push(FailState { offset: o, attempts, due_ms: due, dead })
+        }
+        failed.sort_by { a, b => a.offset.cmp(b.offset) }
+        out.push(StreamState { topic: s.topic.clone(), partition: s.partition, floor: s.floor, done, failed })
+    }
+    out
+}
+
+// ---- self-check ----
+
+/// What breaks the delivery invariants, or `""` when nothing does. Tests run it after every step.
+priv fn audit(sub: Sub) -> str {
+    for i in 0..sub.streams.len() {
+        let s = sub.streams.get_view(i) ?? return "missing stream"
+        if s.floor > s.cursor || s.cursor > s.end { return "stream $i: floor ${s.floor}, cursor ${s.cursor}, end ${s.end} out of order" }
+        if s.done.contains(s.floor) { return "stream $i: the floor is done" }
+        let places: Map<u64, u64> = Map.new()
+        let sets: Vec<Vec<u64>> = [s.done.items_view().to_vec(), s.inflight.items_view().to_vec(), s.waiting.keys_view().to_vec(), s.ready.clone(), s.dying.items_view().to_vec()]
+        for set in sets {
+            for o in set {
+                if o < s.floor || o >= s.end { return "stream $i: offset $o outside ${s.floor}..${s.end}" }
+                let n = (places.lookup(o) ?? 0) + 1
+                if n > 1 { return "stream $i: offset $o is in two places" }
+                places.insert(o, n)
+            }
+        }
+        for o in s.waiting.keys_view() {
+            if !s.failures.contains(o) { return "stream $i: waiting $o has no failure count" }
+        }
+        for o in s.dying.items_view() {
+            if !s.failures.contains(o) { return "stream $i: dying $o has no failure count" }
+        }
+        for o in s.failures.keys_view() {
+            let n = s.failures.lookup(o) ?? 0
+            if n >= sub.policy.max_attempts && !s.dying.contains(o) { return "stream $i: $o failed $n times and is not dead" }
+        }
+        if sub.mode == .Ordered && s.inflight.len() > 1 { return "stream $i: ${s.inflight.len()} in flight in ordered mode" }
+        let leased = loop (k: u64 = 0, acc: u64 = 0) {
+            let keys = sub.leases.keys_view()
+            if k == keys.len() { break acc }
+            let hit = if sub.leases.lookup(keys[k]) is .Some(l) && l.stream == i { 1 } else { 0 }
+            continue(k + 1, acc + hit)
+        }
+        if leased != s.inflight.len() { return "stream $i: $leased leases for ${s.inflight.len()} in flight" }
+    }
+    for t in sub.leases.keys_view() {
+        let .Some(l) = sub.leases.lookup(t) else { continue }
+        if !sub.streams[l.stream].inflight.contains(l.offset) { return "lease $t: offset ${l.offset} not in flight" }
+        if l.attempt > sub.policy.max_attempts { return "lease $t: attempt ${l.attempt} over the limit" }
+    }
+    for c in sub.consumers.keys_view() {
+        let .Some(info) = sub.consumers.lookup(c) else { continue }
+        let held = loop (k: u64 = 0, acc: u32 = 0) {
+            let keys = sub.leases.keys_view()
+            if k == keys.len() { break acc }
+            let hit: u32 = if sub.leases.lookup(keys[k]) is .Some(l) && l.consumer == c { 1 } else { 0 }
+            continue(k + 1, acc + hit)
+        }
+        if held != info.held { return "consumer $c: holds $held, counted ${info.held}" }
+    }
+    ""
+}

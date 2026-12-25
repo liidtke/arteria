@@ -1,0 +1,263 @@
+namespace arteria.subs
+
+priv fn two_streams() -> Sub {
+    let streams: Vec<(str, u16)> = [("A", 0), ("B", 3)]
+    let sub = Sub.new("app", .Shared, Policy { max_attempts: 3, min_ms: 10, max_ms: 10 }, streams)
+    sub.set_end(0, 20)
+    sub.set_end(1, 20)
+    sub
+}
+
+/// Offsets below the floor or in the done set: what a stream counts as finished.
+priv fn finished_set(s: StreamState) -> Set<u64> {
+    let out: Set<u64> = []
+    for o in 0..s.floor {
+        let _ = out.insert(o)
+    }
+    for o in s.done {
+        let _ = out.insert(o)
+    }
+    out
+}
+
+priv fn stream_in(states: [StreamState], topic: str) -> StreamState {
+    for s in states {
+        if s.topic == topic { return s.clone() }
+    }
+    StreamState { topic: "", partition: 0, floor: 0, done: [], failed: [] }
+}
+
+/// Opens the state in `dir` and loads it into a fresh `two_streams()`.
+priv fn reloaded(dir: str) -> Sub needs { std.sys.Fs } fails { StateError } {
+    let o = State.open(dir)?
+    let Opened { state, streams } = move o
+    state.close()
+    let sub = two_streams()
+    restore_into(mut sub, streams)
+    sub
+}
+
+priv fn persist(mut st: State, mut sub: Sub) needs { std.sys.Fs } fails { StateError } {
+    let ch = sub.take_changes()
+    st.append(sub, ch)?
+}
+
+test "acks and failures survive a reopen through the journal" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let o = State.open("/data/subs/app")?
+        let Opened { state, streams } = move o
+        assert streams.is_empty()
+        let sub = two_streams()
+        let tag: u64 = 1
+        sub.attach(1, 6)
+        let got = sub.pump(0, mut tag)
+        for a in got {
+            if a.offset % 2 == 0 {
+                assert sub.ack(a.tag, 1)
+            } else {
+                assert sub.nack(a.tag, 1, .Retry, 0, "", 0)
+            }
+        }
+        persist(mut state, mut sub)?
+        state.sync()?
+        state.close()
+        let back = reloaded("/data/subs/app")?
+        assert back.snapshot() == sub.snapshot()
+    }
+}
+
+test "a checkpoint folds the journal into the snapshot and later changes still replay" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let o = State.open("/data/subs/app")?
+        let Opened { state, .. } = move o
+        let sub = two_streams()
+        let tag: u64 = 1
+        sub.attach(1, 40)
+        let got = sub.pump(0, mut tag)
+        for i in 0..20 {
+            assert sub.ack(got[i].tag, 1)
+        }
+        persist(mut state, mut sub)?
+        state.checkpoint(sub)?
+        assert std.sys.Fs.read("/data/subs/app/state.log")?.len() == 16
+        for i in 20..got.len() {
+            assert sub.nack(got[i].tag, 1, .Dead, 0, "x", 0)
+        }
+        persist(mut state, mut sub)?
+        state.sync()?
+        state.close()
+        let back = reloaded("/data/subs/app")?
+        assert back.snapshot() == sub.snapshot()
+        assert back.take_dead().len() == got.len() - 20
+    }
+}
+
+test "a journal record already in the snapshot is not applied again" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let o = State.open("/data/subs/app")?
+        let Opened { state, .. } = move o
+        let sub = two_streams()
+        let tag: u64 = 1
+        sub.attach(1, 1)
+        let a = sub.pump(0, mut tag)
+        assert sub.nack(a[0].tag, 1, .Retry, 0, "", 0)
+        persist(mut state, mut sub)?
+        state.sync()?
+        let journal_with_failure = std.sys.Fs.read("/data/subs/app/state.log")?
+        // Deliver until the retry comes back, then ack it.
+        let acked = loop (now: u64 = 100) {
+            let b = sub.pump(now, mut tag)
+            if b.is_empty() { break false }
+            assert sub.ack(b[0].tag, 1)
+            if b[0].stream == a[0].stream && b[0].offset == a[0].offset { break true }
+            continue(now + 100)
+        }
+        assert acked
+        persist(mut state, mut sub)?
+        state.checkpoint(sub)?
+        state.close()
+        // A crash between the snapshot rename and the journal truncation leaves both.
+        std.sys.Fs.write("/data/subs/app/state.log", journal_with_failure)?
+        let back = reloaded("/data/subs/app")?
+        assert back.snapshot() == sub.snapshot()
+        assert back.retrying() == 0
+    }
+}
+
+test "an older failure in the journal does not reset a newer attempt count" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let o = State.open("/data/subs/app")?
+        let Opened { state, .. } = move o
+        let streams: Vec<(str, u16)> = [("A", 0)]
+        let sub = Sub.new("app", .Shared, Policy { max_attempts: 5, min_ms: 10, max_ms: 10 }, streams)
+        sub.set_end(0, 1)
+        let tag: u64 = 1
+        sub.attach(1, 1)
+        let a = sub.pump(0, mut tag)
+        assert sub.nack(a[0].tag, 1, .Retry, 0, "", 0)
+        persist(mut state, mut sub)?
+        state.sync()?
+        let journal_after_first = std.sys.Fs.read("/data/subs/app/state.log")?
+        let b = sub.pump(100, mut tag)
+        assert b[0].attempt == 2
+        assert sub.nack(b[0].tag, 1, .Retry, 0, "", 100)
+        persist(mut state, mut sub)?
+        state.checkpoint(sub)?
+        state.close()
+        std.sys.Fs.write("/data/subs/app/state.log", journal_after_first)?
+        let o2 = State.open("/data/subs/app")?
+        let Opened { state: s2, streams: restored } = move o2
+        s2.close()
+        let back = Sub.new("app", .Shared, Policy { max_attempts: 5, min_ms: 10, max_ms: 10 }, streams)
+        back.set_end(0, 1)
+        restore_into(mut back, restored)
+        back.attach(1, 1)
+        let c = back.pump(1_000, mut tag)
+        assert c.len() == 1 && c[0].attempt == 3
+    }
+}
+
+test "a damaged snapshot is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let o = State.open("/data/subs/app")?
+        let Opened { state, .. } = move o
+        let sub = two_streams()
+        state.checkpoint(sub)?
+        state.close()
+        let raw = std.sys.Fs.read("/data/subs/app/state.snap")?
+        raw[10] = raw[10] ^ 1
+        std.sys.Fs.write("/data/subs/app/state.snap", raw)?
+        let opened: Result<Opened, StateError> = try State.open("/data/subs/app")
+        let refused = match move opened {
+            .Ok(x) => {
+                let Opened { state: s2, .. } = move x
+                s2.close()
+                false
+            },
+            .Err(e) => e is .Corrupt(_),
+        }
+        assert refused
+    }
+}
+
+/// Random deliveries, outcomes, syncs, checkpoints and power losses. After each crash the
+/// restored state holds every outcome synced before it, and nothing that never happened.
+priv fn state_crash_run(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs } fails { StateError } {
+    std.sim.TapeCtrl.seed(seed)
+    let dir = "/data/subs/s$seed"
+    let o = State.open(dir)?
+    let Opened { state, .. } = move o
+    let st = state
+    let sub = two_streams()
+    sub.attach(1, 4)
+    let tag: u64 = 1
+    let now: u64 = 0
+    let held: Vec<Assign> = []
+    let synced: Vec<StreamState> = sub.snapshot()
+    let crashes: u64 = 0
+    for _ in 0..60 {
+        match std.sim.TapeCtrl.pick(8) {
+            0 | 1 => {
+                for a in move sub.pump(now, mut tag) {
+                    held.push(a)
+                }
+            },
+            2 | 3 => {
+                if !held.is_empty() {
+                    let a = held.remove(std.sim.TapeCtrl.pick(held.len())) ?? fail .Corrupt("empty")
+                    let ok = if std.sim.TapeCtrl.pick(3) == 0 { sub.nack(a.tag, 1, .Retry, 0, "", now) } else { sub.ack(a.tag, 1) }
+                    assert ok
+                    persist(mut st, mut sub)?
+                }
+            },
+            4 => {
+                st.sync()?
+                synced = sub.snapshot()
+            },
+            5 => {
+                st.checkpoint(sub)?
+                synced = sub.snapshot()
+            },
+            6 => {
+                now += 20
+            },
+            _ => {
+                std.sim.Env.disk_crash()
+                crashes += 1
+                let reopened = State.open(dir)?
+                let Opened { state: fresh, streams } = move reopened
+                let _ = std.mem.replace(mut st, fresh)
+                let back = two_streams()
+                restore_into(mut back, streams)
+                for topic in ["A", "B"] {
+                    let had = finished_set(stream_in(synced, topic))
+                    let got = finished_set(stream_in(back.snapshot(), topic))
+                    let all = finished_set(stream_in(sub.snapshot(), topic))
+                    for x in had.items_view() {
+                        assert got.contains(x)
+                    }
+                    for x in got.items_view() {
+                        assert all.contains(x)
+                    }
+                }
+                // Carry on from what survived, as the broker would after a restart.
+                sub = back
+                sub.attach(1, 4)
+                held = []
+                synced = sub.snapshot()
+            },
+        }
+    }
+    st.close()
+    crashes
+}
+
+test "crashes keep every synced outcome and invent none" {
+    let crashes: u64 = 0
+    for seed in 0..40 {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+            crashes += state_crash_run(seed)?
+        }
+    }
+    assert crashes > 20
+}

@@ -1,0 +1,54 @@
+/// A subscription's retry policy, with the broker defaults filled in.
+namespace arteria.subs
+
+pub const DEFAULT_MAX_ATTEMPTS: u16 = 5
+pub const DEFAULT_MIN_MS: u32 = 1_000
+pub const DEFAULT_MAX_MS: u32 = 300_000
+pub const DEFAULT_LEASE_MS: u32 = 30_000
+
+@derive(Copy, Eq, Show)
+pub struct Policy {
+    /// Deliveries a message gets before it is dead-lettered.
+    pub max_attempts: u16 = DEFAULT_MAX_ATTEMPTS,
+    pub backoff: arteria.wire.Backoff = arteria.wire.Backoff.Exponential,
+    pub min_ms: u32 = DEFAULT_MIN_MS,
+    pub max_ms: u32 = DEFAULT_MAX_MS,
+    /// How long a consumer holds a delivery before it counts as failed.
+    pub lease_ms: u32 = DEFAULT_LEASE_MS,
+}
+
+priv fn or_default(v: u32, d: u32) -> u32 {
+    if v == 0 { d } else { v }
+}
+
+/// `r` with every `0` field replaced by the broker default.
+pub fn Policy.of(r: arteria.wire.Retry) -> Policy {
+    let min_ms = or_default(r.min_ms, DEFAULT_MIN_MS)
+    Policy {
+        max_attempts: if r.max_attempts == 0 { DEFAULT_MAX_ATTEMPTS } else { r.max_attempts },
+        backoff: r.backoff,
+        min_ms,
+        max_ms: std.num.max(min_ms, or_default(r.max_ms, DEFAULT_MAX_MS)),
+        lease_ms: or_default(r.lease_ms, DEFAULT_LEASE_MS),
+    }
+}
+
+/// How long to wait after the `failures`th failed delivery. Exponential backoff doubles from
+/// `min_ms` up to `max_ms`, minus a jitter of up to a fifth taken from `salt`, so messages that
+/// failed together do not all come back in the same millisecond. The jitter is a hash, not a
+/// random draw, so a run replays exactly.
+pub fn Policy.delay_ms(p: Policy, failures: u16, salt: u64) -> u64 {
+    let base = p.min_ms.to_u64()
+    let cap = p.max_ms.to_u64()
+    let d = match p.backoff {
+        .Fixed => base,
+        .Exponential => loop (i: u64 = 1, v: u64 = base) {
+            if i >= failures.to_u64() || v >= cap { break std.num.min(v, cap) }
+            continue(i + 1, v * 2)
+        },
+    }
+    let jitter_span = d / 5
+    if jitter_span == 0 { return d }
+    let h = std.hash.xxh64(std.bytes.of_str("$salt:$failures"), 0)
+    d - h % (jitter_span + 1)
+}

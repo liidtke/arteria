@@ -1,0 +1,200 @@
+namespace arteria.subs
+
+priv fn shared(n: u64) -> Sub {
+    let streams: Vec<(str, u16)> = [("T", 0)]
+    let sub = Sub.new("app", .Shared, Policy { max_attempts: 3, min_ms: 100, max_ms: 1000, lease_ms: 500 }, streams)
+    sub.set_end(0, n)
+    sub
+}
+
+priv fn offsets(xs: [Assign]) -> Vec<u64> {
+    [a.offset for a in xs]
+}
+
+test "backoff doubles to the cap, with at most a fifth of jitter" {
+    let p = Policy { min_ms: 1000, max_ms: 5000 }
+    let d1 = p.delay_ms(1, 7)
+    let d2 = p.delay_ms(2, 7)
+    let d5 = p.delay_ms(5, 7)
+    assert d1 <= 1000 && d1 >= 800
+    assert d2 <= 2000 && d2 >= 1600
+    assert d5 <= 5000 && d5 >= 4000
+    assert p.delay_ms(60, 7) <= 5000
+    assert Policy { backoff: .Fixed, min_ms: 50 }.delay_ms(9, 1) <= 50
+    assert Policy.of(arteria.wire.Retry {}) == Policy {}
+}
+
+test "credit bounds what a consumer holds and acks free it" {
+    let sub = shared(10)
+    let tag: u64 = 1
+    sub.attach(1, 3)
+    let first = sub.pump(0, mut tag)
+    assert offsets(first) == [0, 1, 2]
+    assert sub.pump(0, mut tag).is_empty()
+    assert sub.ack(first[1].tag, 1)
+    let more = sub.pump(0, mut tag)
+    assert offsets(more) == [3]
+    assert !sub.ack(first[1].tag, 1)
+    assert !sub.ack(first[0].tag, 2)
+}
+
+test "competing consumers in one subscription split the messages" {
+    let sub = shared(6)
+    let tag: u64 = 1
+    sub.attach(1, 10)
+    sub.attach(2, 10)
+    let got = sub.pump(0, mut tag)
+    assert got.len() == 6
+    let to1 = got.filter { a => a.consumer == 1 }.len()
+    assert to1 == 3
+    let seen: Set<u64> = []
+    for a in got {
+        let _ = seen.insert(a.offset)
+    }
+    assert seen.len() == 6
+}
+
+test "the floor moves over acked offsets only when there is no gap" {
+    let sub = shared(5)
+    let tag: u64 = 1
+    sub.attach(1, 5)
+    let got = sub.pump(0, mut tag)
+    assert sub.ack(got[1].tag, 1)
+    assert sub.ack(got[2].tag, 1)
+    assert sub.floor(0) == 0
+    assert sub.ack(got[0].tag, 1)
+    assert sub.floor(0) == 3
+    assert sub.lag(0) == 2
+}
+
+test "a nack retries after the backoff, then dead-letters after max_attempts" {
+    let sub = shared(1)
+    let tag: u64 = 1
+    sub.attach(1, 1)
+    let a1 = sub.pump(0, mut tag)
+    assert a1[0].attempt == 1
+    assert sub.nack(a1[0].tag, 1, .Retry, 0, "boom", 0)
+    assert sub.pump(50, mut tag).is_empty()
+    let a2 = sub.pump(100, mut tag)
+    assert a2.len() == 1 && a2[0].attempt == 2
+    assert sub.nack(a2[0].tag, 1, .Retry, 0, "boom", 100)
+    let a3 = sub.pump(1000, mut tag)
+    assert a3[0].attempt == 3
+    assert sub.nack(a3[0].tag, 1, .Retry, 0, "boom", 1000)
+    let dead = sub.take_dead()
+    assert dead.len() == 1 && dead[0].attempts == 3 && dead[0].reason == "boom"
+    assert sub.pump(100_000, mut tag).is_empty()
+    assert sub.floor(0) == 0
+    sub.dead_written(0, 0)
+    assert sub.floor(0) == 1
+}
+
+test "NACK dead skips the retries, and an explicit delay overrides the backoff" {
+    let sub = shared(2)
+    let tag: u64 = 1
+    sub.attach(1, 2)
+    let got = sub.pump(0, mut tag)
+    assert sub.nack(got[0].tag, 1, .Dead, 0, "invalid", 0)
+    assert sub.take_dead()[0].attempts == 1
+    assert sub.nack(got[1].tag, 1, .Retry, 5000, "later", 0)
+    assert sub.pump(4999, mut tag).is_empty()
+    assert offsets(sub.pump(5000, mut tag)) == [1]
+}
+
+test "an expired lease and a disconnect count as failed deliveries" {
+    let sub = shared(2)
+    let tag: u64 = 1
+    sub.attach(1, 2)
+    let got = sub.pump(0, mut tag)
+    assert sub.extend(got[1].tag, 1, 2000, 0)
+    sub.tick(500)
+    assert sub.in_flight() == 1
+    assert sub.retrying() == 1
+    sub.detach(1, 600)
+    assert sub.in_flight() == 0
+    assert sub.retrying() == 2
+    sub.attach(2, 5)
+    let again = sub.pump(10_000, mut tag)
+    assert again.len() == 2
+    for a in again {
+        assert a.attempt == 2 && a.consumer == 2
+    }
+}
+
+test "ordered mode keeps one message in flight per partition and blocks behind a retry" {
+    let streams: Vec<(str, u16)> = [("T", 0), ("T", 1)]
+    let sub = Sub.new("app", .Ordered, Policy { min_ms: 100, max_ms: 100 }, streams)
+    sub.set_end(0, 3)
+    sub.set_end(1, 3)
+    let tag: u64 = 1
+    sub.attach(1, 10)
+    let got = sub.pump(0, mut tag)
+    assert got.len() == 2
+    assert got[0].offset == 0 && got[1].offset == 0
+    assert sub.pump(0, mut tag).is_empty()
+    assert sub.nack(got[0].tag, 1, .Retry, 0, "", 0)
+    assert sub.ack(got[1].tag, 1)
+    let next = sub.pump(10, mut tag)
+    // Partition 0 waits for its retry; partition 1 moves on.
+    assert next.len() == 1 && next[0].stream == 1 && next[0].offset == 1
+    let retry = sub.pump(100, mut tag)
+    assert retry.len() == 1 && retry[0].stream == 0 && retry[0].offset == 0 && retry[0].attempt == 2
+}
+
+test "ordered partitions spread over consumers and move only between deliveries" {
+    let streams: Vec<(str, u16)> = [("T", 0), ("T", 1)]
+    let sub = Sub.new("app", .Ordered, Policy {}, streams)
+    sub.set_end(0, 5)
+    sub.set_end(1, 5)
+    let tag: u64 = 1
+    sub.attach(1, 10)
+    let first = sub.pump(0, mut tag)
+    assert first.len() == 2
+    sub.attach(2, 10)
+    assert sub.owner(1) == .Some(2)
+    // Partition 1 is still held by consumer 1, so it does not move yet.
+    assert sub.pump(0, mut tag).is_empty()
+    assert sub.ack(first[1].tag, 1)
+    let moved = sub.pump(0, mut tag)
+    assert moved.len() == 1 && moved[0].stream == 1 && moved[0].consumer == 2
+}
+
+test "retention counts deleted offsets as done" {
+    let sub = shared(10)
+    sub.set_start(0, 4)
+    assert sub.floor(0) == 4
+    let tag: u64 = 1
+    sub.attach(1, 1)
+    assert offsets(sub.pump(0, mut tag)) == [4]
+}
+
+test "a restored subscription retries what failed, skips what is done and re-sends dead letters" {
+    let sub = shared(6)
+    let failed: Vec<FailState> = [
+        FailState { offset: 3, attempts: 1, due_ms: 50, dead: false },
+        FailState { offset: 4, attempts: 1, due_ms: 0, dead: true },
+    ]
+    let done: Vec<u64> = [2]
+    sub.restore(0, 1, done, failed)
+    assert sub.floor(0) == 1
+    let dead = sub.take_dead()
+    assert dead.len() == 1 && dead[0].offset == 4
+    let tag: u64 = 1
+    sub.attach(1, 10)
+    assert offsets(sub.pump(0, mut tag)) == [1, 5]
+    let retry = sub.pump(50, mut tag)
+    assert offsets(retry) == [3]
+    assert retry[0].attempt == 2
+}
+
+test "changes record every outcome in order" {
+    let sub = shared(2)
+    let tag: u64 = 1
+    sub.attach(1, 2)
+    let got = sub.pump(0, mut tag)
+    assert sub.ack(got[0].tag, 1)
+    assert sub.nack(got[1].tag, 1, .Retry, 10, "", 0)
+    let ch = sub.take_changes()
+    assert ch == [Change.Done { stream: 0, offset: 0 }, Change.Failed { stream: 0, offset: 1, attempts: 1, due_ms: 10, dead: false }]
+    assert sub.take_changes().is_empty()
+}

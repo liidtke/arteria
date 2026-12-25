@@ -1,0 +1,174 @@
+namespace arteria.subs
+
+/// A delivery the test consumers hold.
+@derive(Copy, Eq)
+priv struct Held {
+    tag: u64,
+    consumer: u64,
+    stream: u64,
+    offset: u64,
+}
+
+priv fn key(stream: u64, offset: u64) -> u64 {
+    (stream << 40) | offset
+}
+
+/// The test's own record of what happened, checked against the subscription.
+priv struct World {
+    sub: Sub,
+    now: u64,
+    tag: u64,
+    held: Vec<Held>,
+    attached: Vec<u64>,
+    /// Successful acks and dead letters written, per offset: each must happen at most once.
+    finished: Map<u64, u64>,
+    published: u64,
+}
+
+priv fn finish(mut w: World, stream: u64, offset: u64) -> str {
+    let k = key(stream, offset)
+    let n = (w.finished.lookup(k) ?? 0) + 1
+    w.finished.insert(k, n)
+    if n > 1 { "offset $offset of stream $stream finished twice" } else { "" }
+}
+
+priv fn pump(mut w: World) -> str {
+    let got = w.sub.pump(w.now, mut w.tag)
+    for a in got {
+        if w.sub.mode == .Ordered && a.offset != w.sub.floor(a.stream) {
+            return "ordered delivery of ${a.offset} while ${w.sub.floor(a.stream)} is not done"
+        }
+        if a.attempt > w.sub.policy.max_attempts { return "attempt ${a.attempt} over the limit" }
+        if w.finished.contains(key(a.stream, a.offset)) { return "delivered ${a.offset} after it finished" }
+        w.held.push(Held { tag: a.tag, consumer: a.consumer, stream: a.stream, offset: a.offset })
+    }
+    ""
+}
+
+/// Drops held deliveries the subscription no longer leases (expired or detached).
+priv fn forget_lost(mut w: World) {
+    w.held = w.held.filter { h => w.sub.leases.contains(h.tag) }
+}
+
+priv fn write_dead(mut w: World) -> str {
+    for d in w.sub.take_dead() {
+        w.sub.dead_written(d.stream, d.offset)
+        let e = finish(mut w, d.stream, d.offset)
+        if !e.is_empty() { return e }
+    }
+    ""
+}
+
+priv fn take_held(mut w: World, mut t: std.Tape) -> Option<Held> {
+    if w.held.is_empty() { return .None }
+    let i = t.pick(w.held.len())
+    (try w.held.remove(i)).ok()
+}
+
+/// One random step; `""` when every check held.
+priv fn step(mut w: World, mut t: std.Tape) -> str {
+    match t.pick(10) {
+        0 | 1 => {
+            let s = t.pick(w.sub.stream_count())
+            let n = 1 + t.pick(3)
+            w.sub.set_end(s, w.sub.streams[s].end + n)
+            w.published += n
+        },
+        2 => {
+            let c = t.pick(3)
+            if !w.attached.contains(c) {
+                w.sub.attach(c, (1 + t.pick(3)).to_u32())
+                w.attached.push(c)
+            }
+        },
+        3 => {
+            if !w.attached.is_empty() {
+                let c = w.attached.remove(t.pick(w.attached.len())) ?? 0
+                w.sub.detach(c, w.now)
+                forget_lost(mut w)
+            }
+        },
+        4 | 5 => {
+            let e = pump(mut w)
+            if !e.is_empty() { return e }
+        },
+        6 => {
+            if take_held(mut w, mut t) is .Some(h) {
+                if !w.sub.ack(h.tag, h.consumer) { return "ack of a held tag refused" }
+                let e = finish(mut w, h.stream, h.offset)
+                if !e.is_empty() { return e }
+            }
+        },
+        7 => {
+            if take_held(mut w, mut t) is .Some(h) {
+                let action: arteria.wire.Action = if t.pick(4) == 0 { .Dead } else { .Retry }
+                if !w.sub.nack(h.tag, h.consumer, action, 0, "test", w.now) { return "nack of a held tag refused" }
+            }
+        },
+        8 => {
+            w.now += t.pick(80)
+            w.sub.tick(w.now)
+            forget_lost(mut w)
+        },
+        _ => {
+            let e = write_dead(mut w)
+            if !e.is_empty() { return e }
+        },
+    }
+    if !w.sub.ack(999_999, 0) {} else { return "ack of an unknown tag accepted" }
+    audit(w.sub)
+}
+
+/// After the random steps, one consumer acks everything until no message is left.
+priv fn drain(mut w: World) -> str {
+    w.sub.attach(100, 50)
+    for _ in 0..500 {
+        w.now += 1000
+        w.sub.tick(w.now)
+        forget_lost(mut w)
+        let e = pump(mut w)
+        if !e.is_empty() { return e }
+        let mine = w.held.filter { h => h.consumer == 100 }
+        w.held = w.held.filter { h => h.consumer != 100 }
+        for h in mine {
+            if !w.sub.ack(h.tag, 100) { return "drain ack refused" }
+            let e2 = finish(mut w, h.stream, h.offset)
+            if !e2.is_empty() { return e2 }
+        }
+        let e3 = write_dead(mut w)
+        if !e3.is_empty() { return e3 }
+        let a = audit(w.sub)
+        if !a.is_empty() { return a }
+        let left = loop (i: u64 = 0, acc: u64 = 0) {
+            if i == w.sub.stream_count() { break acc }
+            continue(i + 1, acc + w.sub.lag(i))
+        }
+        if left == 0 && w.held.is_empty() { break }
+    }
+    for i in 0..w.sub.stream_count() {
+        if w.sub.floor(i) != w.sub.streams[i].end { return "stream $i: floor ${w.sub.floor(i)} short of ${w.sub.streams[i].end} after draining" }
+    }
+    if w.finished.len() != w.published { return "${w.finished.len()} messages finished of ${w.published}" }
+    ""
+}
+
+priv fn trial(mut t: std.Tape) -> str {
+    let mode: arteria.wire.Mode = if t.pick(2) == 0 { .Shared } else { .Ordered }
+    let streams: Vec<(str, u16)> = []
+    for p in 0..1 + t.pick(3) {
+        streams.push(("T", p.to_u16()))
+    }
+    let policy = Policy { max_attempts: (1 + t.pick(3)).to_u16(), min_ms: 10, max_ms: 40, lease_ms: 50 }
+    let w = World { sub: Sub.new("s", mode, policy, streams), now: 0, tag: 1, held: [], attached: [], finished: Map.new(), published: 0 }
+    for _ in 0..t.pick(80) {
+        let e = step(mut w, mut t)
+        if !e.is_empty() { return e }
+    }
+    drain(mut w)
+}
+
+test "no message is lost, finished twice, delivered out of order or past its attempts" {
+    verify.property(.{ name: "subscription", seed: 11, trials: 400 }) { mut t =>
+        trial(mut t) == ""
+    }
+}

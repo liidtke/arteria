@@ -232,6 +232,13 @@ Status: done. `broker/store/` holds the partition log (`Log`) and the topic over
 - `state.log` and `state.snap` persistence and replay.
 - Tests: model-check the state machine with `pkg/verify` (no message lost, no message delivered past `max_attempts`, at most one in flight per partition in `ordered` mode), plus crash tests on the state files.
 
+Status: done. `broker/subs/sub.blood` is the per-subscription state machine (namespace `arteria.subs`): credit, leases, retries with backoff, dead letters handed to the broker and confirmed with `dead_written`, `shared` and `ordered` modes with partitions spread over consumers by id, retention, and restore after a restart. `broker/subs/state.blood` persists it as a journal plus snapshot named by topic and partition, so a subscription can gain or lose topics without losing state. File I/O on raw descriptors moved to `broker/fsio.blood`, shared with the store.
+
+Checks:
+- A property test (`verify.property`, 400 random runs with shrinking) drives consumers attaching, detaching, acking, nacking, lease expiry and publishing, audits every invariant after each step, then drains: no message is lost or finished twice, ordered deliveries always come at the partition's floor, no delivery exceeds `max_attempts`, and every message ends acked or dead-lettered. Planted bugs (ordered mode ignoring a waiting retry, no attempt limit, a detach that drops leases, a floor that moves one step) each make it fail.
+- This is randomized evidence, not an exhaustive proof: `Spec.explore` needs hashable states and the real `Sub` holds maps and sets. An abstract model can be added if a bug ever slips past the property test.
+- Crash tests on `std.sim.SimDisk` (40 seeds of random outcomes, syncs, checkpoints and power losses): after each crash every outcome synced before it is restored and nothing that never happened is. Skipping the journal fsync or the snapshot fsync before its rename makes them fail. A replay test shows that an old journal record left behind by a crash between the snapshot rename and the truncation does not reset a newer attempt count; replaying without the sequence check makes it fail.
+
 ### 6.3 Broker
 
 - Publish with group commit and confirms, deduplication window, declare and topology merge, subscribe with credit, ack/nack/extend, heartbeats, auth and ACLs, all limits, graceful shutdown, `arteria.toml`.

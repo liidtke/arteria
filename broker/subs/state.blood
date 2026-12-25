@@ -1,0 +1,378 @@
+/// A subscription's durable delivery state in `<dir>/state.snap` and `<dir>/state.log`.
+///
+///   state.log   header: magic "ARTJ" | version u16 | reserved u16 | 0 u64
+///               record: len u32 | crc32c u32 | payload
+///               payload: seq u64 | kind u8 | topic str | partition u16 | offset u64
+///                        and for kind 2 (failed): attempts u16 | due_ms u64 | dead u8
+///   state.snap  magic "ARTS" | version u16 | reserved u16 | seq u64 | streams u16
+///               per stream: topic str | partition u16 | floor u64
+///                           | done u32 count, offsets u64 | failed u32 count, (offset u64,
+///                           attempts u16, due_ms u64, dead u8)
+///               crc32c u32 of everything before it
+///
+/// Changes go to the journal with increasing `seq`; `sync` makes them durable. A checkpoint
+/// writes a snapshot holding everything up to its `seq` (to a temporary file, synced, then
+/// renamed) and empties the journal. Replay skips journal records the snapshot already holds,
+/// so a crash between the rename and the truncation loses nothing and applies nothing twice.
+/// Streams are named by topic and partition, so the state survives a subscription gaining or
+/// losing topics.
+namespace arteria.subs
+
+priv const JOURNAL_MAGIC: u32 = 0x4152544a
+priv const SNAP_MAGIC: u32 = 0x41525453
+priv const STATE_VERSION: u16 = 1
+priv const JOURNAL_HEADER_LEN: u64 = 16
+priv const KIND_DONE: u8 = 1
+priv const KIND_FAILED: u8 = 2
+
+/// A checkpoint is due once the journal holds this many bytes.
+pub const CHECKPOINT_BYTES: u64 = 4_194_304
+
+@derive(Eq, Show)
+pub enum StateError {
+    Io(str)
+    /// A state file does not hold what Arteria wrote.
+    Corrupt(str)
+}
+
+priv fn io(e: std.sys.IoError) -> StateError {
+    .Io("${std.text.show(e.kind)} ${e.path}")
+}
+
+pub struct State {
+    priv dir: str,
+    priv journal: str,
+    priv fd: i32,
+    /// The last sequence number written.
+    priv seq: u64,
+    /// Journal file size.
+    priv size: u64,
+    priv dirty: bool,
+    priv scratch: std.bytes.Bytes,
+}
+
+// ---- raw descriptor helpers ----
+
+priv fn write_at(raw: i32, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { StateError } {
+    try { arteria.fsio.write_all_at(raw, at, bytes)? } catch { e => fail io(e) }
+}
+
+priv fn sync_fd(raw: i32) needs { std.sys.Fs } fails { StateError } {
+    try { arteria.fsio.sync(raw)? } catch { e => fail io(e) }
+}
+
+priv fn truncate_fd(raw: i32, len: u64) needs { std.sys.Fs } fails { StateError } {
+    try { arteria.fsio.truncate(raw, len)? } catch { e => fail io(e) }
+}
+
+priv fn close_fd(raw: i32) needs { std.sys.Fs } {
+    arteria.fsio.close(raw)
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { StateError } {
+    try { arteria.fsio.sync_dir(dir)? } catch { e => fail io(e) }
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+priv fn get_str(mut r: std.bytes.Reader, what: str) -> str fails { StateError } {
+    let n = (r.u16_be() ?? fail .Corrupt("$what: cut short")).to_u64()
+    let raw = r.take(n) ?? fail .Corrupt("$what: cut short")
+    std.text.from_utf8_slice(raw) ?? fail .Corrupt("$what: name is not UTF-8")
+}
+
+// ---- rebuilding state from the files ----
+
+/// One stream's state while the files are replayed.
+priv struct Building {
+    topic: str,
+    partition: u16,
+    floor: u64,
+    done: Set<u64>,
+    failed: Map<u64, FailState>,
+}
+
+priv fn stream_key(topic: str, partition: u16) -> str {
+    "$topic/$partition"
+}
+
+priv fn building(mut all: Map<str, Building>, topic: str, partition: u16) -> str {
+    let k = stream_key(topic, partition)
+    if !all.contains(k) {
+        all.insert(k.clone(), Building { topic: topic.clone(), partition, floor: 0, done: [], failed: Map.new() })
+    }
+    k
+}
+
+priv fn apply_done(mut b: Building, offset: u64) {
+    let _ = b.failed.remove(offset)
+    if offset < b.floor { return }
+    let _ = b.done.insert(offset)
+    while b.done.remove(b.floor) {
+        b.floor += 1
+    }
+}
+
+priv fn apply_failed(mut b: Building, f: FailState) {
+    if f.offset < b.floor || b.done.contains(f.offset) { return }
+    b.failed.insert(f.offset, f)
+}
+
+priv fn read_snapshot(path: str, mut all: Map<str, Building>) -> u64 needs { std.sys.Fs } fails { StateError } {
+    let raw = try { std.sys.Fs.read(path)? } catch { e => fail io(e) }
+    if raw.len() < 22 { fail .Corrupt("state.snap: cut short") }
+    let body = raw.view_of()[..raw.len() - 4]
+    if std.hash.crc32c(body) != std.bytes.load_u32_be(raw, raw.len() - 4) { fail .Corrupt("state.snap: checksum does not match") }
+    let r = std.bytes.Reader.new(body)
+    let bad = "state.snap"
+    if (r.u32_be() ?? 0) != SNAP_MAGIC { fail .Corrupt("state.snap: not an Arteria snapshot") }
+    let version = r.u16_be() ?? 0
+    if version != STATE_VERSION { fail .Corrupt("state.snap: format $version, this broker reads $STATE_VERSION") }
+    let _ = r.u16_be()
+    let seq = r.u64_be() ?? fail .Corrupt(bad)
+    let streams = (r.u16_be() ?? fail .Corrupt(bad)).to_u64()
+    for _ in 0..streams {
+        let topic = get_str(mut r, bad)?
+        let partition = r.u16_be() ?? fail .Corrupt(bad)
+        let k = building(mut all, topic, partition)
+        let b = all.remove(k) ?? fail .Corrupt(bad)
+        b.floor = r.u64_be() ?? fail .Corrupt(bad)
+        let done = (r.u32_be() ?? fail .Corrupt(bad)).to_u64()
+        for _ in 0..done {
+            let _ = b.done.insert(r.u64_be() ?? fail .Corrupt(bad))
+        }
+        let failed = (r.u32_be() ?? fail .Corrupt(bad)).to_u64()
+        for _ in 0..failed {
+            let offset = r.u64_be() ?? fail .Corrupt(bad)
+            let attempts = r.u16_be() ?? fail .Corrupt(bad)
+            let due_ms = r.u64_be() ?? fail .Corrupt(bad)
+            let dead = (r.u8() ?? fail .Corrupt(bad)) != 0
+            b.failed.insert(offset, FailState { offset, attempts, due_ms, dead })
+        }
+        all.insert(k, move b)
+    }
+    if !r.is_empty() { fail .Corrupt("state.snap: trailing bytes") }
+    seq
+}
+
+/// One journal record at `raw[at..]`: its size, or `0` when it is torn.
+priv fn journal_record(raw: [u8], at: u64) -> u64 {
+    if raw.len() - at < 8 { return 0 }
+    let len = std.bytes.load_u32_be(raw, at).to_u64()
+    if len < 9 || raw.len() - at - 8 < len { return 0 }
+    let payload = raw[at + 8..at + 8 + len]
+    if std.hash.crc32c(payload) != std.bytes.load_u32_be(raw, at + 4) { return 0 }
+    8 + len
+}
+
+/// Applies the journal over the snapshot. Returns the journal's valid length and its last seq.
+priv fn replay_journal(raw: [u8], snap_seq: u64, mut all: Map<str, Building>) -> (u64, u64) fails { StateError } {
+    if raw.len() < JOURNAL_HEADER_LEN || std.bytes.load_u32_be(raw, 0) != JOURNAL_MAGIC { fail .Corrupt("state.log: not an Arteria journal") }
+    let version = std.bytes.load_u16_be(raw, 4)
+    if version != STATE_VERSION { fail .Corrupt("state.log: format $version, this broker reads $STATE_VERSION") }
+    let bad = "state.log"
+    loop (at: u64 = JOURNAL_HEADER_LEN, last: u64 = snap_seq) {
+        let size = journal_record(raw, at)
+        if size == 0 { break (at, last) }
+        let r = std.bytes.Reader.new(raw[at + 8..at + size])
+        let seq = r.u64_be() ?? fail .Corrupt(bad)
+        let kind = r.u8() ?? fail .Corrupt(bad)
+        let topic = get_str(mut r, bad)?
+        let partition = r.u16_be() ?? fail .Corrupt(bad)
+        let offset = r.u64_be() ?? fail .Corrupt(bad)
+        if seq > snap_seq {
+            let k = building(mut all, topic, partition)
+            let b = all.remove(k) ?? fail .Corrupt(bad)
+            if kind == KIND_DONE {
+                apply_done(mut b, offset)
+            } else if kind == KIND_FAILED {
+                let attempts = r.u16_be() ?? fail .Corrupt(bad)
+                let due_ms = r.u64_be() ?? fail .Corrupt(bad)
+                let dead = (r.u8() ?? fail .Corrupt(bad)) != 0
+                apply_failed(mut b, FailState { offset, attempts, due_ms, dead })
+            } else {
+                fail .Corrupt("state.log: unknown record kind $kind")
+            }
+            all.insert(k, move b)
+        }
+        continue(at + size, std.num.max(last, seq))
+    }
+}
+
+priv fn finished(move all: Map<str, Building>) -> Vec<StreamState> {
+    let out: Vec<StreamState> = []
+    let keys: Vec<str> = all.keys_view().to_vec()
+    keys.sort()
+    for k in keys {
+        let .Some(b) = all.lookup(k) else { continue }
+        let done: Vec<u64> = b.done.items_view().to_vec()
+        done.sort()
+        let failed: Vec<FailState> = []
+        for o in b.failed.keys_view() {
+            if b.failed.lookup(o) is .Some(f) { failed.push(f) }
+        }
+        failed.sort_by { x, y => x.offset.cmp(y.offset) }
+        out.push(StreamState { topic: b.topic.clone(), partition: b.partition, floor: b.floor, done, failed })
+    }
+    out
+}
+
+/// What `State.open` found.
+pub struct Opened {
+    pub state: State,
+    pub streams: Vec<StreamState>,
+}
+
+/// Opens the state in `dir`, creating it when missing, and rebuilds what was persisted. A torn
+/// journal tail is cut off.
+pub fn State.open(dir: str) -> Opened needs { std.sys.Fs } fails { StateError } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io(e) }
+    let snap = std.path.join(dir, "state.snap")
+    let journal = std.path.join(dir, "state.log")
+    let all: Map<str, Building> = Map.new()
+    let has_snap = try { std.sys.Fs.exists(snap)? } catch { e => fail io(e) }
+    let snap_seq = if has_snap { read_snapshot(snap, mut all)? } else { 0 }
+    let has_journal = try { std.sys.Fs.exists(journal)? } catch { e => fail io(e) }
+    let raw: Vec<u8> = if has_journal { try { std.sys.Fs.read(journal)? } catch { e => fail io(e) } } else { [] }
+    let fresh = raw.len() < JOURNAL_HEADER_LEN
+    let (size, seq) = if fresh { (JOURNAL_HEADER_LEN, snap_seq) } else { replay_journal(raw, snap_seq, mut all)? }
+    let how: std.sys.OpenHow = if has_journal { .ReadWrite } else { .ReadWriteCreateNew }
+    let fd = try { arteria.fsio.open(journal, how)? } catch { e => fail io(e) }
+    let ready: Result<(), StateError> = try {
+        if fresh {
+            // Missing, or created before its header reached the disk.
+            let h = std.bytes.Bytes.new()
+            h.push_u32_be(JOURNAL_MAGIC)
+            h.push_u16_be(STATE_VERSION)
+            h.push_u16_be(0)
+            h.push_u64_be(0)
+            truncate_fd(fd, 0)?
+            write_at(fd, 0, h)?
+            sync_fd(fd)?
+            sync_dir(dir)?
+        } else if size < raw.len() {
+            truncate_fd(fd, size)?
+            sync_fd(fd)?
+        }
+    }
+    if ready is .Err(e) {
+        close_fd(fd)
+        fail e
+    }
+    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, scratch: std.bytes.Bytes.with_capacity(4096) }
+    Opened { state, streams: finished(move all) }
+}
+
+pub fn State.close(move st: State) needs { std.sys.Fs } {
+    close_fd(st.fd)
+}
+
+/// Loads `streams` into `sub`; streams the subscription no longer reads are ignored.
+pub fn restore_into(mut sub: Sub, streams: [StreamState]) {
+    for s in streams {
+        if sub.stream_of(s.topic, s.partition) is .Some(i) {
+            sub.restore(i, s.floor, s.done, s.failed)
+        }
+    }
+}
+
+// ---- writing ----
+
+/// Appends `changes` of `sub` to the journal. Durable after `sync`.
+pub fn State.append(mut st: State, sub: Sub, changes: [Change]) needs { std.sys.Fs } fails { StateError } {
+    if changes.is_empty() { return }
+    st.scratch.clear()
+    for c in changes {
+        let start = st.scratch.len()
+        st.scratch.push_u32_be(0)
+        st.scratch.push_u32_be(0)
+        st.seq += 1
+        st.scratch.push_u64_be(st.seq)
+        match c {
+            .Done { stream, offset } => {
+                st.scratch.push_byte(KIND_DONE)
+                put_str(mut st.scratch, sub.topic(stream))
+                st.scratch.push_u16_be(sub.partition(stream))
+                st.scratch.push_u64_be(offset)
+            },
+            .Failed { stream, offset, attempts, due_ms, dead } => {
+                st.scratch.push_byte(KIND_FAILED)
+                put_str(mut st.scratch, sub.topic(stream))
+                st.scratch.push_u16_be(sub.partition(stream))
+                st.scratch.push_u64_be(offset)
+                st.scratch.push_u16_be(attempts)
+                st.scratch.push_u64_be(due_ms)
+                st.scratch.push_byte(if dead { 1 } else { 0 })
+            },
+        }
+        let len = st.scratch.len() - start - 8
+        let crc = std.hash.crc32c(st.scratch.view_of()[start + 8..])
+        st.scratch.put_u32_be(start, len.to_u32())
+        st.scratch.put_u32_be(start + 4, crc)
+    }
+    let written: Result<(), StateError> = try write_at(st.fd, st.size, st.scratch)
+    if written is .Err(e) {
+        truncate_fd(st.fd, st.size)?
+        fail e
+    }
+    st.size += st.scratch.len()
+    st.dirty = true
+}
+
+pub fn State.sync(mut st: State) needs { std.sys.Fs } fails { StateError } {
+    if !st.dirty { return }
+    sync_fd(st.fd)?
+    st.dirty = false
+}
+
+/// Whether the journal is large enough to fold into a snapshot.
+pub fn State.should_checkpoint(st: State) -> bool {
+    st.size >= CHECKPOINT_BYTES
+}
+
+/// Writes `sub`'s whole state as the snapshot and empties the journal. Call after appending
+/// every change taken from `sub`.
+pub fn State.checkpoint(mut st: State, sub: Sub) needs { std.sys.Fs } fails { StateError } {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(SNAP_MAGIC)
+    out.push_u16_be(STATE_VERSION)
+    out.push_u16_be(0)
+    out.push_u64_be(st.seq)
+    let streams = sub.snapshot()
+    out.push_u16_be(streams.len().to_u16())
+    for s in streams {
+        put_str(mut out, s.topic)
+        out.push_u16_be(s.partition)
+        out.push_u64_be(s.floor)
+        out.push_u32_be(s.done.len().to_u32())
+        for o in s.done {
+            out.push_u64_be(o)
+        }
+        out.push_u32_be(s.failed.len().to_u32())
+        for f in s.failed {
+            out.push_u64_be(f.offset)
+            out.push_u16_be(f.attempts)
+            out.push_u64_be(f.due_ms)
+            out.push_byte(if f.dead { 1 } else { 0 })
+        }
+    }
+    out.push_u32_be(std.hash.crc32c(out))
+    let tmp = std.path.join(st.dir, "state.snap.tmp")
+    let snap = std.path.join(st.dir, "state.snap")
+    let fd = try { arteria.fsio.open(tmp, .ReadWriteCreateTrunc)? } catch { e => fail io(e) }
+    let wrote: Result<(), StateError> = try {
+        write_at(fd, 0, out)?
+        sync_fd(fd)?
+    }
+    close_fd(fd)
+    if wrote is .Err(e) { fail e }
+    try { std.sys.Fs.rename(tmp, snap)? } catch { e => fail io(e) }
+    sync_dir(st.dir)?
+    truncate_fd(st.fd, JOURNAL_HEADER_LEN)?
+    sync_fd(st.fd)?
+    st.size = JOURNAL_HEADER_LEN
+    st.dirty = false
+}
