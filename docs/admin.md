@@ -14,6 +14,7 @@ The server is a small GET/POST-only HTTP/1.1 handler in `broker/admin.blood`; it
 | `GET /api/topics` | admin | `TopicInfo[]`: name, partitions, stored messages, bytes, limits, `published`, `expired` |
 | `GET /api/subscriptions` | admin | `SubscriptionInfo[]`: topics, mode, lag, in-flight, retrying, consumers, delivered, dead-lettered, pending dead letters |
 | `GET /api/clients` | admin | `ClientInfo[]`: open sessions with id, name, token, state, connected time, unconfirmed count and subscriptions |
+| `GET /api/cluster` | admin | `ClusterInfo`: this node's id, every node with its address, link state, drain flag, messages forwarded there and fallbacks past it, plus topology conflicts and client consumers; `node` is empty outside a cluster |
 | `GET /api/logs` | admin | `LogEntry[]` (oldest first), bounded recent broker log history. Query: `count` (default 200, max 1000), `level` (`info`, `warn`, `error`), `grep` substring |
 | `GET /api/peek` | admin | `RecordInfo[]`. Query: `topic`, optional `partition`, `from`, `count` (max 1000) |
 | `POST /api/redrive` | admin | Copy pending dead letters (or one with `offset`) to the subscription's `$redrive` topic; returns `{ "count": N }` |
@@ -41,6 +42,7 @@ arteria ctl status
 arteria ctl topics
 arteria ctl subscriptions
 arteria ctl clients
+arteria ctl cluster
 arteria ctl logs [--count N] [--level LEVEL] [--grep TEXT]
 arteria ctl peek TOPIC [--partition N] [--from N] [--count N]
 arteria ctl dlq SUBSCRIPTION [--count N]

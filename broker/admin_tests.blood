@@ -177,3 +177,27 @@ test "ctl arguments map to admin requests" {
     let table = status_table([TopicInfo { name: "T", partitions: 2, messages: 5, bytes: 100, max_bytes: 0, max_age_ms: 0, published: 5, expired: 0 }], [])
     assert table.contains("T") && table.contains("SUBSCRIPTION")
 }
+
+test "the cluster view shows in the API and the metrics" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        assert !get(mut b, "/metrics", "").body.contains("arteria_cluster")
+        let nodes: Vec<PeerInfo> = [
+            PeerInfo { node: "a", addr: "10.0.0.1:5680", me: true, up: true, drain: false, forwarded: 0, fallbacks: 0 },
+            PeerInfo { node: "b", addr: "10.0.0.2:5680", me: false, up: false, drain: false, forwarded: 7, fallbacks: 3 },
+        ]
+        b.set_cluster(ClusterInfo { node: "a", nodes, conflicts: 1, consumers: 2 })
+        let api = get(mut b, "/api/cluster", "ops")
+        assert api.status == 200
+        let back = std.json.decode<ClusterInfo>(api.body)?
+        assert back.node == "a" && back.nodes.len() == 2 && back.conflicts == 1
+        let m = get(mut b, "/metrics", "").body
+        assert m.contains("arteria_cluster_link_up{peer=\"b\"} 0")
+        assert m.contains("arteria_cluster_forwarded_total{peer=\"b\"} 7")
+        assert m.contains("arteria_cluster_fallback_total{node=\"b\"} 3")
+        assert m.contains("arteria_cluster_conflicts_total 1")
+        let table = cluster_table(back)
+        assert table.contains("down") && table.contains("self") && table.contains("conflicts 1")
+        assert cluster_table(ClusterInfo {}) == "not in a cluster\n"
+    }
+}

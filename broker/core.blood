@@ -106,6 +106,8 @@ pub struct Broker {
     priv log_seq: u64,
     /// Peer consumers told `PEER_BLOCKED` since their last window change.
     priv blocked: Set<u64>,
+    /// What the router last reported, for the admin API (`Broker.set_cluster`).
+    priv cluster: ClusterInfo,
 }
 
 pub const TAG_BITS: u64 = 40
@@ -328,6 +330,7 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey) -> Broker needs { std.sy
         logs: [],
         log_seq: 0,
         blocked: [],
+        cluster: ClusterInfo {},
     }
     for spec in topology.topics {
         try { open_topic(mut b, spec.clone())? } catch { e => fail open_err("topic ${spec.name}: ${std.text.show(e)}") }

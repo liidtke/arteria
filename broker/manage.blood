@@ -55,6 +55,33 @@ pub struct ClientInfo {
     pub subscriptions: Vec<str>,
 }
 
+/// One cluster node as this node sees it (`GET /api/cluster`).
+@derive(std.Json, Eq, Show)
+pub struct PeerInfo {
+    pub node: str,
+    pub addr: str,
+    /// This node.
+    pub me: bool,
+    /// Its link is open (always for this node).
+    pub up: bool,
+    pub drain: bool,
+    /// Messages this node sent there as entry node.
+    pub forwarded: u64,
+    /// Messages that skipped it as owner because its link was down.
+    pub fallbacks: u64,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClusterInfo {
+    /// This node's id; empty when the broker is not in a cluster.
+    pub node: str = "",
+    pub nodes: Vec<PeerInfo> = [],
+    /// Declares refused by a peer during topology merge.
+    pub conflicts: u64 = 0,
+    /// Client consumers this node runs on the cluster.
+    pub consumers: u64 = 0,
+}
+
 @derive(std.Json, Eq, Show)
 pub struct HeaderInfo {
     pub key: str,
@@ -390,5 +417,30 @@ pub fn Broker.metrics(b: Broker, connections: u64) -> str {
     for s in subs {
         out.push("arteria_dead_letters{subscription=\"${label(s.name)}\"} ${s.dead_letters}\n")
     }
+    if !b.cluster.nodes.is_empty() {
+        let peers = b.cluster.nodes.filter { n => !n.me }
+        metric(mut out, "arteria_cluster_link_up", "gauge", "Whether the link to a peer is open.")
+        for n in peers {
+            let up: u64 = if n.up { 1 } else { 0 }
+            out.push("arteria_cluster_link_up{peer=\"${label(n.node)}\"} $up\n")
+        }
+        metric(mut out, "arteria_cluster_forwarded_total", "counter", "Messages this node sent to a peer as entry node.")
+        for n in peers {
+            out.push("arteria_cluster_forwarded_total{peer=\"${label(n.node)}\"} ${n.forwarded}\n")
+        }
+        metric(mut out, "arteria_cluster_fallback_total", "counter", "Messages that skipped a node as owner because it was unreachable.")
+        for n in b.cluster.nodes {
+            out.push("arteria_cluster_fallback_total{node=\"${label(n.node)}\"} ${n.fallbacks}\n")
+        }
+        metric(mut out, "arteria_cluster_conflicts_total", "counter", "Declares a peer refused during topology merge.")
+        out.push("arteria_cluster_conflicts_total ${b.cluster.conflicts}\n")
+        metric(mut out, "arteria_cluster_consumers", "gauge", "Client consumers this node runs on the cluster.")
+        out.push("arteria_cluster_consumers ${b.cluster.consumers}\n")
+    }
     out
+}
+
+/// The cluster view the admin API and metrics show; the server sets it before each request.
+pub fn Broker.set_cluster(mut b: Broker, move info: ClusterInfo) {
+    b.cluster = info
 }

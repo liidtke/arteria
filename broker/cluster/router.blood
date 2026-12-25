@@ -225,6 +225,16 @@ priv fn count_conflicts(r: Router) -> u64 {
     r.conflicts
 }
 
+/// This node's view of the cluster, for the admin API and metrics.
+pub fn Router.info(r: Router) -> arteria.ClusterInfo {
+    let nodes: Vec<arteria.PeerInfo> = []
+    for i in 0..r.cfg.cluster.nodes.len() {
+        let n = r.cfg.cluster.nodes[i]
+        nodes.push(arteria.PeerInfo { node: n.id.clone(), addr: "${n.addr}:${n.port}", me: i == r.me, up: r.up[i], drain: n.drain, forwarded: r.forwarded[i], fallbacks: r.fallbacks[i] })
+    }
+    arteria.ClusterInfo { node: r.cfg.cluster.node.clone(), nodes, conflicts: r.conflicts, consumers: r.consumers.len() }
+}
+
 priv fn node_name(r: Router, node: u64) -> str {
     r.cfg.cluster.nodes[node].id.clone()
 }

@@ -4,6 +4,7 @@
 ///     status                         topics and subscriptions with lag, in flight, retrying, dead letters
 ///     topics | subscriptions         the same as JSON
 ///     clients                        connected client sessions
+///     cluster                        cluster nodes, their links and fallbacks
 ///     logs [--count N] [--level LEVEL] [--grep TEXT]
 ///     peek TOPIC [--partition N] [--from N] [--count N]
 ///     dlq SUBSCRIPTION [--count N]   pending dead letters
@@ -15,7 +16,7 @@
 /// `$ARTERIA_ADMIN_TOKEN`.
 namespace arteria
 
-pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT] [--token TOKEN] status | topics | subscriptions | clients | logs [--count N] [--level LEVEL] [--grep TEXT] | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | snapshot"
+pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT] [--token TOKEN] status | topics | subscriptions | clients | cluster | logs [--count N] [--level LEVEL] [--grep TEXT] | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | snapshot"
 
 @derive(Eq, Show)
 pub struct CtlError {
@@ -99,6 +100,7 @@ pub fn ctl_request(a: CtlArgs) -> (str, str) fails { CtlError } {
     if c == "status" || c == "subscriptions" { return ("GET", "/api/subscriptions") }
     if c == "topics" { return ("GET", "/api/topics") }
     if c == "clients" { return ("GET", "/api/clients") }
+    if c == "cluster" { return ("GET", "/api/cluster") }
     if c == "logs" {
         let pairs: Vec<(str, Option<str>)> = [("count", option(a, "count")), ("level", option(a, "level")), ("grep", option(a, "grep"))]
         return ("GET", "/api/logs${query(pairs)}")
@@ -179,6 +181,19 @@ pub fn status_table(topics: [TopicInfo], subs: [SubscriptionInfo]) -> str {
     out
 }
 
+/// The `cluster` table: every node as the node asked sees it.
+pub fn cluster_table(c: ClusterInfo) -> str {
+    if c.nodes.is_empty() { return "not in a cluster\n" }
+    let out = "${pad("NODE", 12)} ${pad("ADDR", 22)} ${pad("LINK", 8)} ${pad("FORWARDED", 10)} FALLBACKS\n"
+    for n in c.nodes {
+        let state = if n.me { "self" } else if n.up { "up" } else { "down" }
+        let name = if n.drain { "${n.node} (drain)" } else { n.node.clone() }
+        out.push("${pad(name, 12)} ${pad(n.addr, 22)} ${pad(state, 8)} ${pad("${n.forwarded}", 10)} ${n.fallbacks}\n")
+    }
+    out.push("\nconsumers ${c.consumers}, topology conflicts ${c.conflicts}\n")
+    out
+}
+
 /// Runs one `ctl` command and returns what to print.
 pub fn run_ctl(a: CtlArgs) -> str needs { std.sys.Net } fails { CtlError } {
     let (method, target) = ctl_request(a)?
@@ -189,6 +204,10 @@ pub fn run_ctl(a: CtlArgs) -> str needs { std.sys.Net } fails { CtlError } {
         let subs = try { std.json.decode<Vec<SubscriptionInfo>>(body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
         let topics = try { std.json.decode<Vec<TopicInfo>>(topics_body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
         return status_table(topics, subs)
+    }
+    if a.command == "cluster" {
+        let c = try { std.json.decode<ClusterInfo>(body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }
+        return cluster_table(c)
     }
     if a.command == "logs" {
         let entries = try { std.json.decode<Vec<LogEntry>>(body)? } catch { std.json.Bad { .. } => fail ctl_err("unexpected answer from the admin server") }

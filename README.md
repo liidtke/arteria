@@ -67,7 +67,7 @@ peer = true
 ARTERIA_CLUSTER_TOKEN=... ./arteria serve a.toml
 ```
 
-Peer links run on the client port without TLS: keep the nodes on a private network or WireGuard. Clients connect to any node.
+Peer links run on the client port without TLS: keep the nodes on a private network or WireGuard. Clients connect to any node. `deploy/cluster-local.sh` starts three nodes on this machine for development; `arteria ctl cluster` and the `arteria_cluster_*` metrics show each node's view of the others.
 
 ## Operate
 
@@ -79,6 +79,7 @@ The admin HTTP server (`admin_listen`, default `127.0.0.1:5681`) serves `/health
 export ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=<admin token>
 arteria ctl status                          # topics; subscriptions with lag, in flight, retrying, consumers, dead letters
 arteria ctl clients                         # open client sessions and what they consume
+arteria ctl cluster                         # cluster nodes, link state, forwarded messages and fallbacks
 arteria ctl logs --count 100 --level warn   # recent structured log entries (or --grep TEXT)
 arteria ctl peek PaymentConfirmed --count 5
 arteria ctl dlq works-accounting            # pending dead letters with x-reason, x-attempts, x-topic

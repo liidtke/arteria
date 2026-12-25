@@ -579,3 +579,18 @@ test "random link failures keep credit and lose no confirmed message" {
     }
 }
 
+
+test "the router reports its view of the cluster" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(3)?
+        declare(mut s, 6)
+        close_link(mut s, 0, 2)
+        request(mut s, 0, 1, 9, .Publish([msg("T", "", k) for k in 0..30]))
+        request(mut s, 0, 2, 1, .Subscribe { subscription: "works-s", credit: 1 })
+        let info = s.routers[0].info()
+        assert info.node == "a" && info.consumers == 1
+        assert info.nodes[0].me && info.nodes[1].up && !info.nodes[2].up
+        assert info.nodes[2].fallbacks == count_fallbacks(s.routers[0], 2) && info.nodes[2].fallbacks > 0
+        assert info.nodes[1].forwarded == count_forwarded(s.routers[0], 1)
+    }
+}

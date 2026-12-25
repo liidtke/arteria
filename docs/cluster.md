@@ -228,6 +228,10 @@ Each phase ends with `blood check`, `blood lint` and its tests passing (and `dot
    Status: done for F#. `ClientOptions.nodes` lists `host:port` entries; the client starts at a random node, moves to the next after a failed connect or a lost connection, and backs off only after every node failed once in a row (`Nodes.parse`, `Nodes.ofOptions`, and a live test that skips a node that refuses connections). The F# and Wolverine live tests pass against a node of a three-node cluster. This repository has no Blood client yet (`plan.md` 6.4 builds on `works.events` in the Works repository); it gets the same address list when it lands.
 5. **Operations:** `ctl` over many nodes, `ctl cluster status`, metrics, logs, a three-node example in `deploy/`, the benchmark.
 
+   Status: partly done.
+   - Done: `GET /api/cluster` and `arteria ctl cluster` (each node's view of the others: link state, forwarded messages, fallbacks, topology conflicts, client consumers); metrics `arteria_cluster_link_up{peer}`, `arteria_cluster_forwarded_total{peer}`, `arteria_cluster_fallback_total{node}`, `arteria_cluster_conflicts_total`, `arteria_cluster_consumers`; logs for links closing with their reason, peers that miss the forward timeout, and refused merges; `deploy/cluster-local.sh` for a three-node cluster on one machine. `/ready` stays per node, as 3.9 says.
+   - Not done: `arteria ctl` across many admin addresses with merged results, `arteria_cluster_forward_seconds`, link up times in `ctl cluster`, and the `arteria-cluster` benchmark.
+
 ## 7. Risks
 
 - **Credit split.** It is the one piece of real coordination and the most likely to hide a bug. It stays in `broker/cluster/router.blood`, socket-free, behind the property test.

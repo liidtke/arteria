@@ -260,6 +260,7 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
         match parse_request(c.inbox) {
             .None => {},
             .Some(.Ok(req)) => {
+                if srv.clustered { srv.broker.set_cluster(srv.router.info()) }
                 c.outbox = srv.broker.http(req, srv.conns.len(), now_ms()).render()
                 c.answered = true
             },
