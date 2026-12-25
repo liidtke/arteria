@@ -1,0 +1,11 @@
+# Arteria
+
+Self-hosted message broker, lighter than RabbitMQ. The broker and the Blood client are written in Blood; the .NET client is F#. Plan: `docs/plan.md`. Protocol: `docs/protocol.md`. Commands: `README.md`.
+
+- **Blood:** read `.kiro/skills/blood/SKILL.md` before touching a `.blood` file (imported from `~/Projects/blood/skills/blood`, toolchain `0.0.23`). Deeper rules: `references/{language,traps,errors}.md`. The TCP server recipe is `examples/kqueue_server.blood`.
+- **Packages:** `wire/` (`arteria.wire`, codec, no capabilities), `broker/` (`arteria`, entry `arteria.main`). Keep protocol logic socket-free (`broker/session.blood`) so tests drive it with bytes and a clock value; `broker/server.blood` only moves bytes.
+- **Inner loop:** `blood test path/file_tests.blood`. **Finish gate:** `blood check` and `blood lint` (plus `blood build arteria.main` for the binary).
+- **Protocol changes** touch `docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs` and the golden frames in `testdata/frames/` in the same commit.
+- **.NET:** F#, `net10.0`, NUnit, 2-space indentation, same style as `~/Projects/works`. `cd client/dotnet && dotnet test`.
+- **Live tests** (`live:` prefix) run only with `ARTERIA_TEST=host:port` set.
+- **First consumer:** `~/Projects/works` (`Works.App`, `Works.App.Accounting`, and the Blood rewrite in `works/blood`, whose `works.events` package is the integration point).
