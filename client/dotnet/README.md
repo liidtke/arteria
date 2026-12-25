@@ -23,6 +23,7 @@ do! client.SubscribeAsync("works-accounting", 32u, fun d -> task { ... })     //
 - While the broker is unreachable, `PublishAsync` fails at once with `BrokerError`, so a caller with an outbox can keep the message. It does not wait for the reconnect.
 - After a reconnect the client declares again what it declared and subscribes again. Deliveries of the lost connection come back from the broker as new attempts.
 - In a `SubscribeAsync` handler, raise `DeadLetter reason` to dead-letter a message instead of retrying it.
+- For a cluster, set `nodes = [ "10.0.0.1:5680"; "10.0.0.2:5680" ]`. The client connects to one node, starting at a random one, and moves to the next only when the connection fails or the node shuts down; it waits `reconnectMin` (doubling to `reconnectMax`) after every node failed once in a row. Any node serves every request.
 - `Consume`, `AckAsync`, `NackAsync` and `ExtendAsync` are the manual form, used by the Wolverine transport.
 
 ## Arteria.Wolverine

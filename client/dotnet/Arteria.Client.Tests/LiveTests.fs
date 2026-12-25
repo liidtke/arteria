@@ -140,3 +140,22 @@ let ``live: publishing to an unknown topic is refused with its code`` () =
 
     do! c.DisposeAsync()
   }
+
+[<Test>]
+let ``live: a client skips a node that is down`` () =
+  task {
+    let o = options (token ())
+
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection = o
+            // Port 1 refuses connections; whichever node the client starts at, it ends on the broker.
+            nodes = [ "127.0.0.1:1"; $"{o.host}:{o.port}" ]
+            reconnectMin = TimeSpan.FromMilliseconds 50.0 }
+      )
+
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(c.IsConnected, Is.True)
+    do! (c :> IAsyncDisposable).DisposeAsync()
+  }

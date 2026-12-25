@@ -10,6 +10,10 @@ open Arteria.Wire
 
 type ClientOptions =
   { connection: ConnectionOptions
+    /// Cluster nodes as "host:port". The client uses one at a time, starting at a random one,
+    /// and moves to the next when the connection fails or the node shuts down. Empty: only
+    /// `connection.host` and `connection.port`.
+    nodes: string list
     /// First delay before reconnecting; it doubles up to `reconnectMax`.
     reconnectMin: TimeSpan
     reconnectMax: TimeSpan
@@ -20,10 +24,29 @@ type ClientOptions =
 
   static member Default =
     { connection = ConnectionOptions.Default
+      nodes = []
       reconnectMin = TimeSpan.FromMilliseconds 200.0
       reconnectMax = TimeSpan.FromSeconds 10.0
       maxBatch = 256
       log = ignore }
+
+module Nodes =
+  /// Parses "host:port" (the port after the last colon).
+  let parse (node: string) : string * int =
+    let i = node.LastIndexOf ':'
+    let ok, port = if i > 0 then Int32.TryParse(node.Substring(i + 1)) else (false, 0)
+
+    if ok && port > 0 && port < 65536 then
+      node.Substring(0, i), port
+    else
+      invalidArg (nameof node) $"node '{node}' must be host:port"
+
+  /// The addresses `options` connects to.
+  let ofOptions (options: ClientOptions) : (string * int) list =
+    if options.nodes.IsEmpty then
+      [ options.connection.host, options.connection.port ]
+    else
+      options.nodes |> List.map parse
 
 /// Raise from a `SubscribeAsync` handler to dead-letter the message instead of retrying it.
 exception DeadLetter of reason: string
@@ -89,13 +112,20 @@ type ArteriaClient(options: ClientOptions) =
       current <- Some c
     }
 
+  let nodes = Nodes.ofOptions options |> Array.ofList
+
   let connectLoop () =
     task {
       let mutable delay = options.reconnectMin
+      // Start at a random node so clients spread over a cluster; after a failure, the next one.
+      let mutable at = Random.Shared.Next nodes.Length
+      let mutable failed = 0
 
       while not stop.IsCancellationRequested do
+        let host, port = nodes[at % nodes.Length]
+
         try
-          let! c = Connection.ConnectAsync(options.connection, stop.Token)
+          let! c = Connection.ConnectAsync({ options.connection with host = host; port = port }, stop.Token)
 
           try
             do! setUp c
@@ -104,24 +134,32 @@ type ArteriaClient(options: ClientOptions) =
             raise e
 
           firstConnect.TrySetResult() |> ignore
-          log $"connected to {options.connection.host}:{options.connection.port}"
+          log $"connected to {host}:{port}"
           delay <- options.reconnectMin
+          failed <- 0
           let! why = c.Closed
           current <- None
+          at <- at + 1
 
           if not stop.IsCancellationRequested then
-            log $"connection lost: {why.Message}"
+            log $"connection to {host}:{port} lost: {why.Message}"
         with
         | :? OperationCanceledException when stop.IsCancellationRequested -> ()
         | e ->
-          log $"cannot connect: {e.Message}"
+          log $"cannot connect to {host}:{port}: {e.Message}"
+          at <- at + 1
+          failed <- failed + 1
 
-          try
-            do! Task.Delay(delay, stop.Token)
-          with :? OperationCanceledException ->
-            ()
+          // Every node failed once in a row: wait before the next round.
+          if failed >= nodes.Length then
+            failed <- 0
 
-          delay <- min options.reconnectMax (delay * 2.0)
+            try
+              do! Task.Delay(delay, stop.Token)
+            with :? OperationCanceledException ->
+              ()
+
+            delay <- min options.reconnectMax (delay * 2.0)
     }
 
   let failAll (batch: PendingPublish list) (e: exn) =

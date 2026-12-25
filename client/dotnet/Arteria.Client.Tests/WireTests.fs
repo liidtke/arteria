@@ -166,3 +166,17 @@ let ``ids round-trip through Guid in network byte order`` () =
   let g = Guid "01020304-0506-0708-090a-0b0c0d0e0f10"
   Assert.That(Id.OfGuid g, Is.EqualTo id1)
   Assert.That(id1.ToGuid(), Is.EqualTo g)
+
+[<Test>]
+let ``cluster nodes parse as host and port`` () =
+  Assert.That(Arteria.Nodes.parse "10.0.0.1:5680", Is.EqualTo(("10.0.0.1", 5680)))
+  Assert.That(Arteria.Nodes.parse "broker.local:6000", Is.EqualTo(("broker.local", 6000)))
+  Assert.Throws<ArgumentException>(fun () -> Arteria.Nodes.parse "nope" |> ignore) |> ignore
+  Assert.Throws<ArgumentException>(fun () -> Arteria.Nodes.parse "a:0" |> ignore) |> ignore
+
+  let one =
+    { Arteria.ClientOptions.Default with
+        connection = { Arteria.ConnectionOptions.Default with host = "h"; port = 1 } }
+
+  Assert.That((Arteria.Nodes.ofOptions one = [ "h", 1 ]), Is.True)
+  Assert.That((Arteria.Nodes.ofOptions { one with nodes = [ "a:1"; "b:2" ] } = [ "a", 1; "b", 2 ]), Is.True)

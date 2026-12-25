@@ -224,6 +224,8 @@ Each phase ends with `blood check`, `blood lint` and its tests passing (and `dot
    - `drain` (3.7) works through placement, which skips draining nodes.
    - Live: three local nodes pass the Blood and F# live tests against each node, and `live: a cluster delivers on one node what another node took` publishes 60 messages on one node and consumes them on another, with all nodes up, with one killed (`kill -9`), and after it restarts and its links reconnect.
 4. **Clients:** address lists in the F# and Blood clients. Done when the live tests pass.
+
+   Status: done for F#. `ClientOptions.nodes` lists `host:port` entries; the client starts at a random node, moves to the next after a failed connect or a lost connection, and backs off only after every node failed once in a row (`Nodes.parse`, `Nodes.ofOptions`, and a live test that skips a node that refuses connections). The F# and Wolverine live tests pass against a node of a three-node cluster. This repository has no Blood client yet (`plan.md` 6.4 builds on `works.events` in the Works repository); it gets the same address list when it lands.
 5. **Operations:** `ctl` over many nodes, `ctl cluster status`, metrics, logs, a three-node example in `deploy/`, the benchmark.
 
 ## 7. Risks
