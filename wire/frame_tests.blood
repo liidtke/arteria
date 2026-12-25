@@ -140,6 +140,9 @@ test "names" {
     assert !is_name("")
     assert !is_name("$$dlq.works-app")
     assert !is_name("a b")
+    assert !is_name("..")
+    assert !is_name(".hidden")
+    assert !is_name("a/b")
     assert !is_name(std.text.repeat("a", 201))
 }
 

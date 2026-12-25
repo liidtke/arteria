@@ -6,6 +6,6 @@ Package {
     deps: [
         Dep { name: "arteria.wire", source: .Path { path: "../wire" }, caps: [] },
     ]
-    caps: [.Net, .Clock, .Env, .Stdio]
-    test_caps: [.Net, .Clock, .Env, .Stdio]
+    caps: [.Fs, .Net, .Clock, .Env, .Stdio]
+    test_caps: [.Fs, .Net, .Clock, .Env, .Stdio, .Random]
 }

@@ -1,0 +1,303 @@
+namespace arteria.store
+
+priv fn id_of(i: u64) -> arteria.wire.Id {
+    arteria.wire.Id { hi: 7, lo: i }
+}
+
+priv fn body_of(i: u64) -> Vec<u8> {
+    std.bytes.of_str(std.text.repeat("x", i % 50))
+}
+
+priv fn put(mut log: Log, i: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let headers: Vec<arteria.wire.Header> = if i % 3 == 0 { [arteria.wire.Header { key: "type", value: "T$i" }] } else { [] }
+    log.append(1000 + i, id_of(i), if i % 2 == 0 { "k$i" } else { "" }, headers, body_of(i))?
+}
+
+/// Checks that `r` is what `put(_, i)` stored.
+priv fn is_put(r: Record, i: u64) -> bool {
+    r.offset == i && r.timestamp_ms == 1000 + i && r.id == id_of(i) && r.body == body_of(i) && r.key == (if i % 2 == 0 { "k$i" } else { "" }) && r.headers.len() == (if i % 3 == 0 { 1 } else { 0 })
+}
+
+priv fn small() -> Options {
+    Options { segment_bytes: 512, index_every: 128 }
+}
+
+test "segment names are 20 digits" {
+    assert segment_name(0) == "00000000000000000000.log"
+    assert segment_name(42) == "00000000000000000042.log"
+    assert parse_segment_name("00000000000000000042.log") == .Some(42)
+    assert parse_segment_name("0000000000000000004a.log") == .None
+    assert parse_segment_name("42.log") == .None
+}
+
+test "records round-trip and survive a reopen after sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", Options {})?
+        for i in 0..10 {
+            assert put(mut log, i)? == i
+        }
+        log.sync()?
+        let all = log.read_from(0, 100, 0)?
+        assert all.len() == 10
+        for i in 0..10 {
+            assert is_put(all[i], i)
+        }
+        log.close()
+        let again = Log.open("/data/p0", Options {})?
+        assert again.next_offset() == 10
+        let seven = again.read(7)?
+        assert seven is .Some(r) && is_put(r, 7)
+        assert again.read(10)? == .None
+        assert put(mut again, 10)? == 10
+        again.close()
+    }
+}
+
+test "segments roll and reads cross them" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", small())?
+        for i in 0..60 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        assert log.segment_count() > 3
+        let froms: Vec<u64> = [0, 1, 13, 29, 58, 59]
+        for from in froms {
+            let got = log.read_from(from, 1000, 0)?
+            assert got.len() == 60 - from
+            assert is_put(got[0], from)
+            assert is_put(got[got.len() - 1], 59)
+        }
+        log.close()
+        let again = Log.open("/data/p0", small())?
+        assert again.next_offset() == 60
+        let got = again.read_from(31, 5, 0)?
+        assert got.len() == 5 && is_put(got[4], 35)
+        again.close()
+    }
+}
+
+test "read_from stops at the record and byte limits" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", Options {})?
+        for i in 1..20 {
+            let _ = log.append(0, id_of(i), "", [], std.bytes.of_str(std.text.repeat("b", 100)))?
+        }
+        assert log.read_from(0, 3, 0)?.len() == 3
+        assert log.read_from(0, 100, 250)?.len() == 3
+        assert log.read_from(0, 100, 1)?.len() == 1
+        assert log.read_from(19, 100, 0)?.is_empty()
+        assert log.read_from(0, 0, 0)?.is_empty()
+        log.close()
+    }
+}
+
+test "release and expiry delete whole sealed segments only" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", small())?
+        for i in 0..40 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        let segments = log.segment_count()
+        assert log.release_before(0)? == 0
+        let dropped = log.release_before(20)?
+        assert dropped > 0 && dropped <= 20
+        assert log.start() == dropped
+        assert log.segment_count() < segments
+        assert log.read_from(log.start(), 1, 0)?.len() == 1
+        assert log.read_from(log.start() - 1, 1, 0)?.is_empty()
+        // Timestamps are 1000 + i: everything sealed is older than 1000 + 40.
+        let _ = log.expire_before(1040)?
+        assert log.segment_count() == 1
+        assert log.next_offset() == 40
+        log.close()
+        let again = Log.open("/data/p0", small())?
+        assert again.segment_count() == 1
+        assert again.next_offset() == 40
+        assert put(mut again, 40)? == 40
+        again.close()
+    }
+}
+
+test "max_bytes refuses with Full and a record larger than a segment with TooLarge" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", Options { segment_bytes: 4096, max_bytes: 300 })?
+        let full = loop (i: u64 = 0) {
+            let r: Result<u64, Error> = try log.append(0, id_of(i), "", [], std.bytes.of_str(std.text.repeat("b", 50)))
+            if r == .Err(Error.Full) { break i }
+            if i > 100 { break 0 }
+            continue(i + 1)
+        }
+        assert full == 3
+        assert log.bytes() <= 300
+        let big: Result<u64, Error> = try log.append(0, id_of(0), "", [], std.bytes.of_str(std.text.repeat("b", 5000)))
+        assert big == .Err(Error.TooLarge)
+        log.close()
+    }
+}
+
+test "a torn tail in the last segment is cut off" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", Options {})?
+        for i in 0..5 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        log.close()
+        let path = std.path.join("/data/p0", segment_name(0))
+        let raw = std.sys.Fs.read(path)?
+        let whole = raw.len()
+        // Half of a sixth record.
+        let more = Log.open("/data/p1", Options {})?
+        for i in 0..6 {
+            let _ = put(mut more, i)?
+        }
+        more.close()
+        let six = std.sys.Fs.read(std.path.join("/data/p1", segment_name(0)))?
+        let torn: Vec<u8> = raw.clone()
+        for b in six.view_of()[whole..whole + (six.len() - whole) / 2] {
+            torn.push(b)
+        }
+        std.sys.Fs.write(path, torn)?
+        let again = Log.open("/data/p0", Options {})?
+        assert again.next_offset() == 5
+        assert std.sys.Fs.read(path)?.len() == whole
+        assert put(mut again, 5)? == 5
+        again.close()
+    }
+}
+
+test "a bad record in a sealed segment is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", small())?
+        for i in 0..30 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        log.close()
+        let path = std.path.join("/data/p0", segment_name(0))
+        let raw = std.sys.Fs.read(path)?
+        raw[SEGMENT_HEADER_LEN + 20] = raw[SEGMENT_HEADER_LEN + 20] ^ 0xff
+        std.sys.Fs.write(path, raw)?
+        let opened: Result<Log, Error> = try Log.open("/data/p0", small())
+        let refused = match move opened {
+            .Ok(l) => {
+                l.close()
+                false
+            },
+            .Err(e) => e is .Corrupt(_),
+        }
+        assert refused
+    }
+}
+
+test "a file that is not a segment is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/data/p0")?
+        std.sys.Fs.write(std.path.join("/data/p0", segment_name(0)), std.bytes.of_str("not a segment, just text"))?
+        std.sys.Fs.write(std.path.join("/data/p0", segment_name(5)), std.bytes.of_str("x"))?
+        let opened: Result<Log, Error> = try Log.open("/data/p0", Options {})
+        let refused = match move opened {
+            .Ok(l) => {
+                l.close()
+                false
+            },
+            .Err(e) => e is .Corrupt(_),
+        }
+        assert refused
+    }
+}
+
+/// Appends and syncs at random, crashes the disk at random, reopens, and checks that every
+/// synced record survived intact, nothing after the survivors is readable, and appends go on
+/// from there.
+priv fn crash_run(seed: u64, opts: Options) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs } fails { Error } {
+    std.sim.TapeCtrl.seed(seed)
+    let dir = "/data/crash$seed"
+    let log = Log.open(dir, opts)?
+    let appended: u64 = 0
+    let synced: u64 = 0
+    let crashes: u64 = 0
+    for _ in 0..40 {
+        match std.sim.TapeCtrl.pick(10) {
+            0 => {
+                log.sync()?
+                synced = appended
+            },
+            1 => {
+                std.sim.Env.disk_crash()
+                crashes += 1
+                // The crash dropped every descriptor; the old handle is gone with them.
+                let _ = std.mem.replace(mut log, Log.open(dir, opts)?)
+                let n = log.next_offset()
+                assert n >= synced && n <= appended
+                let back = log.read_from(0, 1000, 0)?
+                assert back.len() == n
+                for i in 0..n {
+                    assert is_put(back[i], i)
+                }
+                appended = n
+                synced = std.num.min(synced, n)
+            },
+            _ => {
+                let at = put(mut log, appended)?
+                assert at == appended
+                appended += 1
+            },
+        }
+    }
+    log.close()
+    crashes
+}
+
+test "crashes keep every synced record and nothing torn" {
+    let crashes: u64 = 0
+    for seed in 0..40 {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+            crashes += crash_run(seed, Options {})?
+        }
+    }
+    assert crashes > 20
+}
+
+test "crashes across segment rolls keep every synced record" {
+    let crashes: u64 = 0
+    for seed in 0..40 {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+            crashes += crash_run(seed, Options { segment_bytes: 300, index_every: 64 })?
+        }
+    }
+    assert crashes > 20
+}
+
+test "crashes with torn sectors keep every synced record" {
+    let crashes: u64 = 0
+    for seed in 0..40 {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
+            crashes += crash_run(seed, Options { segment_bytes: 300, index_every: 64 })?
+        }
+    }
+    assert crashes > 20
+}
+
+test "the log works on the real file system" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("arteria-log")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(tmp.path(), "p0")
+        let log = Log.open(dir, small())?
+        for i in 0..50 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        log.close()
+        let again = Log.open(dir, small())?
+        let back = again.read_from(0, 100, 0)?
+        assert back.len() == 50 && is_put(back[49], 49)
+        let _ = again.release_before(25)?
+        assert again.start() > 0
+        again.close()
+    }
+}

@@ -28,7 +28,7 @@ All integers are big-endian. Before `WELCOME` a frame may be at most 64 KiB; aft
 | `headers` | `u16` count, then `count` pairs of `str` key and `str` value |
 | `list<T>` | `u16` count, then `count` items |
 
-Names (topics, subscriptions) match `[A-Za-z0-9._-]{1,200}`. Names starting with `$` are reserved for the broker (`$dlq.<subscription>`, `$redrive.<subscription>`).
+Names (topics, subscriptions) match `[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}`: they never start with `.`. Names starting with `$` are reserved for the broker (`$dlq.<subscription>`, `$redrive.<subscription>`).
 
 ## Replies
 

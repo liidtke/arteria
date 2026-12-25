@@ -1,0 +1,160 @@
+/// Record and segment-header encodings (`docs/plan.md#34-durability-replication-and-fault-tolerance`).
+///
+/// A segment file is a 16-byte header, then records:
+///
+///   header  magic "ARTL" | version u16 | reserved u16 | base offset u64
+///   record  len u32 | crc u32 | payload (len bytes)
+///   payload offset u64 | timestamp_ms u64 | id (16) | key str | headers | body bytes
+///
+/// `crc` is CRC-32C of the payload. Integers are big-endian; `str`, `headers` and `bytes` use the
+/// wire encodings (`docs/protocol.md#encodings`).
+namespace arteria.store
+
+pub const MAGIC: u32 = 0x4152544c
+
+pub const FORMAT_VERSION: u16 = 1
+
+pub const SEGMENT_HEADER_LEN: u64 = 16
+
+/// `len` and `crc` before each payload.
+pub const RECORD_HEADER_LEN: u64 = 8
+
+/// The fixed part of a payload: offset, timestamp, id.
+priv const PAYLOAD_FIXED_LEN: u64 = 32
+
+/// Why the store refused or failed.
+@derive(Eq, Show)
+pub enum Error {
+    /// The file system failed; the text names the path.
+    Io(str)
+    /// A file does not hold what Arteria wrote: the broker refuses to start rather than guess.
+    Corrupt(str)
+    /// The partition reached its `max_bytes`.
+    Full
+    /// One record is larger than a segment may hold.
+    TooLarge
+    /// The stored shape differs from the requested one (a topic's partition count).
+    Conflict(str)
+}
+
+pub fn Error.of_io(e: std.sys.IoError) -> Error {
+    .Io("${std.text.show(e.kind)} ${e.path}")
+}
+
+/// One stored message.
+@derive(Eq, Show)
+pub struct Record {
+    pub offset: u64,
+    pub timestamp_ms: u64,
+    pub id: arteria.wire.Id,
+    pub key: str = "",
+    pub headers: Vec<arteria.wire.Header> = [],
+    pub body: Vec<u8> = [],
+}
+
+priv fn push_segment_header(mut out: std.bytes.Bytes, base: u64) {
+    out.push_u32_be(MAGIC)
+    out.push_u16_be(FORMAT_VERSION)
+    out.push_u16_be(0)
+    out.push_u64_be(base)
+}
+
+/// The base offset in a segment header. `name` is only for the message.
+priv fn read_segment_header(raw: [u8], name: str) -> u64 fails { Error } {
+    if raw.len() < SEGMENT_HEADER_LEN { fail .Corrupt("$name: header is cut short") }
+    if std.bytes.load_u32_be(raw, 0) != MAGIC { fail .Corrupt("$name: not an Arteria segment") }
+    let version = std.bytes.load_u16_be(raw, 4)
+    if version != FORMAT_VERSION { fail .Corrupt("$name: segment format $version, this broker reads $FORMAT_VERSION") }
+    std.bytes.load_u64_be(raw, 8)
+}
+
+priv fn put_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_u16_be(s.len().to_u16())
+    out.push_str(s)
+}
+
+/// The bytes `r` takes on disk, header included.
+priv fn record_size(key: str, headers: [arteria.wire.Header], body: [u8]) -> u64 {
+    let n = RECORD_HEADER_LEN + PAYLOAD_FIXED_LEN + 2 + key.len() + 2 + 4 + body.len()
+    loop (i: u64 = 0, acc: u64 = n) {
+        if i == headers.len() { break acc }
+        continue(i + 1, acc + 4 + headers[i].key.len() + headers[i].value.len())
+    }
+}
+
+/// Appends one record. Strings must already fit the wire limits (the codec checked them).
+priv fn push_record(mut out: std.bytes.Bytes, offset: u64, timestamp_ms: u64, id: arteria.wire.Id, key: str, headers: [arteria.wire.Header], body: [u8]) {
+    let start = out.len()
+    out.push_u32_be(0)
+    out.push_u32_be(0)
+    out.push_u64_be(offset)
+    out.push_u64_be(timestamp_ms)
+    out.push_u64_be(id.hi)
+    out.push_u64_be(id.lo)
+    put_str(mut out, key)
+    out.push_u16_be(headers.len().to_u16())
+    for h in headers {
+        put_str(mut out, h.key)
+        put_str(mut out, h.value)
+    }
+    out.push_u32_be(body.len().to_u32())
+    out.push_bytes(body)
+    let payload_start = start + RECORD_HEADER_LEN
+    let len = out.len() - payload_start
+    let crc = std.hash.crc32c(out.view_of()[payload_start..])
+    out.put_u32_be(start, len.to_u32())
+    out.put_u32_be(start + 4, crc)
+}
+
+/// What `scan` found at one position.
+@derive(Copy, Eq, Show)
+priv enum Scan {
+    /// A whole, valid record `size` bytes long, header included.
+    Valid { offset: u64, timestamp_ms: u64, size: u64 }
+    /// The bytes end inside the record, or its checksum does not match: a torn write.
+    Torn
+}
+
+/// Checks the record at `raw[at..]` without decoding its strings.
+priv fn scan(raw: [u8], at: u64) -> Scan {
+    if raw.len() - at < RECORD_HEADER_LEN { return .Torn }
+    let len = std.bytes.load_u32_be(raw, at).to_u64()
+    let total = RECORD_HEADER_LEN + len
+    if len < PAYLOAD_FIXED_LEN || raw.len() - at < total { return .Torn }
+    let crc = std.bytes.load_u32_be(raw, at + 4)
+    let payload = raw[at + RECORD_HEADER_LEN..at + total]
+    if std.hash.crc32c(payload) != crc { return .Torn }
+    .Valid { offset: std.bytes.load_u64_be(payload, 0), timestamp_ms: std.bytes.load_u64_be(payload, 8), size: total }
+}
+
+priv fn bad(what: str) -> Error {
+    .Corrupt("record $what")
+}
+
+priv fn get_str(mut r: std.bytes.Reader) -> str fails { Error } {
+    let n = (r.u16_be() ?? fail bad("string length")).to_u64()
+    let raw = r.take(n) ?? fail bad("string")
+    std.text.from_utf8_slice(raw) ?? fail bad("string is not UTF-8")
+}
+
+/// Decodes the valid record at `raw[at..]` (checked with `scan`).
+priv fn decode_record(raw: [u8], at: u64) -> Record fails { Error } {
+    let len = std.bytes.load_u32_be(raw, at).to_u64()
+    let r = std.bytes.Reader.new(raw[at + RECORD_HEADER_LEN..at + RECORD_HEADER_LEN + len])
+    let offset = r.u64_be() ?? fail bad("offset")
+    let timestamp_ms = r.u64_be() ?? fail bad("timestamp")
+    let hi = r.u64_be() ?? fail bad("id")
+    let lo = r.u64_be() ?? fail bad("id")
+    let key = get_str(mut r)?
+    let count = (r.u16_be() ?? fail bad("header count")).to_u64()
+    let headers: Vec<arteria.wire.Header> = []
+    for _ in 0..count {
+        let k = get_str(mut r)?
+        let v = get_str(mut r)?
+        headers.push(arteria.wire.Header { key: k, value: v })
+    }
+    let n = (r.u32_be() ?? fail bad("body length")).to_u64()
+    let body = (r.take(n) ?? fail bad("body")).to_vec()
+    if !r.is_empty() { fail bad("has trailing bytes") }
+    Record { offset, timestamp_ms, id: arteria.wire.Id { hi, lo }, key, headers, body }
+}

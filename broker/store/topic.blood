@@ -1,0 +1,124 @@
+/// A topic: a fixed number of partition logs under `<root>/topics/<name>/<partition>/`.
+namespace arteria.store
+
+pub struct Topic {
+    pub name: str,
+    priv logs: Vec<Log>,
+    /// Round-robin position for messages without a key.
+    priv rr: u64,
+}
+
+/// Where `append` stored a message.
+@derive(Copy, Eq, Show)
+pub struct Placed {
+    pub partition: u16,
+    pub offset: u64,
+}
+
+/// Whether `name` is safe as a topic directory: a client name, or a broker name (`$dlq.x`).
+pub fn is_topic_name(name: str) -> bool {
+    arteria.wire.is_name(name) || (name.starts_with("$") && arteria.wire.is_name(name[1..]))
+}
+
+priv fn close_logs(move logs: Vec<Log>) needs { std.sys.Fs } {
+    for l in move logs {
+        l.close()
+    }
+}
+
+/// Opens topic `name` with `partitions` partitions, creating it when missing. A topic stored
+/// with a different partition count is refused.
+pub fn Topic.open(root: str, name: str, partitions: u16, opts: Options) -> Topic needs { std.sys.Fs } fails { Error } {
+    if !is_topic_name(name) { fail .Corrupt("invalid topic name") }
+    if partitions == 0 { fail .Corrupt("topic $name needs at least one partition") }
+    let dir = std.path.join(std.path.join(root, "topics"), name)
+    let on_disk: u64 = try {
+        if std.sys.Fs.exists(dir)? { std.sys.Fs.list(dir)?.len() } else { 0 }
+    } catch { e => fail Error.of_io(e) }
+    if on_disk > 0 && on_disk != partitions.to_u64() {
+        fail .Conflict("topic $name has $on_disk partitions on disk, not $partitions")
+    }
+    let logs: Vec<Log> = []
+    let opened: Result<(), Error> = try {
+        for p in 0..partitions.to_u64() {
+            logs.push(Log.open(std.path.join(dir, "$p"), opts)?)
+        }
+    }
+    if opened is .Err(e) {
+        close_logs(move logs)
+        fail e
+    }
+    Topic { name: name.clone(), logs, rr: 0 }
+}
+
+pub fn Topic.close(move t: Topic) needs { std.sys.Fs } {
+    let Topic { logs, .. } = move t
+    close_logs(move logs)
+}
+
+pub fn Topic.partitions(t: Topic) -> u16 {
+    t.logs.len().to_u16()
+}
+
+/// The partition for `key`: a hash of the key, so one key always lands in one partition, or the
+/// next one round-robin when `key` is empty.
+pub fn Topic.partition_for(mut t: Topic, key: str) -> u64 {
+    let n = t.logs.len()
+    if key.is_empty() {
+        let p = t.rr % n
+        t.rr += 1
+        p
+    } else {
+        std.hash.xxh64(std.bytes.of_str(key), 0) % n
+    }
+}
+
+/// Appends `m` to its partition. Durable after the next `sync`.
+pub fn Topic.append(mut t: Topic, timestamp_ms: u64, m: arteria.wire.Message) -> Placed needs { std.sys.Fs } fails { Error } {
+    let p = t.partition_for(m.key)
+    let offset = t.logs[p].append(timestamp_ms, m.id, m.key, m.headers, m.body)?
+    Placed { partition: p.to_u16(), offset }
+}
+
+/// Makes every appended record in every partition durable.
+pub fn Topic.sync(mut t: Topic) needs { std.sys.Fs } fails { Error } {
+    for i in 0..t.logs.len() {
+        t.logs[i].sync()?
+    }
+}
+
+pub fn Topic.read_from(t: Topic, partition: u16, from: u64, max_records: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
+    let p = partition.to_u64()
+    if p >= t.logs.len() { return [] }
+    t.logs[p].read_from(from, max_records, max_bytes)?
+}
+
+pub fn Topic.start(t: Topic, partition: u16) -> u64 {
+    t.logs[partition.to_u64()].start()
+}
+
+pub fn Topic.next_offset(t: Topic, partition: u16) -> u64 {
+    t.logs[partition.to_u64()].next_offset()
+}
+
+/// Record bytes across all partitions.
+pub fn Topic.bytes(t: Topic) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == t.logs.len() { break acc }
+        continue(i + 1, acc + t.logs[i].bytes())
+    }
+}
+
+/// `Log.release_before` on one partition.
+pub fn Topic.release_before(mut t: Topic, partition: u16, offset: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    t.logs[partition.to_u64()].release_before(offset)?
+}
+
+/// `Log.expire_before` on every partition; returns the records deleted.
+pub fn Topic.expire_before(mut t: Topic, cutoff_ms: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let dropped: u64 = 0
+    for i in 0..t.logs.len() {
+        dropped += t.logs[i].expire_before(cutoff_ms)?
+    }
+    dropped
+}

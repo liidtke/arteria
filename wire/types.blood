@@ -149,10 +149,11 @@ pub struct Delivery {
     pub body: Vec<u8> = [],
 }
 
-/// Whether `s` is a valid topic or subscription name: `[A-Za-z0-9._-]{1,200}`. Reserved
-/// broker names start with `$` and are not valid here.
+/// Whether `s` is a valid topic or subscription name: `[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}`.
+/// A name never starts with `.`, so it is always a safe file name. Reserved broker names start
+/// with `$` and are not valid here.
 pub fn is_name(s: str) -> bool {
-    if s.is_empty() || s.len() > 200 { return false }
+    if s.is_empty() || s.len() > 200 || s.byte(0) == '.' { return false }
     for i in 0..s.len() {
         let c = s.byte(i)
         let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'

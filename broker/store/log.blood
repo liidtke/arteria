@@ -1,0 +1,445 @@
+/// One partition: an append-only log split into segment files named after their base offset
+/// (`00000000000000000042.log`). Only the last segment is written; earlier ones are sealed.
+///
+/// Durability: `append` writes to the page cache, `sync` makes every appended record durable.
+/// A segment is synced before the next one is created, and a new segment's directory entry is
+/// synced before any record goes into it, so after a crash only the last segment can end in a
+/// torn record; `Log.open` cuts it off there. A bad record anywhere else means the files were
+/// changed outside Arteria, and `open` refuses them.
+namespace arteria.store
+
+/// Per-partition limits.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// A segment rolls when the next record would take it past this size.
+    pub segment_bytes: u64 = 67_108_864,
+    /// The most bytes the partition may hold; `0` is no limit. Past it `append` fails `Full`.
+    pub max_bytes: u64 = 0,
+    /// One index mark per this many bytes of segment.
+    pub index_every: u64 = 4096,
+}
+
+/// Where a record starts inside its segment file.
+@derive(Copy, Eq, Show)
+priv struct Mark {
+    offset: u64,
+    pos: u64,
+}
+
+priv struct Segment {
+    base: u64,
+    /// The offset the next record in this segment would get.
+    next: u64,
+    /// File size, header included.
+    size: u64,
+    /// Highest record timestamp, `0` when empty.
+    last_ts: u64,
+    path: str,
+    fd: i32,
+    marks: Vec<Mark>,
+}
+
+pub struct Log {
+    priv dir: str,
+    priv opts: Options,
+    /// Oldest first; never empty after `open`.
+    priv segments: Vec<Segment>,
+    /// Record bytes across all segments, headers excluded.
+    priv bytes: u64,
+    /// Appended since the last `sync`.
+    priv dirty: bool,
+    priv scratch: std.bytes.Bytes,
+}
+
+// ---- file helpers over raw descriptors ----
+
+priv fn io(e: std.sys.IoError) -> Error {
+    Error.of_io(e)
+}
+
+priv fn write_all_at(raw: i32, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { Error } {
+    let f = std.os.from_raw(raw)
+    let done: Result<(), std.sys.IoError> = try {
+        loop (put: u64 = 0) {
+            if put == bytes.len() { break }
+            let n = std.sys.Fs.write_at(f, at + put, bytes[put..])?
+            if n == 0 { fail std.sys.io(std.sys.IoKind.Invalid, "short write") }
+            continue(put + n)
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    if done is .Err(e) { fail io(e) }
+}
+
+/// Appends `len` bytes of the file at `at` to `into`; fewer at the end of the file.
+priv fn read_at(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Error } {
+    let f = std.os.from_raw(raw)
+    let got: Result<u64, std.sys.IoError> = try {
+        loop (total: u64 = 0) {
+            if total == len { break total }
+            let n = std.sys.Fs.read_at(f, at + total, len - total, mut into)?
+            if n == 0 { break total }
+            continue(total + n)
+        }
+    }
+    let _ = std.os.into_raw(move f)
+    match got {
+        .Ok(n) => n,
+        .Err(e) => fail io(e),
+    }
+}
+
+priv fn sync_fd(raw: i32) needs { std.sys.Fs } fails { Error } {
+    let f = std.os.from_raw(raw)
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(f, .Ordered)
+    let _ = std.os.into_raw(move f)
+    if done is .Err(e) { fail io(e) }
+}
+
+priv fn truncate_fd(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
+    let f = std.os.from_raw(raw)
+    let done: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(f, len)
+    let _ = std.os.into_raw(move f)
+    if done is .Err(e) { fail io(e) }
+}
+
+priv fn close_fd(raw: i32) needs { std.sys.Fs } {
+    let f = std.os.from_raw(raw)
+    std.sys.Fs.close(move f) ?? ()
+}
+
+priv fn open_fd(path: str, how: std.sys.OpenHow) -> i32 needs { std.sys.Fs } fails { Error } {
+    let f = try { std.sys.Fs.open(path, how)? } catch { e => fail io(e) }
+    std.os.into_raw(move f)
+}
+
+priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))? } catch { e => fail io(e) }
+}
+
+/// `base` as the 20-digit file name of its segment.
+priv fn segment_name(base: u64) -> str {
+    let digits = "$base"
+    let out = std.text.repeat("0", 20 - digits.len())
+    out.push(digits)
+    out.push(".log")
+    out
+}
+
+/// The base offset in a segment file name, or `.None` for any other file.
+priv fn parse_segment_name(name: str) -> Option<u64> {
+    if name.len() != 24 || !name.ends_with(".log") { return .None }
+    let stem = name[0..20]
+    for i in 0..20 {
+        let c = stem.byte(i)
+        if c < '0' || c > '9' { return .None }
+    }
+    (try std.num.parse_u64(stem)).ok()
+}
+
+// ---- open and recovery ----
+
+priv fn write_header(raw: i32, base: u64) needs { std.sys.Fs } fails { Error } {
+    let h = std.bytes.Bytes.new()
+    push_segment_header(mut h, base)
+    write_all_at(raw, 0, h)?
+}
+
+/// Creates the segment at `base` and makes its header and directory entry durable.
+priv fn create_segment(dir: str, base: u64) -> Segment needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, segment_name(base))
+    let fd = open_fd(path, .ReadWriteCreateNew)?
+    let made: Result<(), Error> = try {
+        write_header(fd, base)?
+        sync_fd(fd)?
+        sync_dir(dir)?
+    }
+    if made is .Err(e) {
+        close_fd(fd)
+        fail e
+    }
+    Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }
+}
+
+/// Reads and checks one segment file. In the last segment a torn tail is cut off; anywhere else
+/// it is corruption.
+priv fn load_segment(dir: str, base: u64, last: bool, index_every: u64) -> Segment needs { std.sys.Fs } fails { Error } {
+    let name = segment_name(base)
+    let path = std.path.join(dir, name)
+    let raw = try { std.sys.Fs.read(path)? } catch { e => fail io(e) }
+    let how: std.sys.OpenHow = if last { .ReadWrite } else { .Read }
+    if raw.len() < SEGMENT_HEADER_LEN {
+        // Created but its header never reached the disk.
+        if !last { fail .Corrupt("$name: header is cut short") }
+        let fd = open_fd(path, how)?
+        let fixed: Result<(), Error> = try {
+            truncate_fd(fd, 0)?
+            write_header(fd, base)?
+            sync_fd(fd)?
+        }
+        if fixed is .Err(e) {
+            close_fd(fd)
+            fail e
+        }
+        return Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }
+    }
+    let stated = read_segment_header(raw, name)?
+    if stated != base { fail .Corrupt("$name: header says base $stated") }
+    let marks: Vec<Mark> = []
+    let state = loop (at: u64 = SEGMENT_HEADER_LEN, next: u64 = base, last_ts: u64 = 0, marked: u64 = 0) {
+        if at == raw.len() { break (at, next, last_ts) }
+        match scan(raw, at) {
+            .Valid { offset, timestamp_ms, size } => {
+                if offset != next { fail .Corrupt("$name: offset $offset where $next was expected") }
+                let mark_here = marks.is_empty() || at - marked >= index_every
+                if mark_here { marks.push(Mark { offset, pos: at }) }
+                continue(at + size, next + 1, std.num.max(last_ts, timestamp_ms), if mark_here { at } else { marked })
+            },
+            .Torn => {
+                if !last { fail .Corrupt("$name: bad record at byte $at") }
+                break (at, next, last_ts)
+            },
+        }
+    }
+    let (size, next, last_ts) = state
+    let fd = open_fd(path, how)?
+    if size < raw.len() {
+        let cut: Result<(), Error> = try {
+            truncate_fd(fd, size)?
+            sync_fd(fd)?
+        }
+        if cut is .Err(e) {
+            close_fd(fd)
+            fail e
+        }
+    }
+    Segment { base, next, size, last_ts, path, fd, marks }
+}
+
+priv fn close_segments(move segments: Vec<Segment>) needs { std.sys.Fs } {
+    for s in move segments {
+        close_fd(s.fd)
+    }
+}
+
+/// Opens the partition in `dir`, creating it when missing, and recovers from a crash.
+pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Error } {
+    try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io(e) }
+    let entries = try { std.sys.Fs.list(dir)? } catch { e => fail io(e) }
+    let bases: Vec<u64> = []
+    for e in entries {
+        if parse_segment_name(e.name) is .Some(b) { bases.push(b) }
+    }
+    bases.sort()
+    let segments: Vec<Segment> = []
+    let loaded: Result<(), Error> = try {
+        for i in 0..bases.len() {
+            let s = load_segment(dir, bases[i], i + 1 == bases.len(), opts.index_every)?
+            let gap = segments.len() > 0 && segments[segments.len() - 1].next != s.base
+            if gap {
+                let want = segments[segments.len() - 1].next
+                close_fd(s.fd)
+                fail .Corrupt("${segment_name(bases[i])}: starts at ${bases[i]}, the previous segment ends at $want")
+            }
+            segments.push(move s)
+        }
+        if segments.is_empty() {
+            segments.push(create_segment(dir, 0)?)
+        }
+    }
+    if loaded is .Err(e) {
+        close_segments(move segments)
+        fail e
+    }
+    let bytes = loop (i: u64 = 0, acc: u64 = 0) {
+        if i == segments.len() { break acc }
+        continue(i + 1, acc + segments[i].size - SEGMENT_HEADER_LEN)
+    }
+    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, scratch: std.bytes.Bytes.with_capacity(65536) }
+}
+
+/// Closes every segment file. Unsynced records may be lost; call `sync` first to keep them.
+pub fn Log.close(move log: Log) needs { std.sys.Fs } {
+    let Log { segments, .. } = move log
+    close_segments(move segments)
+}
+
+// ---- reads of the shape ----
+
+/// The oldest offset still stored.
+pub fn Log.start(log: Log) -> u64 {
+    log.segments[0].base
+}
+
+/// The offset the next appended record gets.
+pub fn Log.next_offset(log: Log) -> u64 {
+    log.segments[log.segments.len() - 1].next
+}
+
+/// Record bytes stored, segment headers excluded.
+pub fn Log.bytes(log: Log) -> u64 {
+    log.bytes
+}
+
+pub fn Log.segment_count(log: Log) -> u64 {
+    log.segments.len()
+}
+
+// ---- writes ----
+
+/// Seals the last segment (synced) and starts a new one after it.
+priv fn roll(mut log: Log) needs { std.sys.Fs } fails { Error } {
+    let last = log.segments.len() - 1
+    sync_fd(log.segments[last].fd)?
+    log.dirty = false
+    let fresh = create_segment(log.dir, log.segments[last].next)?
+    log.segments.push(move fresh)
+}
+
+/// Appends one record and returns its offset. It is durable after the next `sync`.
+pub fn Log.append(mut log: Log, timestamp_ms: u64, id: arteria.wire.Id, key: str, headers: [arteria.wire.Header], body: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    let size = record_size(key, headers, body)
+    if SEGMENT_HEADER_LEN + size > log.opts.segment_bytes { fail .TooLarge }
+    if log.opts.max_bytes > 0 && log.bytes + size > log.opts.max_bytes { fail .Full }
+    let last = log.segments.len() - 1
+    if log.segments[last].size + size > log.opts.segment_bytes && log.segments[last].next > log.segments[last].base {
+        roll(mut log)?
+    }
+    let i = log.segments.len() - 1
+    let offset = log.segments[i].next
+    let pos = log.segments[i].size
+    log.scratch.clear()
+    push_record(mut log.scratch, offset, timestamp_ms, id, key, headers, body)
+    let written: Result<(), Error> = try write_all_at(log.segments[i].fd, pos, log.scratch)
+    if written is .Err(e) {
+        // Drop a partial write so the next append starts on a record boundary.
+        truncate_fd(log.segments[i].fd, pos)?
+        fail e
+    }
+    let mark_here = log.segments[i].marks.is_empty() || pos - log.segments[i].marks[log.segments[i].marks.len() - 1].pos >= log.opts.index_every
+    if mark_here { log.segments[i].marks.push(Mark { offset, pos }) }
+    log.segments[i].size = pos + size
+    log.segments[i].next = offset + 1
+    log.segments[i].last_ts = std.num.max(log.segments[i].last_ts, timestamp_ms)
+    log.bytes += size
+    log.dirty = true
+    offset
+}
+
+/// Makes every appended record durable.
+pub fn Log.sync(mut log: Log) needs { std.sys.Fs } fails { Error } {
+    if !log.dirty { return }
+    sync_fd(log.segments[log.segments.len() - 1].fd)?
+    log.dirty = false
+}
+
+// ---- reads ----
+
+/// The segment holding `offset`, which must be in `start()..next_offset()`.
+priv fn segment_for(log: Log, offset: u64) -> u64 {
+    loop (lo: u64 = 0, hi: u64 = log.segments.len() - 1) {
+        if lo == hi { break lo }
+        let mid = (lo + hi + 1) / 2
+        if log.segments[mid].base <= offset { continue(mid, hi) } else { continue(lo, mid - 1) }
+    }
+}
+
+/// The file position to start scanning from for `offset` in segment `s`.
+priv fn mark_for(s: Segment, offset: u64) -> u64 {
+    let i = loop (lo: u64 = 0, hi: u64 = s.marks.len() - 1) {
+        if lo == hi { break lo }
+        let mid = (lo + hi + 1) / 2
+        if s.marks[mid].offset <= offset { continue(mid, hi) } else { continue(lo, mid - 1) }
+    }
+    s.marks[i].pos
+}
+
+/// Up to `max_records` records from `from` on, stopping once `max_bytes` of bodies are
+/// collected (`0`: no byte limit; at least one record is always returned when one exists).
+/// Offsets outside `start()..next_offset()` return nothing.
+pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
+    let out: Vec<Record> = []
+    if from < log.start() || from >= log.next_offset() || max_records == 0 { return out }
+    let buf = std.bytes.Bytes.with_capacity(65536)
+    let body_bytes: u64 = 0
+    let want = from
+    let si = segment_for(log, from)
+    while si < log.segments.len() {
+        let s = log.segments.get_view(si) ?? break
+        if s.next == s.base {
+            si += 1
+            continue
+        }
+        let pos = mark_for(s, want)
+        // `buf` holds file bytes `[file_at, file_at + buf.len())`; `at` indexes into it.
+        buf.clear()
+        let file_at = pos
+        let at: u64 = 0
+        while file_at + at < s.size {
+            if buf.len() - at < RECORD_HEADER_LEN {
+                buf.consume(at)
+                file_at += at
+                at = 0
+                let _ = read_at(s.fd, file_at + buf.len(), std.num.max(65536, RECORD_HEADER_LEN), mut buf)?
+            }
+            let len = std.bytes.load_u32_be(buf, at).to_u64()
+            if buf.len() - at < RECORD_HEADER_LEN + len {
+                buf.consume(at)
+                file_at += at
+                at = 0
+                let need = RECORD_HEADER_LEN + len - buf.len()
+                let _ = read_at(s.fd, file_at + buf.len(), std.num.max(65536, need), mut buf)?
+                if buf.len() < RECORD_HEADER_LEN + len { fail .Corrupt("${s.path}: record past the end of the file") }
+            }
+            let .Valid { offset, size, .. } = scan(buf, at) else { fail .Corrupt("${s.path}: bad record at byte ${file_at + at}") }
+            if offset >= want {
+                let r = decode_record(buf, at)?
+                body_bytes += r.body.len()
+                out.push(move r)
+                want = offset + 1
+                if out.len() == max_records || (max_bytes > 0 && body_bytes >= max_bytes) { return out }
+            }
+            at += size
+        }
+        si += 1
+    }
+    out
+}
+
+/// The record at `offset`, or `.None` when it is not stored.
+pub fn Log.read(log: Log, offset: u64) -> Option<Record> needs { std.sys.Fs } fails { Error } {
+    let got = log.read_from(offset, 1, 0)?
+    got.get_cloned(0)
+}
+
+// ---- retention ----
+
+priv fn drop_first(mut log: Log) -> u64 needs { std.sys.Fs } fails { Error } {
+    let s = log.segments.remove(0) ?? fail .Corrupt("no segment to drop")
+    close_fd(s.fd)
+    try { std.sys.Fs.remove(s.path)? } catch { e => fail io(e) }
+    log.bytes -= s.size - SEGMENT_HEADER_LEN
+    s.next - s.base
+}
+
+/// Deletes sealed segments whose records all sit below `offset` (every subscription is past
+/// them). Returns how many records were deleted. The last segment is never deleted.
+pub fn Log.release_before(mut log: Log, offset: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let dropped: u64 = 0
+    while log.segments.len() > 1 && log.segments[0].next <= offset {
+        dropped += drop_first(mut log)?
+    }
+    if dropped > 0 { sync_dir(log.dir)? }
+    dropped
+}
+
+/// Deletes sealed segments whose newest record is older than `cutoff_ms`, acked or not. Returns
+/// how many records were deleted.
+pub fn Log.expire_before(mut log: Log, cutoff_ms: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let dropped: u64 = 0
+    while log.segments.len() > 1 && log.segments[0].last_ts < cutoff_ms {
+        dropped += drop_first(mut log)?
+    }
+    if dropped > 0 { sync_dir(log.dir)? }
+    dropped
+}

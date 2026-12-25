@@ -1,0 +1,56 @@
+namespace arteria.store
+
+priv fn msg(key: str, i: u64) -> arteria.wire.Message {
+    arteria.wire.Message { topic: "T", key: key.clone(), id: arteria.wire.Id { hi: 0, lo: i }, body: std.bytes.of_str("m$i") }
+}
+
+test "one key always lands in one partition; no key spreads round-robin" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = Topic.open("/data", "PaymentConfirmed", 4, Options {})?
+        let first = t.append(0, msg("org-2", 0))?
+        for i in 1..20 {
+            assert t.append(0, msg("org-2", i))?.partition == first.partition
+        }
+        assert t.next_offset(first.partition) == 20
+        t.sync()?
+        let back = t.read_from(first.partition, 0, 100, 0)?
+        assert back.len() == 20 && back[19].body == std.bytes.of_str("m19")
+        let seen: Set<u16> = []
+        for i in 0..4 {
+            let _ = seen.insert(t.append(0, msg("", i))?.partition)
+        }
+        assert seen.len() == 4
+        t.close()
+    }
+}
+
+test "a topic reopens with its partition count and refuses another" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let t = Topic.open("/data", "UserCreated", 3, Options {})?
+        let _ = t.append(5, msg("a", 1))?
+        t.sync()?
+        t.close()
+        let again = Topic.open("/data", "UserCreated", 3, Options {})?
+        assert again.partitions() == 3
+        assert again.bytes() > 0
+        again.close()
+        let other: Result<Topic, Error> = try Topic.open("/data", "UserCreated", 4, Options {})
+        let refused = match move other {
+            .Ok(x) => {
+                x.close()
+                false
+            },
+            .Err(e) => e is .Conflict(_),
+        }
+        assert refused
+    }
+}
+
+test "topic names are safe directory names" {
+    assert is_topic_name("PaymentConfirmed")
+    assert is_topic_name("$$dlq.works-app")
+    assert !is_topic_name("..")
+    assert !is_topic_name("$$..")
+    assert !is_topic_name("a/b")
+    assert !is_topic_name("$$")
+}

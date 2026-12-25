@@ -85,13 +85,13 @@ Storage:
 ```
 data/
   topics/<topic>/<partition>/<base-offset>.log   records
-  topics/<topic>/<partition>/<base-offset>.idx   sparse offset -> file position
   subs/<subscription>/state.snap                  last checkpoint of delivery state
   subs/<subscription>/state.log                   ack/nack/dead/lease records since the checkpoint
   topology.toml                                   topics and subscriptions declared at run time
 ```
 
-- Record: `len u32 | crc32 u32 | offset u64 | timestamp u64 | id [16] | key | headers | body`. Segments roll at 64 MiB. Each file starts with a magic and a format version.
+- Record: `len u32 | crc32c u32 | offset u64 | timestamp u64 | id [16] | key | headers | body` (layout in `broker/store/record.blood`). Segments roll at 64 MiB. Each file starts with a magic and a format version.
+- Index: a sparse offset-to-position index per segment (one mark per 4 KiB), kept in memory and rebuilt by scanning the segments at open. A persisted index file comes only if the restart target in 3.8 needs it.
 - **Sync policy** per broker (overridable per topic):
   - `group` (default): batch fsyncs, one per poll batch or every 5 ms, then send the confirms for that batch.
   - `interval`: fsync every N ms; confirms go out on write. A power loss can drop the last N ms.
@@ -125,7 +125,7 @@ data/
 - **Auth:** `HELLO` carries a client name and a token. Tokens are random 32 bytes; the config stores their SHA-256 and the broker compares in constant time. Unauthenticated connections close after 5 s.
 - **ACL per token:** `publish = ["Payment*", ...]`, `consume = ["works-app"]`, `admin = false`. Checked on every publish, subscribe and declare.
 - **TLS:** Blood marks `pkg/tls` as unaudited and not for production. v1 listens on `127.0.0.1` or a private network by default; for traffic across hosts, run it behind WireGuard or a TLS terminator (stunnel). Native TLS is a config switch to add once `pkg/tls` is fit for production. The F# client supports TLS from the start, so turning it on later does not change client code.
-- Input at the trust boundary: every frame length, string length and header count is bounded before allocation. Topic and subscription names match `[A-Za-z0-9._-]{1,200}`. Maps keyed by client input use `std.SecureMap`.
+- Input at the trust boundary: every frame length, string length and header count is bounded before allocation. Topic and subscription names match `[A-Za-z0-9_-][A-Za-z0-9._-]{0,199}`, so they are always safe file names. Maps keyed by client input use `std.SecureMap`.
 
 ### 3.8 Performance and efficiency
 
@@ -223,6 +223,8 @@ Status: done. `wire/` encodes and decodes every frame kind in the protocol, chec
 - Segments, CRC, sparse index, roll, recovery by truncation, retention by acked offset and `max_age`, `max_bytes`.
 - Tests: property tests over random append/crash sequences with `std.sim.SimFs` (`sim_fs_crash`), checking that every confirmed record survives and nothing after a torn write is read.
 - Done when crash tests pass for `group` and `interval` sync over many seeds.
+
+Status: done. `broker/store/` holds the partition log (`Log`) and the topic over its partitions (`Topic`). Crash tests on `std.sim.SimDisk` run 40 seeds each of random appends, syncs and power losses, with and without torn sectors and with segments rolling every few records: every synced record survives unchanged, nothing past a torn record is read, and appends continue from the survivors. Removing the `sync` or the directory sync on segment creation makes them fail. Other tests cover reopening, reads across segments and their limits, release and expiry, `Full`, `TooLarge`, a torn tail, corruption in a sealed segment, a foreign file, a partition count conflict, key-to-partition placement, and the real file system. The broker does not call the store yet (phase 3), so `blood lint` reports its public API as `unwired_export`. A quick probe on the development machine (btrfs on NVMe, release build) appended 20,000 1 KiB records with an fsync every 100 in 254 ms and read them back in 4 ms.
 
 ### 6.2 Delivery state
 
