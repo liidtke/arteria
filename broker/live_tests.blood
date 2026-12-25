@@ -43,3 +43,42 @@ test "live: HELLO, PING and CLOSE against a running broker" {
         assert read_frame(fd, mut buf)? == arteria.wire.Frame { corr: 10, body: .Close { code: 0, text: "" } }
     }
 }
+
+/// Declares, publishes, consumes and acks one message through a running broker whose token
+/// may declare (`deploy/arteria.toml` with `consume` allowing `live-*`).
+test "live: publish, deliver and ack through a running broker" {
+    provide { std.sys.Host } {
+        let configured = std.sys.Env.var("ARTERIA_TEST")
+        let .Some(target) = configured else {
+            assert configured.is_none()
+            return
+        }
+        let token = std.sys.Env.var("ARTERIA_TEST_TOKEN") ?? "secret"
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.parse(target)?, .None)?
+        defer std.sys.Net.close_quiet(move fd)
+        let buf = std.bytes.Bytes.new()
+        send_frame(fd, 1, .Hello { version: arteria.wire.VERSION, features: 0, name: "live-test", token })?
+        let _ = read_frame(fd, mut buf)?
+        send_frame(fd, 2, .DeclareTopic { name: "LiveTopic", partitions: 1, max_bytes: 0, max_age_ms: 0 })?
+        assert read_frame(fd, mut buf)?.body == arteria.wire.Body.Ok
+        let topics: Vec<str> = ["LiveTopic"]
+        send_frame(fd, 3, .DeclareSubscription { name: "live-sub", topics, mode: .Shared, retry: arteria.wire.Retry {} })?
+        assert read_frame(fd, mut buf)?.body == arteria.wire.Body.Ok
+        let id = arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 1 }
+        send_frame(fd, 4, .Publish([arteria.wire.Message { topic: "LiveTopic", id, body: std.bytes.of_str("hello") }]))?
+        let confirm = read_frame(fd, mut buf)?
+        assert confirm.corr == 4 && confirm.body.kind() == 0x21
+        send_frame(fd, 5, .Subscribe { subscription: "live-sub", credit: 100 })?
+        assert read_frame(fd, mut buf)?.body == arteria.wire.Body.Ok
+        // Earlier runs may have left messages; take deliveries until ours arrives.
+        let found = loop (seen: u64 = 0) {
+            let f = read_frame(fd, mut buf)?
+            let .Deliver(d) = f.body else { continue(seen) }
+            send_frame(fd, 0, .Ack([d.tag]))?
+            if d.id == id { break d.body == std.bytes.of_str("hello") }
+            if seen > 1000 { break false }
+            continue(seen + 1)
+        }
+        assert found
+    }
+}

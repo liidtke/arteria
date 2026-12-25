@@ -5,8 +5,9 @@ Package {
     entry: "arteria.main"
     deps: [
         Dep { name: "arteria.wire", source: .Path { path: "../wire" }, caps: [] },
+        Dep { name: "toml", source: .Blood, caps: [] },
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
-    caps: [.Fs, .Net, .Clock, .Env, .Stdio]
-    test_caps: [.Fs, .Net, .Clock, .Env, .Stdio, .Random]
+    caps: [.Fs, .Net, .Clock, .Env, .Stdio, .Random, .Process]
+    test_caps: [.Fs, .Net, .Clock, .Env, .Stdio, .Random, .Process]
 }

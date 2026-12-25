@@ -1,5 +1,6 @@
 /// One client connection's protocol state, without sockets: bytes in, bytes out, and the clock
-/// passed in, so tests drive it directly.
+/// passed in, so tests drive it directly. The session handles the handshake, heartbeats and
+/// `CLOSE` itself and hands every other request to the broker.
 namespace arteria
 
 @derive(Copy, Eq, Show)
@@ -13,9 +14,15 @@ pub enum Phase {
 }
 
 pub struct Session {
+    /// Unique for the broker's lifetime; descriptors are reused, these are not.
+    pub id: u64,
     pub phase: Phase = Phase.Greeting,
     /// The client's name from `HELLO`.
     pub name: str = "",
+    /// Index of its token in `Config.tokens`, set by `HELLO`.
+    pub token: u64 = 0,
+    /// Published messages not confirmed yet. At `max_inflight` the session stops decoding.
+    pub unconfirmed: u64 = 0,
     /// Received bytes not yet decoded.
     pub inbox: std.bytes.Bytes,
     /// Encoded frames not yet written.
@@ -28,8 +35,9 @@ pub struct Session {
     pub pinged_ns: u64 = 0,
 }
 
-pub fn Session.new(now_ns: u64) -> Session {
+pub fn Session.new(id: u64, now_ns: u64) -> Session {
     Session {
+        id,
         inbox: std.bytes.Bytes.with_capacity(4096),
         outbox: std.bytes.Bytes.with_capacity(4096),
         opened_ns: now_ns,
@@ -41,16 +49,20 @@ priv fn ms(n: u32) -> u64 {
     n.to_u64() * 1_000_000
 }
 
-priv fn send(mut s: Session, corr: u32, move body: arteria.wire.Body) {
-    let f = arteria.wire.Frame { corr, body }
+/// Encodes `f` into the outbox.
+pub fn Session.send(mut s: Session, f: arteria.wire.Frame) {
     // Broker frames are built from bounded values; a failure here is a bug, so close.
     let sent: Result<(), arteria.wire.Error> = try arteria.wire.encode(f, mut s.outbox)
     if sent.is_err() { s.phase = .Closing }
 }
 
+priv fn reply(mut s: Session, corr: u32, move body: arteria.wire.Body) {
+    s.send(arteria.wire.Frame { corr, body })
+}
+
 /// Sends `ERROR` for `e` and closes after the flush.
 priv fn refuse(mut s: Session, corr: u32, e: arteria.wire.Error) {
-    send(mut s, corr, arteria.wire.Body.of_error(e))
+    reply(mut s, corr, arteria.wire.Body.of_error(e))
     s.phase = .Closing
 }
 
@@ -59,46 +71,64 @@ priv fn greet(mut s: Session, cfg: Config, corr: u32, move body: arteria.wire.Bo
         .Hello { version, name, token, .. } => {
             if version != arteria.wire.VERSION {
                 refuse(mut s, corr, arteria.wire.Error.new(.UnsupportedVersion, "broker speaks version ${arteria.wire.VERSION}"))
-            } else if !cfg.accepts(token) {
-                refuse(mut s, corr, arteria.wire.Error.new(.Unauthorized, "unknown token"))
-            } else {
-                s.name = name
-                s.phase = .Ready
-                send(mut s, corr, .Welcome {
-                    version: arteria.wire.VERSION,
-                    features: 0,
-                    max_frame: cfg.max_frame,
-                    max_inflight: cfg.max_inflight,
-                    heartbeat_ms: cfg.heartbeat_ms,
-                })
+                return
             }
+            let .Some(index) = cfg.accepts(token) else {
+                refuse(mut s, corr, arteria.wire.Error.new(.Unauthorized, "unknown token"))
+                return
+            }
+            s.name = name
+            s.token = index
+            s.phase = .Ready
+            reply(mut s, corr, .Welcome {
+                version: arteria.wire.VERSION,
+                features: 0,
+                max_frame: cfg.max_frame,
+                max_inflight: cfg.max_inflight,
+                heartbeat_ms: cfg.heartbeat_ms,
+            })
         },
         _ => refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "expected HELLO")),
     }
 }
 
-priv fn answer(mut s: Session, corr: u32, move body: arteria.wire.Body) {
-    match move body {
-        .Ping => send(mut s, corr, .Pong),
-        .Pong => {},
-        .Close { .. } => {
-            send(mut s, corr, .Close { code: 0, text: "" })
-            s.phase = .Closing
+/// Answers what the session handles itself; returns the frame when the broker should.
+priv fn answer(mut s: Session, move f: arteria.wire.Frame) -> Option<arteria.wire.Frame> {
+    let corr = f.corr
+    match f.body {
+        .Ping => {
+            reply(mut s, corr, .Pong)
+            return .None
         },
-        .Hello { .. } => refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "HELLO after WELCOME")),
+        .Pong => return .None,
+        .Close { .. } => {
+            reply(mut s, corr, .Close { code: 0, text: "" })
+            s.phase = .Closing
+            return .None
+        },
+        .Hello { .. } => {
+            refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "HELLO after WELCOME"))
+            return .None
+        },
         .Welcome { .. } | .Ok | .Error { .. } | .Confirm(_) | .Deliver(_) => {
             refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "frame only the broker sends"))
+            return .None
         },
-        _ => send(mut s, corr, arteria.wire.Body.of_error(arteria.wire.Error.new(.Internal, "not implemented yet"))),
+        .Publish(messages) => s.unconfirmed += messages.len(),
+        _ => {},
     }
+    .Some(move f)
 }
 
-/// Decodes and answers every whole frame in the inbox. Stops at the first refusal.
-pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) {
+/// Decodes every whole frame in the inbox and returns the requests for the broker, in order.
+/// Stops at the first refusal, and once `max_inflight` messages wait for their `CONFIRM`; the
+/// rest stays in the inbox for the next call.
+pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.wire.Frame> {
+    let out: Vec<arteria.wire.Frame> = []
     s.heard_ns = now_ns
     s.pinged_ns = 0
     loop {
-        if s.phase == .Closing { break }
+        if s.phase == .Closing || s.unconfirmed >= cfg.max_inflight.to_u64() { break }
         let limit = if s.phase == .Greeting { arteria.wire.MAX_PREAUTH_FRAME } else { cfg.max_frame }
         let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(s.inbox, limit)
         let n = match measured {
@@ -113,13 +143,18 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) {
         s.inbox.consume(n)
         match move decoded {
             .Ok(f) => {
-                let arteria.wire.Frame { corr, body } = move f
-                if s.phase == .Greeting { greet(mut s, cfg, corr, move body) } else { answer(mut s, corr, move body) }
+                if s.phase == .Greeting {
+                    let arteria.wire.Frame { corr, body } = move f
+                    greet(mut s, cfg, corr, move body)
+                } else if answer(mut s, move f) is .Some(req) {
+                    out.push(req)
+                }
             },
             .Err(e) => refuse(mut s, 0, e),
         }
         continue
     }
+    out
 }
 
 /// Applies the timers: closes a connection that never said `HELLO` or stopped answering, and
@@ -134,10 +169,10 @@ pub fn Session.tick(mut s: Session, cfg: Config, now_ns: u64) {
         .Ready => {
             let idle = now_ns - s.heard_ns
             if idle >= 3 * ms(cfg.heartbeat_ms) {
-                send(mut s, 0, .Close { code: arteria.wire.Code.Protocol.to_u16(), text: "heartbeat timeout" })
+                reply(mut s, 0, .Close { code: arteria.wire.Code.Protocol.to_u16(), text: "heartbeat timeout" })
                 s.phase = .Closing
             } else if idle >= ms(cfg.heartbeat_ms) && s.pinged_ns == 0 {
-                send(mut s, 0, .Ping)
+                reply(mut s, 0, .Ping)
                 s.pinged_ns = now_ns
             }
         },

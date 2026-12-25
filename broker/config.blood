@@ -1,24 +1,77 @@
-/// Broker settings. Phase 0 reads them from the environment; `arteria.toml` replaces that in
-/// phase 3 (`docs/plan.md#63-broker`).
+/// Broker settings from `arteria.toml` (see `deploy/arteria.toml` for every key with its default).
 namespace arteria
 
 pub const DEFAULT_PORT: u16 = 5680
 
-/// Broker limits and timers. Every field has a default; none grows without bound.
+/// One accepted client token and what it may do.
+@derive(Eq, Show)
+pub struct Token {
+    /// Shown in logs.
+    pub name: str,
+    /// SHA-256 of the token (`arteria hash-token`).
+    pub digest: Vec<u8>,
+    /// Topic globs it may publish to (`*` matches any run of characters).
+    pub publish: Vec<str> = [],
+    /// Subscription globs it may consume from.
+    pub consume: Vec<str> = [],
+    /// Whether it may create topics and subscriptions.
+    pub declare: bool = false,
+}
+
+/// How publishes become durable before `CONFIRM`.
+@derive(Copy, Eq, Show)
+pub enum SyncPolicy {
+    /// One fsync per poll batch, then the confirms for that batch.
+    Group
+    /// No fsync: for tests and throwaway data.
+    Off
+}
+
+/// A topic declared in the config file.
+@derive(Eq, Show)
+pub struct TopicConfig {
+    pub name: str,
+    pub partitions: u16 = 0,
+    pub max_bytes: u64 = 0,
+    pub max_age_ms: u64 = 0,
+}
+
+/// A subscription declared in the config file.
+@derive(Eq, Show)
+pub struct SubscriptionConfig {
+    pub name: str,
+    pub topics: Vec<str>,
+    pub mode: arteria.wire.Mode = arteria.wire.Mode.Shared,
+    pub retry: arteria.wire.Retry = arteria.wire.Retry {},
+}
+
+@derive(Eq, Show)
 pub struct Config {
-    /// IPv4 address to listen on.
+    /// IPv4 address and port to listen on.
     pub addr: str = "127.0.0.1",
     pub port: u16 = DEFAULT_PORT,
-    /// SHA-256 digests of the accepted tokens. Empty refuses every client.
-    pub tokens: Vec<[u8; 32]> = [],
+    pub data_dir: str = "data",
+    pub sync: SyncPolicy = SyncPolicy.Group,
+    pub tokens: Vec<Token> = [],
     /// Largest frame after `WELCOME`: a 1 MiB body plus room for its headers.
     pub max_frame: u32 = 1_114_112,
-    /// Unconfirmed publishes a connection may have.
+    /// Unconfirmed messages a connection may have; past it the broker stops reading it.
     pub max_inflight: u32 = 256,
     pub heartbeat_ms: u32 = 10_000,
     /// How long a connection may stay before `HELLO`.
     pub hello_timeout_ms: u32 = 5_000,
     pub max_connections: u64 = 1024,
+    /// How long a message id is remembered for deduplication.
+    pub dedup_window_ms: u64 = 600_000,
+    /// The most message ids remembered.
+    pub dedup_max: u64 = 100_000,
+    /// Defaults for topics declared with `0`.
+    pub partitions: u16 = 1,
+    pub max_bytes: u64 = 0,
+    pub max_age_ms: u64 = 604_800_000,
+    pub segment_bytes: u64 = 67_108_864,
+    pub topics: Vec<TopicConfig> = [],
+    pub subscriptions: Vec<SubscriptionConfig> = [],
 }
 
 @derive(Eq, Show)
@@ -31,45 +84,186 @@ pub fn token_digest(token: str) -> [u8; 32] {
     std.crypto.sha256(std.bytes.of_str(token))
 }
 
-priv fn parse_digest(hex: str) -> [u8; 32] fails { ConfigError } {
-    let raw = std.enc.hex_decode_vec(hex) ?? fail ConfigError { text: "token digest is not hex: $hex" }
-    if raw.len() != 32 { fail ConfigError { text: "token digest must be 64 hex characters: $hex" } }
-    let out: [u8; 32] = [0; 32]
-    for i in 0..32 {
-        out[i] = raw[i]
+/// The index of the token in `cfg.tokens` matching `token`, compared in constant time per digest.
+pub fn Config.accepts(cfg: Config, token: str) -> Option<u64> {
+    let digest = token_digest(token)
+    let found: Option<u64> = .None
+    for i in 0..cfg.tokens.len() {
+        if std.crypto.ct_eq(cfg.tokens[i].digest, digest) && found.is_none() { found = .Some(i) }
+    }
+    found
+}
+
+// ---- parsing ----
+
+priv fn bad(text: str) -> ConfigError {
+    ConfigError { text: text.clone() }
+}
+
+priv fn int_in(v: toml.Value, key: str, lo: u64, hi: u64, fallback: u64) -> u64 fails { ConfigError } {
+    let .Some(n) = v.get_int(key) else {
+        if v.get(key).is_some() { fail bad("$key must be an integer") }
+        return fallback
+    }
+    if n < 0 || n.to_u64() < lo || n.to_u64() > hi { fail bad("$key must be $lo to $hi") }
+    n.to_u64()
+}
+
+priv fn string(v: toml.Value, key: str, fallback: str) -> str fails { ConfigError } {
+    let .Some(s) = v.get_str(key) else {
+        if v.get(key).is_some() { fail bad("$key must be a string") }
+        return fallback.clone()
+    }
+    s
+}
+
+priv fn strings(v: toml.Value, key: str) -> Vec<str> fails { ConfigError } {
+    let out: Vec<str> = []
+    let .Some(items) = v.get_array(key) else {
+        if v.get(key).is_some() { fail bad("$key must be a list of strings") }
+        return out
+    }
+    for item in items {
+        let .Str { v: s } = item else { fail bad("$key must be a list of strings") }
+        out.push(s.clone())
     }
     out
 }
 
-/// Reads `ARTERIA_ADDR`, `ARTERIA_PORT` and `ARTERIA_TOKENS` (comma-separated SHA-256 hex
-/// digests, from `arteria hash-token`).
-pub fn Config.from_env() -> Config needs { std.sys.Env } fails { ConfigError } {
+priv fn tables(v: toml.Value, key: str) -> Vec<toml.Value> fails { ConfigError } {
+    let .Some(items) = v.get_array(key) else {
+        if v.get(key).is_some() { fail bad("[[$key]] must be tables") }
+        return []
+    }
+    for item in items {
+        if !(item is .Table { .. }) { fail bad("[[$key]] must be tables") }
+    }
+    items
+}
+
+priv fn name_in(v: toml.Value, what: str) -> str fails { ConfigError } {
+    let n = string(v, "name", "")?
+    if !arteria.wire.is_name(n) { fail bad("$what name '$n' must match [A-Za-z0-9_-][A-Za-z0-9._-]{0,199}") }
+    n
+}
+
+priv fn parse_token(t: toml.Value) -> Token fails { ConfigError } {
+    let name = string(t, "name", "")?
+    if name.is_empty() { fail bad("every [[token]] needs a name") }
+    let hex = string(t, "sha256", "")?
+    let digest = std.enc.hex_decode_vec(hex) ?? fail bad("token $name: sha256 is not hex")
+    if digest.len() != 32 { fail bad("token $name: sha256 must be 64 hex characters (arteria hash-token)") }
+    Token { name, digest, publish: strings(t, "publish")?, consume: strings(t, "consume")?, declare: t.get_bool("declare") ?? false }
+}
+
+priv fn parse_mode(s: str, where: str) -> arteria.wire.Mode fails { ConfigError } {
+    if s == "shared" { .Shared } else if s == "ordered" { .Ordered } else { fail bad("$where: mode must be shared or ordered") }
+}
+
+priv fn parse_subscription(t: toml.Value) -> SubscriptionConfig fails { ConfigError } {
+    let name = name_in(t, "subscription")?
+    let topics = strings(t, "topics")?
+    if topics.is_empty() { fail bad("subscription $name: topics is empty") }
+    let backoff_name = string(t, "backoff", "exponential")?
+    let backoff: arteria.wire.Backoff = if backoff_name == "exponential" { .Exponential } else if backoff_name == "fixed" { .Fixed } else { fail bad("subscription $name: backoff must be exponential or fixed") }
+    let retry = arteria.wire.Retry {
+        max_attempts: int_in(t, "max_attempts", 0, 65535, 0)?.to_u16(),
+        backoff,
+        min_ms: int_in(t, "min_ms", 0, std.u32.MAX.to_u64(), 0)?.to_u32(),
+        max_ms: int_in(t, "max_ms", 0, std.u32.MAX.to_u64(), 0)?.to_u32(),
+        lease_ms: int_in(t, "lease_ms", 0, std.u32.MAX.to_u64(), 0)?.to_u32(),
+    }
+    SubscriptionConfig { name, topics, mode: parse_mode(string(t, "mode", "shared")?, "subscription $name")?, retry }
+}
+
+/// Parses `arteria.toml`. Unknown keys are not errors, so a newer file still loads.
+pub fn Config.parse(text: str) -> Config fails { ConfigError } {
+    let doc = try { toml.parse(text)? } catch { toml.Error { line, col, msg, .. } => fail bad("line $line, column $col: $msg") }
     let cfg = Config {}
-    if std.sys.Env.var("ARTERIA_ADDR") is .Some(a) {
-        cfg.addr = a.trim()
+    let listen = string(doc, "listen", "127.0.0.1:5680")?
+    let colon = listen.find(":") ?? fail bad("listen must be address:port")
+    cfg.addr = listen[0..colon].clone()
+    let port = std.num.parse_u64(listen[colon + 1..]) ?? 0
+    if port == 0 || port > 65535 { fail bad("listen port must be 1 to 65535") }
+    cfg.port = port.to_u16()
+    cfg.data_dir = string(doc, "data_dir", "data")?
+    let sync = string(doc, "sync", "group")?
+    cfg.sync = if sync == "group" { .Group } else if sync == "off" { .Off } else { fail bad("sync must be group or off") }
+    if doc.get_table("limits") is .Some(l) {
+        cfg.max_frame = int_in(l, "max_frame", 65536, 67_108_864, 1_114_112)?.to_u32()
+        cfg.max_inflight = int_in(l, "max_inflight", 1, 1_000_000, 256)?.to_u32()
+        cfg.heartbeat_ms = int_in(l, "heartbeat_ms", 100, 3_600_000, 10_000)?.to_u32()
+        cfg.hello_timeout_ms = int_in(l, "hello_timeout_ms", 100, 600_000, 5_000)?.to_u32()
+        cfg.max_connections = int_in(l, "max_connections", 1, 1_000_000, 1024)?
+        cfg.dedup_window_ms = int_in(l, "dedup_window_ms", 0, 86_400_000, 600_000)?
+        cfg.dedup_max = int_in(l, "dedup_max", 0, 10_000_000, 100_000)?
     }
-    if std.sys.Env.var("ARTERIA_PORT") is .Some(p) {
-        let n = std.num.parse_u64(p.trim()) ?? 0
-        if n == 0 || n > 65535 { fail ConfigError { text: "ARTERIA_PORT must be 1 to 65535" } }
-        cfg.port = n.to_u16()
+    if doc.get_table("defaults") is .Some(d) {
+        cfg.partitions = int_in(d, "partitions", 1, 1024, 1)?.to_u16()
+        cfg.max_bytes = int_in(d, "max_bytes", 0, std.i64.MAX.to_u64(), 0)?
+        cfg.max_age_ms = int_in(d, "max_age_ms", 0, std.i64.MAX.to_u64(), 604_800_000)?
+        cfg.segment_bytes = int_in(d, "segment_bytes", 1_048_576, 1_073_741_824, 67_108_864)?
     }
-    if std.sys.Env.var("ARTERIA_TOKENS") is .Some(list) {
-        for part in list.split(",") {
-            let hex = part.trim()
-            if !hex.is_empty() {
-                cfg.tokens.push(parse_digest(hex)?)
-            }
-        }
+    for t in tables(doc, "token")? {
+        cfg.tokens.push(parse_token(t)?)
+    }
+    for t in tables(doc, "topic")? {
+        cfg.topics.push(TopicConfig {
+            name: name_in(t, "topic")?,
+            partitions: int_in(t, "partitions", 0, 1024, 0)?.to_u16(),
+            max_bytes: int_in(t, "max_bytes", 0, std.i64.MAX.to_u64(), 0)?,
+            max_age_ms: int_in(t, "max_age_ms", 0, std.i64.MAX.to_u64(), 0)?,
+        })
+    }
+    for t in tables(doc, "subscription")? {
+        cfg.subscriptions.push(parse_subscription(t)?)
     }
     cfg
 }
 
-/// Whether `token` is one of the configured tokens, compared in constant time per digest.
-pub fn Config.accepts(cfg: Config, token: str) -> bool {
-    let digest = token_digest(token)
-    let found = false
-    for t in cfg.tokens {
-        if std.crypto.ct_eq(t, digest) { found = true }
+/// Reads and parses the config file at `path`.
+pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError } {
+    let text = try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { kind, .. } => fail bad("cannot read $path: ${std.text.show(kind)}"),
+        std.Malformed { .. } => fail bad("$path is not UTF-8"),
     }
-    found
+    Config.parse(text)?
+}
+
+// ---- access ----
+
+/// Whether `name` matches `pattern`, where `*` matches any run of characters.
+pub fn glob(pattern: str, name: str) -> bool {
+    let p = std.bytes.of_str(pattern)
+    let n = std.bytes.of_str(name)
+    // Iterative matcher with one backtrack point per `*`.
+    loop (pi: u64 = 0, ni: u64 = 0, star: u64 = std.u64.MAX, mark: u64 = 0) {
+        if ni == n.len() {
+            let rest = loop (k: u64 = pi) {
+                if k == p.len() { break true }
+                if p[k] != '*' { break false }
+                continue(k + 1)
+            }
+            break rest
+        }
+        if pi < p.len() && p[pi] == '*' { continue(pi + 1, ni, pi, ni) }
+        if pi < p.len() && p[pi] == n[ni] { continue(pi + 1, ni + 1, star, mark) }
+        if star != std.u64.MAX { continue(star + 1, mark + 1, star, mark + 1) }
+        break false
+    }
+}
+
+priv fn any_glob(patterns: [str], name: str) -> bool {
+    for p in patterns {
+        if glob(p, name) { return true }
+    }
+    false
+}
+
+pub fn Token.can_publish(t: Token, topic: str) -> bool {
+    any_glob(t.publish, topic)
+}
+
+pub fn Token.can_consume(t: Token, subscription: str) -> bool {
+    any_glob(t.consume, subscription)
 }

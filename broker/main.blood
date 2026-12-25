@@ -1,37 +1,46 @@
-/// `arteria serve` runs the broker; `arteria hash-token TOKEN` prints the digest to put in
-/// `ARTERIA_TOKENS`.
+/// `arteria serve [CONFIG]` runs the broker with `CONFIG` (default `$ARTERIA_CONFIG`, else
+/// `arteria.toml`); `arteria hash-token TOKEN` prints the digest to put in a `[[token]]`.
 namespace arteria
 
-priv const USAGE: str = "usage: arteria [serve | hash-token TOKEN]"
+priv const USAGE: str = "usage: arteria serve [CONFIG] | arteria hash-token TOKEN"
 
-priv fn run_serve() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
-    let loaded: Result<Config, ConfigError> = try Config.from_env()
+priv fn config_path(args: [str]) -> str needs { std.sys.Env } {
+    if args.len() >= 2 { return args[1].clone() }
+    std.sys.Env.var("ARTERIA_CONFIG") ?? "arteria.toml"
+}
+
+priv fn run_serve(path: str) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random } {
+    let loaded: Result<Config, ConfigError> = try Config.load(path)
     let cfg = match move loaded {
         .Ok(c) => move c,
         .Err(e) => {
-            std.sys.Stdio.eprintln("arteria: ${e.text}")
+            std.sys.Stdio.eprintln("arteria: $path: ${e.text}")
             return 2
         },
     }
     if cfg.tokens.is_empty() {
-        std.sys.Stdio.eprintln("arteria: no tokens configured (ARTERIA_TOKENS); every client will be refused")
+        std.sys.Stdio.eprintln("arteria: $path has no [[token]]; every client will be refused")
     }
-    std.sys.Stdio.eprintln("arteria: listening on ${cfg.addr}:${cfg.port}")
-    let text = try {
+    std.sys.Stdio.eprintln("arteria: data in ${cfg.data_dir}, listening on ${cfg.addr}:${cfg.port}")
+    let failed = try {
         serve(cfg)?
-        "stopped"
+        ""
     } catch {
-        std.sys.IoError { kind, path } => "I/O error ${std.text.show(kind)} $path",
-        std.Malformed { .. } => "ARTERIA_ADDR is not an IPv4 address: ${cfg.addr}",
+        ServeError { text } => text,
     }
-    std.sys.Stdio.eprintln("arteria: $text")
-    1
+    if failed.is_empty() {
+        std.sys.Stdio.eprintln("arteria: stopped")
+        0
+    } else {
+        std.sys.Stdio.eprintln("arteria: $failed")
+        1
+    }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "serve" {
-        return run_serve()
+        return run_serve(config_path(args))
     }
     if args[0] == "hash-token" && args.len() == 2 {
         let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("${std.enc.hex_str(token_digest(args[1]))}\n"))

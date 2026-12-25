@@ -1,0 +1,53 @@
+# Arteria broker configuration. Every key is optional; the values shown are the defaults.
+
+# IPv4 address and port to listen on. There is no TLS yet: keep it on localhost or a
+# private network (WireGuard, or a TLS terminator in front).
+listen = "127.0.0.1:5680"
+
+# Where topics, subscription state and topology.json live.
+data_dir = "data"
+
+# "group": one fsync per poll batch before the confirms of that batch.
+# "off": no fsync, for tests and throwaway data only.
+sync = "group"
+
+[limits]
+max_frame = 1114112          # bytes per frame after WELCOME (a 1 MiB body plus headers)
+max_inflight = 256           # unconfirmed messages per connection
+heartbeat_ms = 10000         # idle time before the broker pings; three without reply close
+hello_timeout_ms = 5000      # time a connection has to send HELLO
+max_connections = 1024
+dedup_window_ms = 600000     # how long a message id is remembered
+dedup_max = 100000           # how many message ids are remembered
+
+# Used when a declare leaves a field at 0.
+[defaults]
+partitions = 1
+max_bytes = 0                # per partition; 0 is no limit
+max_age_ms = 604800000       # 7 days; older sealed segments are deleted even if unacked
+segment_bytes = 67108864
+
+# One [[token]] per client. sha256 comes from `arteria hash-token <token>`.
+# publish and consume are lists of globs (`*` matches any run of characters).
+# declare lets the client create topics and subscriptions.
+[[token]]
+name = "works-app"
+sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"   # "secret": replace it
+publish = ["*"]
+consume = ["works-app"]
+declare = true
+
+# Topics and subscriptions can be declared here or by clients at run time.
+# [[topic]]
+# name = "PaymentConfirmed"
+# partitions = 1
+#
+# [[subscription]]
+# name = "works-accounting"
+# topics = ["PaymentConfirmed"]
+# mode = "shared"              # or "ordered"
+# max_attempts = 5
+# backoff = "exponential"      # or "fixed"
+# min_ms = 1000
+# max_ms = 300000
+# lease_ms = 30000

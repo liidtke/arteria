@@ -1,0 +1,80 @@
+namespace arteria
+
+test "an empty config file gives the defaults" {
+    let cfg = Config.parse("")?
+    assert cfg == Config {}
+}
+
+test "the example config parses" {
+    provide { std.sys.Host } {
+        let path = if std.sys.Fs.exists("deploy/arteria.toml")? { "deploy/arteria.toml" } else { "../deploy/arteria.toml" }
+        let cfg = Config.load(path)?
+        assert cfg.port == 5680 && cfg.addr == "127.0.0.1"
+        assert cfg.tokens.len() == 1
+        assert cfg.accepts("secret") == .Some(0)
+        assert cfg.tokens[0].can_publish("PaymentConfirmed")
+        assert cfg.tokens[0].can_consume("works-app")
+        assert !cfg.tokens[0].can_consume("works-accounting")
+    }
+}
+
+test "topics, subscriptions and limits are read" {
+    let text = """
+        listen = "0.0.0.0:6000"
+        data_dir = "/var/lib/arteria"
+        sync = "off"
+        [limits]
+        max_inflight = 10
+        [defaults]
+        partitions = 4
+        [[topic]]
+        name = "A"
+        partitions = 2
+        [[subscription]]
+        name = "s"
+        topics = ["A"]
+        mode = "ordered"
+        max_attempts = 3
+        backoff = "fixed"
+        """
+    let cfg = Config.parse(text)?
+    assert cfg.addr == "0.0.0.0" && cfg.port == 6000
+    assert cfg.sync == .Off
+    assert cfg.max_inflight == 10 && cfg.partitions == 4
+    assert cfg.topics == [TopicConfig { name: "A", partitions: 2 }]
+    assert cfg.subscriptions[0].mode == .Ordered
+    assert cfg.subscriptions[0].retry.max_attempts == 3
+    assert cfg.subscriptions[0].retry.backoff == .Fixed
+}
+
+priv fn refusal(input: str) -> str {
+    try {
+        let _ = Config.parse(input)?
+        ""
+    } catch {
+        ConfigError { text } => text,
+    }
+}
+
+test "bad values are refused with the key named" {
+    assert refusal("listen = \"nope\"").contains("listen")
+    assert refusal("sync = \"sometimes\"").contains("sync")
+    assert refusal("[limits]\nmax_inflight = 0").contains("max_inflight")
+    assert refusal("[limits]\nmax_inflight = \"x\"").contains("max_inflight")
+    assert refusal("[[token]]\nname = \"a\"\nsha256 = \"abc\"").contains("sha256")
+    assert refusal("[[topic]]\nname = \"..\"").contains("name")
+    assert refusal("[[subscription]]\nname = \"s\"").contains("topics")
+    assert refusal("x = ").contains("line 1")
+}
+
+test "globs match any run with a star" {
+    assert glob("*", "anything")
+    assert glob("works-*", "works-app")
+    assert !glob("works-*", "other")
+    assert glob("*.v2", "PaymentConfirmed.v2")
+    assert glob("a*b*c", "aXXbYYc")
+    assert !glob("a*b*c", "aXXbYY")
+    assert glob("exact", "exact")
+    assert !glob("exact", "exactly")
+    assert !glob("", "x")
+}

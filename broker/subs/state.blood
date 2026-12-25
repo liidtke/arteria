@@ -49,6 +49,8 @@ pub struct State {
     priv size: u64,
     priv dirty: bool,
     priv scratch: std.bytes.Bytes,
+    /// Topic and partition of each stream index in the changes, from `set_streams`.
+    priv names: Vec<(str, u16)>,
 }
 
 // ---- raw descriptor helpers ----
@@ -262,7 +264,7 @@ pub fn State.open(dir: str) -> Opened needs { std.sys.Fs } fails { StateError } 
         close_fd(fd)
         fail e
     }
-    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, scratch: std.bytes.Bytes.with_capacity(4096) }
+    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, scratch: std.bytes.Bytes.with_capacity(4096), names: [] }
     Opened { state, streams: finished(move all) }
 }
 
@@ -281,8 +283,22 @@ pub fn restore_into(mut sub: Sub, streams: [StreamState]) {
 
 // ---- writing ----
 
-/// Appends `changes` of `sub` to the journal. Durable after `sync`.
-pub fn State.append(mut st: State, sub: Sub, changes: [Change]) needs { std.sys.Fs } fails { StateError } {
+/// Names the subscription's streams: index `i` in a `Change` is `names[i]`.
+pub fn State.set_streams(mut st: State, move names: Vec<(str, u16)>) {
+    st.names = names
+}
+
+/// Names a subscription's streams from the subscription itself.
+pub fn State.set_streams_of(mut st: State, sub: Sub) {
+    let names: Vec<(str, u16)> = []
+    for i in 0..sub.stream_count() {
+        names.push((sub.topic(i), sub.partition(i)))
+    }
+    st.names = names
+}
+
+/// Appends `changes` to the journal. Durable after `sync`.
+pub fn State.append(mut st: State, changes: [Change]) needs { std.sys.Fs } fails { StateError } {
     if changes.is_empty() { return }
     st.scratch.clear()
     for c in changes {
@@ -293,15 +309,17 @@ pub fn State.append(mut st: State, sub: Sub, changes: [Change]) needs { std.sys.
         st.scratch.push_u64_be(st.seq)
         match c {
             .Done { stream, offset } => {
+                let (topic, partition) = st.names.get_cloned(stream) ?? fail .Corrupt("change for unnamed stream $stream")
                 st.scratch.push_byte(KIND_DONE)
-                put_str(mut st.scratch, sub.topic(stream))
-                st.scratch.push_u16_be(sub.partition(stream))
+                put_str(mut st.scratch, topic)
+                st.scratch.push_u16_be(partition)
                 st.scratch.push_u64_be(offset)
             },
             .Failed { stream, offset, attempts, due_ms, dead } => {
+                let (topic, partition) = st.names.get_cloned(stream) ?? fail .Corrupt("change for unnamed stream $stream")
                 st.scratch.push_byte(KIND_FAILED)
-                put_str(mut st.scratch, sub.topic(stream))
-                st.scratch.push_u16_be(sub.partition(stream))
+                put_str(mut st.scratch, topic)
+                st.scratch.push_u16_be(partition)
                 st.scratch.push_u64_be(offset)
                 st.scratch.push_u16_be(attempts)
                 st.scratch.push_u64_be(due_ms)
@@ -333,15 +351,14 @@ pub fn State.should_checkpoint(st: State) -> bool {
     st.size >= CHECKPOINT_BYTES
 }
 
-/// Writes `sub`'s whole state as the snapshot and empties the journal. Call after appending
-/// every change taken from `sub`.
-pub fn State.checkpoint(mut st: State, sub: Sub) needs { std.sys.Fs } fails { StateError } {
+/// Writes `streams` (from `Sub.snapshot`) as the snapshot and empties the journal. Call after
+/// appending every change taken from the subscription.
+pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.Fs } fails { StateError } {
     let out = std.bytes.Bytes.new()
     out.push_u32_be(SNAP_MAGIC)
     out.push_u16_be(STATE_VERSION)
     out.push_u16_be(0)
     out.push_u64_be(st.seq)
-    let streams = sub.snapshot()
     out.push_u16_be(streams.len().to_u16())
     for s in streams {
         put_str(mut out, s.topic)

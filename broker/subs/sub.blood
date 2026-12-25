@@ -323,6 +323,11 @@ pub fn Sub.take_dead(mut sub: Sub) -> Vec<Dead> {
     std.mem.take(mut sub.dead)
 }
 
+/// The broker could not store dead letter `d`: hand it out again with the next `take_dead`.
+pub fn Sub.restore_dead(mut sub: Sub, move d: Dead) {
+    sub.dead.push(d)
+}
+
 /// The broker stored the dead letter for `offset` durably: it is done here.
 pub fn Sub.dead_written(mut sub: Sub, stream: u64, offset: u64) {
     if sub.streams[stream].dying.remove(offset) { mark_done(mut sub, stream, offset) }

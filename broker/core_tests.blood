@@ -1,0 +1,272 @@
+namespace arteria
+
+priv fn tok(name: str, secret: str, publish: Vec<str>, consume: Vec<str>, declare: bool) -> Token {
+    Token { name: name.clone(), digest: token_digest(secret).to_vec(), publish: publish.clone(), consume: consume.clone(), declare }
+}
+
+/// Token 0 may do everything; token 1 may only consume `works-*`.
+priv fn test_cfg() -> Config {
+    Config { data_dir: "/data", tokens: [tok("app", "a", ["*"], ["*"], true), tok("reader", "r", [], ["works-*"], false)] }
+}
+
+priv fn open_broker() -> Broker needs { std.sys.Fs } fails { OpenError } {
+    Broker.open(test_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+}
+
+priv fn msg(topic: str, n: u64) -> arteria.wire.Message {
+    arteria.wire.Message { topic: topic.clone(), id: arteria.wire.Id { hi: 9, lo: n }, headers: [arteria.wire.Header { key: "type", value: topic.clone() }], body: std.bytes.of_str("m$n") }
+}
+
+priv fn req(mut b: Broker, conn: u64, token: u64, corr: u32, move body: arteria.wire.Body, now: u64) needs { std.sys.Fs } {
+    b.handle(conn, token, arteria.wire.Frame { corr, body }, now)
+}
+
+/// The frames `outs` holds for `conn`.
+priv fn to(outs: [Out], conn: u64) -> Vec<arteria.wire.Frame> {
+    let out: Vec<arteria.wire.Frame> = []
+    for o in outs {
+        if o.conn == conn && o.frame is .Some(f) { out.push(f.clone()) }
+    }
+    out
+}
+
+priv fn deliveries(frames: [arteria.wire.Frame]) -> Vec<arteria.wire.Delivery> {
+    let out: Vec<arteria.wire.Delivery> = []
+    for f in frames {
+        if f.body is .Deliver(d) { out.push(d.clone()) }
+    }
+    out
+}
+
+priv fn is_ok(f: arteria.wire.Frame, corr: u32) -> bool {
+    f.corr == corr && f.body == arteria.wire.Body.Ok
+}
+
+priv fn code_of(f: arteria.wire.Frame) -> Option<arteria.wire.Code> {
+    if f.body is .Error { code, .. } { .Some(code) } else { .None }
+}
+
+/// Declares topic `T` and subscriptions `works-a` and `works-b` bound to it.
+priv fn setup(mut b: Broker) needs { std.sys.Fs } {
+    req(mut b, 1, 0, 1, .DeclareTopic { name: "T", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
+    let topics: Vec<str> = ["T"]
+    req(mut b, 1, 0, 2, .DeclareSubscription { name: "works-a", topics: topics.clone(), mode: .Shared, retry: arteria.wire.Retry { max_attempts: 2, min_ms: 10, max_ms: 10 } }, 0)
+    req(mut b, 1, 0, 3, .DeclareSubscription { name: "works-b", topics, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+    let _ = b.settle(0)
+}
+
+test "publish is confirmed after the batch settles, then delivered and acked" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 7, .Publish([msg("T", 1), msg("T", 2)]), 100)
+        let outs = b.settle(100)
+        let confirms = to(outs, 1)
+        assert confirms.len() == 1 && confirms[0].corr == 7
+        let .Confirm(outcomes) = confirms[0].body else { fail OpenError { text: "no confirm" } }
+        assert outcomes.len() == 2 && outcomes[0].code == 0 && outcomes[1].code == 0
+        assert outs[0].released == 2
+        req(mut b, 2, 1, 8, .Subscribe { subscription: "works-a", credit: 10 }, 100)
+        let got = to(b.settle(100), 2)
+        assert is_ok(got[0], 8)
+        let ds = deliveries(got)
+        assert ds.len() == 2
+        assert ds[0].subscription == "works-a" && ds[0].attempt == 1
+        assert ds[0].headers[0].value == "T"
+        assert b.lag("works-a") == 2
+        req(mut b, 2, 1, 9, .Ack([ds[0].tag, ds[1].tag]), 100)
+        assert is_ok(to(b.settle(100), 2)[0], 9)
+        assert b.lag("works-a") == 0
+        assert b.lag("works-b") == 2
+        b.close()
+    }
+}
+
+test "two subscriptions both get every message; consumers in one subscription split them" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        let batch: Vec<arteria.wire.Message> = [msg("T", 1), msg("T", 2), msg("T", 3), msg("T", 4)]
+        req(mut b, 1, 0, 7, .Publish(batch), 0)
+        let _ = b.settle(0)
+        req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        req(mut b, 3, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        req(mut b, 4, 0, 1, .Subscribe { subscription: "works-b", credit: 10 }, 0)
+        let outs = b.settle(0)
+        let a2 = deliveries(to(outs, 2))
+        let a3 = deliveries(to(outs, 3))
+        let b4 = deliveries(to(outs, 4))
+        assert a2.len() + a3.len() == 4
+        assert a2.len() > 0 && a3.len() > 0
+        assert b4.len() == 4
+        let ids: Set<u64> = []
+        for d in a2 {
+            let _ = ids.insert(d.id.lo)
+        }
+        for d in a3 {
+            let _ = ids.insert(d.id.lo)
+        }
+        assert ids.len() == 4
+        b.close()
+    }
+}
+
+test "a repeated message id gets the first outcome and is stored once" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 5)]), 0)
+        let first = to(b.settle(0), 1)
+        req(mut b, 1, 0, 2, .Publish([msg("T", 5), msg("T", 5)]), 10)
+        let again = to(b.settle(10), 1)
+        let .Confirm(a) = first[0].body else { fail OpenError { text: "" } }
+        let .Confirm(c) = again[0].body else { fail OpenError { text: "" } }
+        assert c[0] == a[0] && c[1] == a[0]
+        assert b.stored("T") == 1
+        b.close()
+    }
+}
+
+test "tokens are limited to what they may publish, consume and declare" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 2, 1, 1, .Publish([msg("T", 1)]), 0)
+        req(mut b, 2, 1, 2, .DeclareTopic { name: "U", partitions: 0, max_bytes: 0, max_age_ms: 0 }, 0)
+        req(mut b, 2, 1, 3, .Subscribe { subscription: "other", credit: 1 }, 0)
+        let got = to(b.settle(0), 2)
+        assert code_of(got[0]) == .Some(arteria.wire.Code.Denied)
+        assert code_of(got[1]) == .Some(arteria.wire.Code.Denied)
+        let .Confirm(o) = got[2].body else { fail OpenError { text: "" } }
+        assert o[0].code == arteria.wire.Code.Denied.to_u16()
+        b.close()
+    }
+}
+
+test "declares that differ are refused, the same declare again is accepted" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .DeclareTopic { name: "T", partitions: 0, max_bytes: 0, max_age_ms: 0 }, 0)
+        req(mut b, 1, 0, 2, .DeclareTopic { name: "T", partitions: 3, max_bytes: 0, max_age_ms: 0 }, 0)
+        let topics: Vec<str> = ["T"]
+        req(mut b, 1, 0, 3, .DeclareSubscription { name: "works-b", topics: topics.clone(), mode: .Ordered, retry: arteria.wire.Retry {} }, 0)
+        req(mut b, 1, 0, 4, .DeclareSubscription { name: "works-b", topics: topics.clone(), mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        let missing: Vec<str> = ["Nope"]
+        req(mut b, 1, 0, 5, .DeclareSubscription { name: "works-c", topics: missing, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        req(mut b, 1, 0, 6, .DeclareTopic { name: "..", partitions: 0, max_bytes: 0, max_age_ms: 0 }, 0)
+        req(mut b, 1, 0, 7, .Publish([msg("Nope", 1)]), 0)
+        let got = to(b.settle(0), 1)
+        assert is_ok(got[0], 1)
+        assert code_of(got[1]) == .Some(arteria.wire.Code.Conflict)
+        assert code_of(got[2]) == .Some(arteria.wire.Code.Conflict)
+        assert is_ok(got[3], 4)
+        assert code_of(got[4]) == .Some(arteria.wire.Code.UnknownTopic)
+        assert code_of(got[5]) == .Some(arteria.wire.Code.Invalid)
+        let .Confirm(o) = got[6].body else { fail OpenError { text: "" } }
+        assert o[0].code == arteria.wire.Code.UnknownTopic.to_u16()
+        b.close()
+    }
+}
+
+test "a nacked message is retried, then dead-lettered with its reason" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
+        let _ = b.settle(0)
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-a", credit: 1 }, 0)
+        let d1 = deliveries(to(b.settle(0), 2))
+        assert d1.len() == 1 && d1[0].attempt == 1
+        req(mut b, 2, 0, 3, .Nack { tag: d1[0].tag, action: .Retry, delay_ms: 0, reason: "db down" }, 0)
+        assert deliveries(to(b.settle(5), 2)).is_empty()
+        let d2 = deliveries(to(b.settle(20), 2))
+        assert d2.len() == 1 && d2[0].attempt == 2
+        req(mut b, 2, 0, 4, .Nack { tag: d2[0].tag, action: .Retry, delay_ms: 0, reason: "still down" }, 20)
+        let _ = b.settle(20)
+        assert b.lag("works-a") == 0
+        assert b.stored("$$dlq.works-a") == 1
+        assert b.lag("works-b") == 1
+        b.close()
+    }
+}
+
+test "a publish with corr 0 gets no frame but frees its window" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 0, .Publish([msg("T", 1), msg("T", 2)]), 0)
+        let outs = b.settle(0)
+        assert outs.len() == 1 && outs[0].frame.is_none() && outs[0].released == 2
+        b.close()
+    }
+}
+
+test "a disconnected consumer's messages go to another consumer" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
+        let _ = b.settle(0)
+        req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 1 }, 0)
+        assert deliveries(to(b.settle(0), 2)).len() == 1
+        req(mut b, 3, 0, 1, .Subscribe { subscription: "works-a", credit: 1 }, 0)
+        assert deliveries(to(b.settle(0), 3)).is_empty()
+        b.disconnect(2, 0)
+        let later = deliveries(to(b.settle(100), 3))
+        assert later.len() == 1 && later[0].attempt == 2
+        req(mut b, 2, 0, 9, .Ack([later[0].tag]), 100)
+        assert code_of(to(b.settle(100), 2)[0]) == .Some(arteria.wire.Code.UnknownTag)
+        b.close()
+    }
+}
+
+test "after a restart unacked messages come back and acked ones do not" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1), msg("T", 2), msg("T", 3)]), 0)
+        let _ = b.settle(0)
+        req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        let ds = deliveries(to(b.settle(0), 2))
+        req(mut b, 2, 0, 2, .Ack([ds[0].tag]), 0)
+        let _ = b.settle(1000)
+        b.close()
+        let again = open_broker()?
+        req(mut again, 5, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 2000)
+        let back = deliveries(to(again.settle(2000), 5))
+        assert back.len() == 2
+        for d in back {
+            assert d.id.lo != ds[0].id.lo
+        }
+        assert again.lag("works-b") == 3
+        again.close()
+    }
+}
+
+test "topics and subscriptions in the config file exist at start" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let topics: Vec<str> = ["Configured"]
+        let cfg = Config {
+            topics: [TopicConfig { name: "Configured", partitions: 3 }],
+            subscriptions: [SubscriptionConfig { name: "works-x", topics }],
+            ..test_cfg()
+        }
+        let b = Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]))?
+        req(mut b, 1, 0, 1, .Publish([msg("Configured", 1)]), 0)
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-x", credit: 1 }, 0)
+        let outs = b.settle(0)
+        assert deliveries(to(outs, 2)).len() == 1
+        b.close()
+        let changed = Config { topics: [TopicConfig { name: "Configured", partitions: 4 }], ..test_cfg() }
+        let refused: Result<Broker, OpenError> = try Broker.open(changed, std.crypto.SipKey.from_bytes([0; 16]))
+        let was_refused = match move refused {
+            .Ok(x) => {
+                x.close()
+                false
+            },
+            .Err(_) => true,
+        }
+        assert was_refused
+    }
+}

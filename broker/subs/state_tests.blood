@@ -38,8 +38,9 @@ priv fn reloaded(dir: str) -> Sub needs { std.sys.Fs } fails { StateError } {
 }
 
 priv fn persist(mut st: State, mut sub: Sub) needs { std.sys.Fs } fails { StateError } {
+    st.set_streams_of(sub)
     let ch = sub.take_changes()
-    st.append(sub, ch)?
+    st.append(ch)?
 }
 
 test "acks and failures survive a reopen through the journal" {
@@ -78,7 +79,7 @@ test "a checkpoint folds the journal into the snapshot and later changes still r
             assert sub.ack(got[i].tag, 1)
         }
         persist(mut state, mut sub)?
-        state.checkpoint(sub)?
+        state.checkpoint(sub.snapshot())?
         assert std.sys.Fs.read("/data/subs/app/state.log")?.len() == 16
         for i in 20..got.len() {
             assert sub.nack(got[i].tag, 1, .Dead, 0, "x", 0)
@@ -114,7 +115,7 @@ test "a journal record already in the snapshot is not applied again" {
         }
         assert acked
         persist(mut state, mut sub)?
-        state.checkpoint(sub)?
+        state.checkpoint(sub.snapshot())?
         state.close()
         // A crash between the snapshot rename and the journal truncation leaves both.
         std.sys.Fs.write("/data/subs/app/state.log", journal_with_failure)?
@@ -142,7 +143,7 @@ test "an older failure in the journal does not reset a newer attempt count" {
         assert b[0].attempt == 2
         assert sub.nack(b[0].tag, 1, .Retry, 0, "", 100)
         persist(mut state, mut sub)?
-        state.checkpoint(sub)?
+        state.checkpoint(sub.snapshot())?
         state.close()
         std.sys.Fs.write("/data/subs/app/state.log", journal_after_first)?
         let o2 = State.open("/data/subs/app")?
@@ -162,7 +163,7 @@ test "a damaged snapshot is refused" {
         let o = State.open("/data/subs/app")?
         let Opened { state, .. } = move o
         let sub = two_streams()
-        state.checkpoint(sub)?
+        state.checkpoint(sub.snapshot())?
         state.close()
         let raw = std.sys.Fs.read("/data/subs/app/state.snap")?
         raw[10] = raw[10] ^ 1
@@ -215,7 +216,7 @@ priv fn state_crash_run(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk
                 synced = sub.snapshot()
             },
             5 => {
-                st.checkpoint(sub)?
+                st.checkpoint(sub.snapshot())?
                 synced = sub.snapshot()
             },
             6 => {

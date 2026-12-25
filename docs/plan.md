@@ -87,7 +87,7 @@ data/
   topics/<topic>/<partition>/<base-offset>.log   records
   subs/<subscription>/state.snap                  last checkpoint of delivery state
   subs/<subscription>/state.log                   ack/nack/dead/lease records since the checkpoint
-  topology.toml                                   topics and subscriptions declared at run time
+  topology.json                                   topics and subscriptions declared at run time
 ```
 
 - Record: `len u32 | crc32c u32 | offset u64 | timestamp u64 | id [16] | key | headers | body` (layout in `broker/store/record.blood`). Segments roll at 64 MiB. Each file starts with a magic and a format version.
@@ -112,7 +112,7 @@ data/
 
 ### 3.6 Operability
 
-- One binary: `arteria serve --config arteria.toml`, `arteria ctl ...` (derived with `@derive(cli.Command)`).
+- One binary: `arteria serve [arteria.toml]` (or `$ARTERIA_CONFIG`), `arteria ctl ...` (derived with `@derive(cli.Command)`).
 - **Topology** is declared in two ways that merge: statically in `arteria.toml`, or by clients at startup with idempotent `DECLARE_TOPIC` / `DECLARE_SUBSCRIPTION` (replaces Wolverine `AutoProvision`). A declare that conflicts with the existing definition (different partition count, mode) fails instead of silently changing it.
 - **Admin HTTP** on its own port, bound to `127.0.0.1` by default (`pkg/http`): `/health`, `/ready` (disk watermark, recovery done), `/metrics` (Prometheus via `pkg/metrics`), `/api/topics`, `/api/subscriptions` (lag, in-flight, retrying, dead, consumers).
 - `ctl` covers: list topics and subscriptions, show lag, peek a topic or DLQ, redrive, purge, snapshot, rotate tokens.
@@ -188,7 +188,9 @@ arteria/
   docs/plan.md, docs/protocol.md
   wire/                          Blood package `arteria.wire`: frame codec shared by the broker and the Blood client
   broker/                        Blood package `arteria` (entry `arteria.main`)
-    config.blood                 settings (environment in phase 0, arteria.toml in phase 3)
+    config.blood                 arteria.toml and token permissions
+    topology.blood               topology.json: what clients declared
+    core.blood                   the broker without sockets: declares, publish, group commit, delivery, dead letters
     session.blood                one connection's protocol state, socket-free
     server.blood                 poll loop: accept, read, write, timers
     main.blood                   `arteria serve`, `arteria hash-token`
@@ -244,6 +246,22 @@ Checks:
 - Publish with group commit and confirms, deduplication window, declare and topology merge, subscribe with credit, ack/nack/extend, heartbeats, auth and ACLs, all limits, graceful shutdown, `arteria.toml`.
 - Tests: whole-broker scenarios on `SimNet` + `SimFs` (two consumers on one subscription each get a disjoint share and together get every message, while a second subscription gets all of them; slow consumer; consumer crash mid-batch; publisher retry after lost confirm; disk full).
 - Done when `arteria serve` runs from the container and passes a live smoke test.
+
+Status: done. `broker/core.blood` joins the store and the subscription state behind `Broker.handle` (one request) and `Broker.settle` (end of a poll batch); the server loop only moves bytes and calls them. Each batch: fsync the topics written, send the confirms, let subscriptions see the new records, deliver, write dead letters to `$dlq.<subscription>` (synced before the source offset is marked done), journal subscription changes (synced at most every 200 ms), and every 10 s delete segments every subscription is past or that are past `max_age`. Each subscription also gets a `$redrive.<subscription>` topic only it reads, for redrive in 6.6.
+
+- Config: `arteria serve [CONFIG]` reads `arteria.toml` (default path, or `$ARTERIA_CONFIG`); `deploy/arteria.toml` lists every key with its default. The `ARTERIA_ADDR`/`PORT`/`TOKENS` variables from phase 0 are gone.
+- Tokens: `[[token]]` with `publish` and `consume` glob lists and a `declare` flag for creating topics and subscriptions. Declares, publishes and subscribes outside them get `Denied`.
+- Deduplication: message ids per topic for `dedup_window_ms` (10 min) and at most `dedup_max` (100,000), in a `SecureMap` with a random key. It is in memory only, so a restart forgets it.
+- Backpressure: a connection with `max_inflight` unconfirmed messages is not read until its confirms go out.
+- Shutdown: SIGTERM or SIGINT settles the last batch, sends `CLOSE(ShuttingDown)`, syncs and closes every file, and exits 0 (checked by hand).
+- A broker failure that does not stop it (a journal write, a retention pass) is printed to stderr; structured logs come in 6.6.
+
+Not done, moved to later phases:
+- The `interval` sync policy: `sync` is `group` or `off` for now.
+- The free-disk watermark: Blood's `std` has no `statvfs` yet, so only `max_bytes` refuses with `Full`.
+- Whole-broker tests on `std.sim.SimNet`: `broker/core_tests.blood` drives `Broker` directly (10 scenarios: confirm then deliver then ack, fanout and competing consumers, deduplication, permissions, declare conflicts and bad names, retry then dead letter, `corr` 0 publishes, disconnect and redelivery, restart, configured topology), and the live tests cover the socket loop.
+
+Measured on the development machine (release build, btrfs on NVMe, one client on loopback, 1 KiB messages): publishing one message per `PUBLISH` with two in flight confirms about 1,000 messages/s, because each batch waits for its own fsync; batches of 100 confirm 20,000 messages in 261 ms (about 76,000/s). Many publishers share one fsync per poll batch, so the single-message rate grows with concurrency; the F# client should batch (6.5).
 
 ### 6.4 Blood client and `works.events`
 
