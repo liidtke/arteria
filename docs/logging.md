@@ -204,6 +204,7 @@ Environment variables override file values:
 
 | Environment variable | Effect |
 | --- | --- |
+| `ARTERIA_LOG_FORMAT`, `ARTERIA_LOG_LEVEL` | Override `format` and `level` |
 | `OTEL_SERVICE_NAME` | Overrides `service_name` |
 | `OTEL_RESOURCE_ATTRIBUTES` | Comma-separated `key=value`; recognized keys are `service.name` and `deployment.environment.name` |
 | `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` | Endpoint for logs, wins over the generic endpoint and `[log] otlp_endpoint` |

@@ -107,6 +107,73 @@ test "log settings are read, validated and overridden by OTEL environment variab
     assert o2.otlp_endpoint == "http://127.0.0.1:4320" && !o2.otlp_gzip
 }
 
+test "environment overrides apply after the config file" {
+    let env = EnvOverrides {
+        listen: .Some("0.0.0.0:7000"),
+        admin_listen: .Some("127.0.0.1:7001"),
+        data_dir: .Some("/var/lib/arteria"),
+        backup_dir: .Some("/backup"),
+        sync: .Some("group"),
+        sync_interval_ms: .Some("250"),
+        log_format: .Some("json"),
+        log_level: .Some("warn"),
+        token: .Some("client-secret"),
+        token_name: .Some("app"),
+        token_publish: .Some("A*, B"),
+        token_consume: .Some("sub-*"),
+        token_declare: .Some("false"),
+        admin_token: .Some("admin-secret"),
+    }
+    let cfg = Config.parse("")?
+    let applied: Result<(), ConfigError> = try Config.apply_env(mut cfg, env)
+    assert applied.is_ok()
+    assert cfg.addr == "0.0.0.0" && cfg.port == 7000
+    assert cfg.admin_addr == "127.0.0.1" && cfg.admin_port == 7001
+    assert cfg.data_dir == "/var/lib/arteria" && cfg.backup_dir == "/backup"
+    assert cfg.sync == .Group && cfg.sync_interval_ms == 250
+    assert cfg.log.format == "json" && cfg.log.level == "warn"
+    assert cfg.tokens.len() == 2
+    assert cfg.accepts("client-secret") == .Some(0)
+    assert cfg.accepts("admin-secret") == .Some(1)
+    let client = cfg.tokens[0]
+    assert client.name == "app" && client.publish == ["A*", "B"] && client.consume == ["sub-*"]
+    assert !client.declare && !client.admin
+    let admin = cfg.tokens[1]
+    assert admin.name == "admin" && admin.admin && admin.publish.is_empty() && admin.consume.is_empty()
+    // An empty token is ignored, and the client token defaults to full access.
+    let d = Config.parse("")?
+    assert try { Config.apply_env(mut d, EnvOverrides { token: .Some("t"), ..EnvOverrides {} })? } is .Ok(_)
+    assert d.tokens.len() == 1 && d.tokens[0].name == "client" && d.tokens[0].declare
+    assert d.tokens[0].publish == ["*"] && d.tokens[0].consume == ["*"]
+    let off = Config.parse("")?
+    assert try { Config.apply_env(mut off, EnvOverrides { admin_listen: .Some(""), ..EnvOverrides {} })? } is .Ok(_)
+    assert off.admin_addr == ""
+    let blank = Config.parse("")?
+    assert try { Config.apply_env(mut blank, EnvOverrides { token: .Some(" "), admin_token: .Some("") })? } is .Ok(_)
+    assert blank.tokens.is_empty()
+}
+
+priv fn env_refusal(env: EnvOverrides) -> str {
+    let base = Config {}
+    try {
+        Config.apply_env(mut base, env)?
+        ""
+    } catch {
+        ConfigError { text } => text,
+    }
+}
+
+test "bad environment overrides name their variable" {
+    assert env_refusal(EnvOverrides { listen: .Some("nope"), ..EnvOverrides {} }).contains("ARTERIA_LISTEN")
+    assert env_refusal(EnvOverrides { admin_listen: .Some("nope"), ..EnvOverrides {} }).contains("ARTERIA_ADMIN_LISTEN")
+    assert env_refusal(EnvOverrides { data_dir: .Some(""), ..EnvOverrides {} }).contains("ARTERIA_DATA_DIR")
+    assert env_refusal(EnvOverrides { sync: .Some("sometimes"), ..EnvOverrides {} }).contains("ARTERIA_SYNC")
+    assert env_refusal(EnvOverrides { sync_interval_ms: .Some("0"), ..EnvOverrides {} }).contains("ARTERIA_SYNC_INTERVAL_MS")
+    assert env_refusal(EnvOverrides { log_format: .Some("xml"), ..EnvOverrides {} }).contains("ARTERIA_LOG_FORMAT")
+    assert env_refusal(EnvOverrides { log_level: .Some("trace"), ..EnvOverrides {} }).contains("ARTERIA_LOG_LEVEL")
+    assert env_refusal(EnvOverrides { token: .Some("t"), token_declare: .Some("maybe"), ..EnvOverrides {} }).contains("ARTERIA_TOKEN_DECLARE")
+}
+
 test "globs match any run with a star" {
     assert glob("*", "anything")
     assert glob("works-*", "works-app")

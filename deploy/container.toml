@@ -1,12 +1,17 @@
-# Arteria configuration for the container image (deploy/Containerfile). Mount your own over
-# /etc/arteria/arteria.toml with real tokens; the token below is "secret".
+# Default configuration for the container image (Dockerfile). There are no tokens in the
+# image: provide them with ARTERIA_TOKEN / ARTERIA_ADMIN_TOKEN, or mount your own file over
+# /etc/arteria/arteria.toml. Environment variables override this file:
+#   ARTERIA_LISTEN, ARTERIA_ADMIN_LISTEN, ARTERIA_DATA_DIR, ARTERIA_BACKUP_DIR,
+#   ARTERIA_SYNC, ARTERIA_SYNC_INTERVAL_MS, ARTERIA_LOG_FORMAT, ARTERIA_LOG_LEVEL,
+#   ARTERIA_TOKEN, ARTERIA_TOKEN_NAME, ARTERIA_TOKEN_PUBLISH, ARTERIA_TOKEN_CONSUME,
+#   ARTERIA_TOKEN_DECLARE, ARTERIA_ADMIN_TOKEN, OTEL_* (see README.md).
 
 # IPv4 address and port to listen on. There is no TLS yet: keep it on localhost or a
 # private network (WireGuard, or a TLS terminator in front).
 listen = "0.0.0.0:5680"
 
 # Inside the container the admin API listens on all interfaces so a published port reaches it;
-# publish it on 127.0.0.1 only (see deploy/Containerfile).
+# publish it on 127.0.0.1 only (see Dockerfile).
 admin_listen = "0.0.0.0:5681"
 
 # Where topics, subscription state and topology.json live.
@@ -59,25 +64,10 @@ otlp_flush_ms = 1000
 otlp_queue = 2048
 otlp_shutdown_ms = 2000
 
-# One [[token]] per client. sha256 comes from `arteria hash-token <token>`.
-# publish and consume are lists of globs (`*` matches any run of characters).
-# declare lets the client create topics and subscriptions.
-[[token]]
-name = "works-app"
-sha256 = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"   # "secret": replace it
-publish = ["*"]
-consume = ["works-app"]
-declare = true
-
-# Admin API token for `arteria ctl` and `arteria tui` (the token below is "admin-secret":
-# replace it, and publish the admin port on localhost only).
-[[token]]
-name = "admin"
-sha256 = "16175223c8ddce5ace0493c948569c211b03c4c6bb3d3e484434999448cffe01"
-publish = []
-consume = []
-declare = false
-admin = true
+# No tokens are shipped in the image. For a quick start set ARTERIA_TOKEN (client token:
+# publish/consume "*" and declare, unless narrowed by ARTERIA_TOKEN_PUBLISH/CONSUME/DECLARE)
+# and/or ARTERIA_ADMIN_TOKEN (admin API). For per-token ACLs, mount an arteria.toml with
+# [[token]] entries; sha256 comes from `arteria hash-token <token>`.
 
 # Topics and subscriptions can be declared here or by clients at run time.
 # [[topic]]

@@ -19,8 +19,16 @@ priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.S
             return 2
         },
     }
+    let overridden: Result<(), ConfigError> = try Config.apply_env(mut cfg, EnvOverrides.from_env())
+    match overridden {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria: ${e.text}")
+            return 2
+        },
+    }
     if cfg.tokens.is_empty() {
-        std.sys.Stdio.eprintln("arteria: $path has no [[token]]; every client will be refused")
+        std.sys.Stdio.eprintln("arteria: $path has no [[token]] and ARTERIA_TOKEN/ARTERIA_ADMIN_TOKEN are unset; every client will be refused")
     }
     if cfg.clustered() {
         let .Some(secret) = cluster_token else {

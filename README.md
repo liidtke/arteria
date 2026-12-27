@@ -27,7 +27,8 @@ Arteria uses a fraction of RabbitMQ's CPU and memory on this traffic. With the d
 | `wire/` | Blood package `arteria.wire`: frame codec |
 | `broker/` | Blood package `arteria`: the broker binary |
 | `deploy/arteria.toml` | Example config with every key and its default |
-| `deploy/Containerfile`, `deploy/container.toml` | Container image and its config |
+| `Dockerfile`, `.dockerignore` | Source-built container image for Docker Hub and its build exclusions |
+| `deploy/Containerfile`, `deploy/container.toml` | Local host-built container image and its default config |
 | `client/dotnet/` | F# client `Arteria.Client`, Wolverine transport `Arteria.Wolverine`, and their tests |
 | `client/blood/` | Blood client `arteria.client` and its unit and live tests |
 | `testdata/frames/` | Golden frames every codec must match byte for byte |
@@ -97,16 +98,50 @@ Use it over SSH on the broker host (`ssh -t host arteria tui`), or from your wor
 ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=<admin token> ./arteria tui
 ```
 
-Container (the binary is built on the host; see the comments in `deploy/Containerfile` for the glibc it needs):
+### Container
+
+The root `Dockerfile` builds the binary and the image from source (Blood `0.0.23` by default; override with `--build-arg BLOOD_VERSION=...`) and runs it as the unprivileged `arteria` user with `/data` as a volume and a `/health` healthcheck on the admin port. The image ships no tokens. It can be built with `docker build -t arteria .` (or `podman build --format docker -t arteria .`, which keeps the healthcheck in the image) or pulled from Docker Hub as `liidtke/arteria` when published by the workflow in `.github/workflows/container.yml`.
+
+For local development there is also the host-built `deploy/Containerfile`: build the binary on the host first, then copy it into the image. It shares `deploy/container.toml` and the same `/data` volume, admin port and environment overrides.
 
 ```sh
 blood build arteria.main -o deploy/arteria
 podman build -t arteria -f deploy/Containerfile deploy
-podman run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 -v arteria-data:/data \
-  -v ./arteria.toml:/etc/arteria/arteria.toml:ro arteria
 ```
 
-The image's `container.toml` includes a sample admin token (`admin-secret`) so `arteria tui --admin 127.0.0.1:5681 --token admin-secret` works as soon as the admin port is published; replace it before exposing the port anywhere but localhost. The dashboard is client-side, so no SSH daemon or browser terminal is needed inside the container, and `ssh -t` to any host with the binary works the same way.
+```sh
+docker run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
+  -v arteria-data:/data \
+  -e ARTERIA_TOKEN=client-secret -e ARTERIA_ADMIN_TOKEN=admin-secret \
+  arteria
+```
+
+For per-token ACLs, mount a full config over the image's `/etc/arteria/arteria.toml` instead of setting `ARTERIA_TOKEN`/`ARTERIA_ADMIN_TOKEN`:
+
+```sh
+docker run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
+  -v arteria-data:/data -v ./arteria.toml:/etc/arteria/arteria.toml:ro \
+  arteria
+```
+
+Environment variables override the config file (`deploy/container.toml` in the image):
+
+| Variable | Meaning |
+| --- | --- |
+| `ARTERIA_CONFIG` | Config path (in the image `/etc/arteria/arteria.toml`) |
+| `ARTERIA_LISTEN` | Client `address:port` |
+| `ARTERIA_ADMIN_LISTEN` | Admin HTTP `address:port`; empty disables it |
+| `ARTERIA_DATA_DIR`, `ARTERIA_BACKUP_DIR` | Data and snapshot directories |
+| `ARTERIA_SYNC`, `ARTERIA_SYNC_INTERVAL_MS` | `interval`, `group` or `off`, and its interval |
+| `ARTERIA_LOG_FORMAT`, `ARTERIA_LOG_LEVEL` | `logfmt` or `json`; `debug`, `info`, `warn` or `error` |
+| `ARTERIA_TOKEN` | Adds a plain client token (ignored when empty); name defaults to `client`, publish/consume to `*`, `declare = true` |
+| `ARTERIA_TOKEN_NAME`, `ARTERIA_TOKEN_PUBLISH`, `ARTERIA_TOKEN_CONSUME`, `ARTERIA_TOKEN_DECLARE` | Name, comma-separated topic/subscription globs and `true`/`false` for `ARTERIA_TOKEN` |
+| `ARTERIA_ADMIN_TOKEN` | Adds a plain admin token named `admin` for `/api/*`, `arteria ctl` and `arteria tui` |
+| `ARTERIA_CLUSTER_TOKEN` | Plain peer token for `[cluster]` nodes |
+
+To publish the image, create `liidtke/arteria` on Docker Hub and set the repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`; `.github/workflows/container.yml` pushes `latest` from the default branch and version tags from `v*` tags.
+
+The admin port has no TLS; publish it on `127.0.0.1` only or keep it on a private network. `ARTERIA_ADMIN_TOKEN` is also what `arteria ctl` and `arteria tui` read as their client token, so `ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=admin-secret arteria tui` works against the example above. The dashboard is client-side, so no SSH daemon or browser terminal is needed inside the container, and `ssh -t` to any host with the binary works the same way. If the admin listener is disabled, disable the healthcheck with `--no-healthcheck`.
 
 ## Test
 

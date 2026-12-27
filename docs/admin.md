@@ -100,16 +100,16 @@ The console accepts the same commands as `arteria ctl`, without repeating `arter
 
 ### Container example
 
-`deploy/container.toml` ships a sample admin token (`admin-secret`) and publishes the admin port on localhost only in the `Containerfile` comment:
+Both the source-built root `Dockerfile` and the local host-built `deploy/Containerfile` ship no tokens. Set `ARTERIA_TOKEN` (client) and `ARTERIA_ADMIN_TOKEN` (admin API), or mount your own config over `/etc/arteria/arteria.toml`. The admin port has no TLS; publish it on localhost only:
 
 ```sh
-podman build -t arteria -f deploy/Containerfile deploy
-podman run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
-  -v arteria-data:/data arteria
+docker run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
+  -v arteria-data:/data \
+  -e ARTERIA_TOKEN=client-secret -e ARTERIA_ADMIN_TOKEN=admin-secret arteria
 ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=admin-secret ./arteria tui
 ```
 
-Replace the sample token with `arteria hash-token "$TOKEN"` before using the broker anywhere outside localhost. There is no TLS on the admin port yet; keep it on loopback, an SSH tunnel or a private network.
+For per-token ACLs, use `arteria hash-token "$TOKEN"` in an `arteria.toml` and run with `-v ./arteria.toml:/etc/arteria/arteria.toml:ro`; all `ARTERIA_*` overrides are listed in [`README.md`](../README.md#container). Keep the admin port on loopback, an SSH tunnel or a private network.
 
 ## Screenshots
 

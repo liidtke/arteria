@@ -1,4 +1,5 @@
 # Arteria broker configuration. Every key is optional; the values shown are the defaults.
+# `arteria serve` also accepts ARTERIA_* environment overrides (README.md, Container).
 
 # IPv4 address and port to listen on. There is no TLS yet: keep it on localhost or a
 # private network (WireGuard, or a TLS terminator in front).

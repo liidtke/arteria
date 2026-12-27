@@ -1,4 +1,5 @@
-# Arteria broker image. Build the binary on the host first, then the image:
+# Local Arteria broker image built from the host binary (see ../Dockerfile for the source-built
+# image used for Docker Hub). Build the binary on the host first, then the image:
 #
 #   blood build arteria.main -o deploy/arteria
 #   podman build -t arteria -f deploy/Containerfile deploy
@@ -6,13 +7,15 @@
 #     -v arteria-data:/data -v ./arteria.toml:/etc/arteria/arteria.toml:ro arteria
 #   ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=admin-secret ./arteria tui
 #
-# The admin port also serves `arteria ctl` and the terminal dashboard `arteria tui`; the image's
-# container.toml has a sample admin token, replace it before using on an untrusted network.
+# The admin port also serves `arteria ctl` and the terminal dashboard `arteria tui`. The image
+# ships no tokens: set ARTERIA_TOKEN / ARTERIA_ADMIN_TOKEN or mount an arteria.toml with [[token]]
+# entries over /etc/arteria/arteria.toml (all ARTERIA_* overrides are in ../README.md).
 #
 # The binary links the host's glibc dynamically; a build on openSUSE Tumbleweed needs glibc
 # 2.42 or newer (cfgetispeed/cfgetospeed), so the base image is Tumbleweed too. Use a base with a
 # glibc at least as new as the build host's.
 FROM registry.opensuse.org/opensuse/tumbleweed:latest
+LABEL org.opencontainers.image.licenses="MIT"
 
 RUN useradd --system --no-create-home --home-dir /data arteria \
   && mkdir -p /data /etc/arteria \

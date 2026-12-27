@@ -1,0 +1,12 @@
+.git
+.github
+.kiro
+bench
+client/dotnet
+docs
+testdata
+arteria
+deploy/arteria
+deploy/cluster-local.sh
+AGENTS.md
+README.md

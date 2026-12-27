@@ -206,7 +206,7 @@ arteria/
     Arteria.Client.Tests/
     Arteria.Wolverine/           optional, see 6.5
   testdata/frames/               golden frames for all clients
-  deploy/Containerfile, deploy/arteria.toml
+  Dockerfile, deploy/Containerfile, deploy/container.toml, deploy/arteria.toml
 ```
 
 ## 6. Phases
@@ -303,7 +303,7 @@ Works integration (works commit "Switch integration events from RabbitMQ to Arte
 
 ### 6.6 Operability and release
 
-- Admin HTTP, metrics, `ctl` (lag, peek, DLQ redrive and purge, snapshot), structured logs, `Containerfile`, example `arteria.toml`, README.
+- Admin HTTP, metrics, `ctl` (lag, peek, DLQ redrive and purge, snapshot), structured logs, `Dockerfile`, `deploy/Containerfile`, example `arteria.toml`, README.
 - Benchmarks for the targets in 3.8, kept as `blood bench` cases.
 - Done when Works runs a week on Arteria in development with no lost or stuck message, and `ctl` answers "what is stuck and why" without reading logs.
 
@@ -316,7 +316,7 @@ Status: done except benchmarks (written separately, `bench/`).
 - Snapshot: syncs every topic and journal, then copies `data_dir` to `backup_dir/arteria-<ms>` with each file fsynced. The loop does nothing else meanwhile, so the copy is consistent; a copy opens as a broker data directory.
 - `arteria ctl` (`broker/ctl.blood`): status table, topics, subscriptions, clients, logs, peek, dlq, redrive, purge, snapshot.
 - `arteria tui` (`broker/tui.blood`): full-screen terminal dashboard over the admin HTTP API, client-side like `ctl`, so it runs over SSH or against a published container admin port. Overview with published/delivered messages/s graphs, Topics and Queues tables with per-row sparklines and selected detail charts, Connected clients, Logs, and a virtual command line running `ctl` commands. It samples the admin API once per second, keeps 90 seconds of rate history, and renders headless-testable panels in `broker/tui_tests.blood`; key bindings, views, API fields and container usage are documented in `docs/admin.md`.
-- Container: `deploy/Containerfile` copies the host-built binary into an openSUSE Tumbleweed image (the binary needs glibc 2.42 for `cfgetispeed`), runs as a system user with `/data` as a volume and stops on SIGTERM. Built and run once: health answered and the broker stopped cleanly with `podman stop`.
+- Container: root `Dockerfile` builds the binary from source in an openSUSE Tumbleweed build stage and copies it into a minimal runtime stage (the binary needs glibc 2.42 for `cfgetispeed`); `deploy/Containerfile` keeps the local host-built flow (`blood build arteria.main -o deploy/arteria` first). Both run as a system user with `/data` as a volume and stop on SIGTERM; `deploy/container.toml` has no tokens and `ARTERIA_*` environment overrides configure it. Built and run once: health answered and the broker stopped cleanly with `podman stop`.
 - Tests: `broker/admin_tests.blood` (request parsing, open and protected routes, clients/logs endpoints and filters, peek/redrive/purge with the floor surviving a restart, snapshot that reopens as a broker, logfmt, ctl argument mapping) and `broker/tui_tests.blood` (arguments, rate sampling, console parsing, rendered views and graphs). Checked by hand against a running broker: `curl /metrics`, every `ctl` command, a refused token, and `arteria tui` driven in a pty (all tabs, console command execution, clean exit).
 
 ### Not in v1

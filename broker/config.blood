@@ -113,6 +113,28 @@ pub struct LogConfig {
     pub otlp_shutdown_ms: u64 = 2_000,
 }
 
+/// Environment overrides for `arteria serve` (`ARTERIA_*`). Unset fields keep the file value;
+/// `ARTERIA_TOKEN` and `ARTERIA_ADMIN_TOKEN` add tokens (empty tokens are ignored).
+@derive(Show)
+pub struct EnvOverrides {
+    pub listen: Option<str> = .None,
+    pub admin_listen: Option<str> = .None,
+    pub data_dir: Option<str> = .None,
+    pub backup_dir: Option<str> = .None,
+    pub sync: Option<str> = .None,
+    pub sync_interval_ms: Option<str> = .None,
+    pub log_format: Option<str> = .None,
+    pub log_level: Option<str> = .None,
+    /// Plain client token; `publish`/`consume` default to `*`, `declare` to true.
+    pub token: Option<str> = .None,
+    pub token_name: Option<str> = .None,
+    pub token_publish: Option<str> = .None,
+    pub token_consume: Option<str> = .None,
+    pub token_declare: Option<str> = .None,
+    /// Plain admin token; gives `/api/*` access only.
+    pub admin_token: Option<str> = .None,
+}
+
 /// `arteria.toml`: every key with its default (`deploy/arteria.toml` lists the same).
 @derive(Eq, Show)
 pub struct Config {
@@ -434,6 +456,124 @@ pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError
         std.Malformed { .. } => fail bad("$path is not UTF-8"),
     }
     Config.parse(text)?
+}
+
+/// Reads the `ARTERIA_*` environment overrides.
+pub fn EnvOverrides.from_env() -> EnvOverrides needs { std.sys.Env } {
+    EnvOverrides {
+        listen: std.sys.Env.var("ARTERIA_LISTEN"),
+        admin_listen: std.sys.Env.var("ARTERIA_ADMIN_LISTEN"),
+        data_dir: std.sys.Env.var("ARTERIA_DATA_DIR"),
+        backup_dir: std.sys.Env.var("ARTERIA_BACKUP_DIR"),
+        sync: std.sys.Env.var("ARTERIA_SYNC"),
+        sync_interval_ms: std.sys.Env.var("ARTERIA_SYNC_INTERVAL_MS"),
+        log_format: std.sys.Env.var("ARTERIA_LOG_FORMAT"),
+        log_level: std.sys.Env.var("ARTERIA_LOG_LEVEL"),
+        token: std.sys.Env.var("ARTERIA_TOKEN"),
+        token_name: std.sys.Env.var("ARTERIA_TOKEN_NAME"),
+        token_publish: std.sys.Env.var("ARTERIA_TOKEN_PUBLISH"),
+        token_consume: std.sys.Env.var("ARTERIA_TOKEN_CONSUME"),
+        token_declare: std.sys.Env.var("ARTERIA_TOKEN_DECLARE"),
+        admin_token: std.sys.Env.var("ARTERIA_ADMIN_TOKEN"),
+    }
+}
+
+priv fn env_u64(v: Option<str>, key: str, lo: u64, hi: u64) -> Option<u64> fails { ConfigError } {
+    let .Some(raw) = v else { return .None }
+    let n = std.num.parse_u64(raw.trim()) ?? fail bad("$key must be an integer")
+    if n < lo || n > hi { fail bad("$key must be $lo to $hi") }
+    .Some(n)
+}
+
+priv fn env_bool(v: Option<str>, key: str, fallback: bool) -> bool fails { ConfigError } {
+    let .Some(raw) = v else { return fallback }
+    let s = raw.trim()
+    if s == "true" || s == "1" || s == "yes" || s == "on" { true }
+    else if s == "false" || s == "0" || s == "no" || s == "off" { false }
+    else { fail bad("$key must be true or false") }
+}
+
+priv fn env_globs(v: Option<str>, fallback: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(raw) = v else {
+        out.push(fallback.clone())
+        return out
+    }
+    for part in raw.split(",") {
+        let p = part.trim()
+        if !p.is_empty() { out.push(p.clone()) }
+    }
+    out
+}
+
+/// Applies `ARTERIA_*` environment overrides on top of a parsed config.
+pub fn Config.apply_env(mut cfg: Config, env: EnvOverrides) fails { ConfigError } {
+    if env.listen is .Some(raw) {
+        let (addr, port) = address(raw.trim(), "ARTERIA_LISTEN")?
+        cfg.addr = addr
+        cfg.port = port
+    }
+    if env.admin_listen is .Some(raw) {
+        let s = raw.trim()
+        if s.is_empty() {
+            cfg.admin_addr = ""
+        } else {
+            let (addr, port) = address(s, "ARTERIA_ADMIN_LISTEN")?
+            cfg.admin_addr = addr
+            cfg.admin_port = port
+        }
+    }
+    if env.data_dir is .Some(raw) {
+        let s = raw.trim()
+        if s.is_empty() { fail bad("ARTERIA_DATA_DIR must not be empty") }
+        cfg.data_dir = s.clone()
+    }
+    if env.backup_dir is .Some(raw) { cfg.backup_dir = raw.trim().clone() }
+    if env.sync is .Some(raw) {
+        cfg.sync = match raw.trim() {
+            "group" => .Group,
+            "interval" => .Interval,
+            "off" => .Off,
+            _ => fail bad("ARTERIA_SYNC must be group, interval or off"),
+        }
+    }
+    let interval = env_u64(env.sync_interval_ms, "ARTERIA_SYNC_INTERVAL_MS", 1, 60_000)?
+    if interval is .Some(n) { cfg.sync_interval_ms = n }
+    if env.log_format is .Some(raw) {
+        let s = raw.trim()
+        if s != "logfmt" && s != "json" { fail bad("ARTERIA_LOG_FORMAT must be logfmt or json") }
+        cfg.log.format = s.clone()
+    }
+    if env.log_level is .Some(raw) {
+        let s = raw.trim()
+        if s != "debug" && s != "info" && s != "warn" && s != "error" { fail bad("ARTERIA_LOG_LEVEL must be debug, info, warn or error") }
+        cfg.log.level = s.clone()
+    }
+    if env.token is .Some(raw) && !raw.trim().is_empty() {
+        let plain = raw.trim().clone()
+        let name = if env.token_name is .Some(n) && !n.trim().is_empty() { n.trim().clone() } else { "client" }
+        let declare = env_bool(env.token_declare, "ARTERIA_TOKEN_DECLARE", true)?
+        cfg.tokens.push(Token {
+            name,
+            digest: token_digest(plain).to_vec(),
+            publish: env_globs(env.token_publish, "*"),
+            consume: env_globs(env.token_consume, "*"),
+            declare,
+            admin: false,
+            peer: false,
+        })
+    }
+    if env.admin_token is .Some(raw) && !raw.trim().is_empty() {
+        cfg.tokens.push(Token {
+            name: "admin",
+            digest: token_digest(raw.trim()).to_vec(),
+            publish: [],
+            consume: [],
+            declare: false,
+            admin: true,
+            peer: false,
+        })
+    }
 }
 
 // ---- access ----
