@@ -3,10 +3,12 @@
 /// gives it back.
 namespace arteria.fsio
 
+/// Opens `path` and returns its raw descriptor.
 pub fn open(path: str, how: std.sys.OpenHow) -> i32 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.os.into_raw(std.sys.Fs.open(path, how)?)
 }
 
+/// Closes a raw descriptor; a failed close is ignored.
 pub fn close(raw: i32) needs { std.sys.Fs } {
     let f = std.os.from_raw(raw)
     std.sys.Fs.close(move f) ?? ()
@@ -70,6 +72,7 @@ pub fn sync_all(raws: [i32]) -> Vec<Option<std.sys.IoError>> needs { std.sys.Fs,
     std.tasks.par_map(raws) { r => sync_quiet(r) }
 }
 
+/// Cuts the file to `len` bytes.
 pub fn truncate(raw: i32, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
     let f = std.os.from_raw(raw)
     let done: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(f, len)

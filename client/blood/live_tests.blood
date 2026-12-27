@@ -1,0 +1,350 @@
+/// Live tests against a running broker at `ARTERIA_TEST` (`127.0.0.1:5680`), using
+/// `ARTERIA_TEST_TOKEN` (default `secret`). The subscription names start with `live-` so the
+/// README's test config (`consume = ["works-app", "live-*"]`) allows them.
+namespace arteria.client
+
+priv fn test_target() -> Option<str> needs { std.sys.Env } {
+    std.sys.Env.var("ARTERIA_TEST")
+}
+
+priv fn test_token() -> str needs { std.sys.Env } {
+    std.sys.Env.var("ARTERIA_TEST_TOKEN") ?? "secret"
+}
+
+test "live: declare topic and subscription, publish and consume with ack" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+        }
+        let client = Client.new(cfg)
+        let expected = "hello from blood"
+        let id = arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 1 }
+        let ran: Result<(), Error> = try {
+            client.declare_topic("LiveBlood", 1)?
+            let topics: Vec<str> = ["LiveBlood"]
+            client.declare_subscription("live-blood", topics)?
+            let _ = client.publish(arteria.wire.Message {
+                topic: "LiveBlood",
+                id,
+                body: std.bytes.of_str(expected),
+            })?
+            client.subscribe("live-blood", 8)?
+            let found = loop (seen: u64 = 0) {
+                let next = client.next_delivery(.Some(1_000))?
+                let .Some(d) = next else { break false }
+                client.ack(d.tag)?
+                if d.id == id { break d.body == std.bytes.of_str(expected) }
+                if seen >= 1_000 { break false }
+                continue(seen + 1)
+            }
+            if !found { fail Error.Protocol("published message was not delivered") }
+        }
+        Client.close(move client)
+        match ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "live: publish_batch splits large batches into frames and consumes them" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+            max_batch: 4,
+        }
+        let client = Client.new(cfg)
+        let run = std.time.wall_ns().to_u64()
+        let ran: Result<(), Error> = try {
+            client.declare_topic("LiveBloodBatch", 1)?
+            let topics: Vec<str> = ["LiveBloodBatch"]
+            client.declare_subscription("live-blood-batch", topics)?
+            let messages: Vec<arteria.wire.Message> = []
+            for k in 1..21 {
+                messages.push(arteria.wire.Message {
+                    topic: "LiveBloodBatch",
+                    id: arteria.wire.Id { hi: run, lo: k },
+                    body: std.bytes.of_str("batch-$k"),
+                })
+            }
+            let outcomes = client.publish_batch(move messages)?
+            if outcomes.len() != 20 { fail Error.Protocol("expected 20 outcomes, got ${outcomes.len()}") }
+            for outcome in outcomes {
+                if outcome.code != 0 { fail Error.Protocol("batch message refused with code ${outcome.code}") }
+            }
+            client.subscribe("live-blood-batch", 8)?
+            let seen: Set<u64> = []
+            loop (steps: u64 = 0) {
+                if seen.len() == 20 || steps >= 1_000 { break }
+                let next = client.next_delivery(.Some(1_000))?
+                let .Some(d) = next else { break }
+                client.ack(d.tag)?
+                if d.id.hi == run {
+                    let _ = seen.insert(d.id.lo)
+                }
+                continue(steps + 1)
+            }
+            if seen.len() != 20 { fail Error.Protocol("got ${seen.len()} of 20 batch messages") }
+        }
+        Client.close(move client)
+        match ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "live: nack retries a delivery and the second attempt succeeds" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+        }
+        let client = Client.new(cfg)
+        let id = arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 9 }
+        let ran: Result<(), Error> = try {
+            client.declare_topic("LiveBloodRetry", 1)?
+            let topics: Vec<str> = ["LiveBloodRetry"]
+            let retry = arteria.wire.Retry {
+                max_attempts: 3,
+                backoff: .Fixed,
+                min_ms: 100,
+                max_ms: 100,
+                lease_ms: 1_000,
+            }
+            client.declare_subscription_with("live-blood-retry", topics, .Shared, retry)?
+            let _ = client.publish(arteria.wire.Message {
+                topic: "LiveBloodRetry",
+                id,
+                body: std.bytes.of_str("retry me"),
+            })?
+            client.subscribe("live-blood-retry", 4)?
+            let first = loop (steps: u64 = 0) {
+                let next = client.next_delivery(.Some(2_000))?
+                let .Some(d) = next else { fail Error.Protocol("no first delivery") }
+                if d.id == id { break d }
+                client.ack(d.tag)?
+                if steps >= 1_000 { fail Error.Protocol("first delivery not seen") }
+                continue(steps + 1)
+            }
+            client.nack(first.tag, false, "try again", 50)?
+            let second = loop (steps: u64 = 0) {
+                let next = client.next_delivery(.Some(2_000))?
+                let .Some(d) = next else { fail Error.Protocol("no retried delivery") }
+                if d.id == id { break d }
+                client.ack(d.tag)?
+                if steps >= 1_000 { fail Error.Protocol("retried delivery not seen") }
+                continue(steps + 1)
+            }
+            if second.attempt != 2 { fail Error.Protocol("expected attempt 2, got ${second.attempt}") }
+            client.ack(second.tag)?
+        }
+        Client.close(move client)
+        match ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "live: refused token fails Unauthorized" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: "definitely-not-the-token",
+        }
+        let client = Client.new(cfg)
+        let ran: Result<(), Error> = try client.ping()
+        Client.close(move client)
+        let refused = match ran {
+            .Err(Error.Broker(code, _)) => code == .Unauthorized,
+            .Ok(_) => false,
+            .Err(_) => false,
+        }
+        assert refused
+    }
+}
+
+test "live: node list moves past a refused node" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse("127.0.0.1:1")?, Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+        }
+        let client = Client.new(cfg)
+        let ran: Result<(), Error> = try client.ping()
+        Client.close(move client)
+        match ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "live: corr 0 broker errors are captured for take_error" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+        }
+        let client = Client.new(cfg)
+        let ran: Result<Option<arteria.wire.Error>, Error> = try {
+            client.ack(9_999_999)?
+            client.ping()?
+            client.ping()?
+            client.take_error()
+        }
+        Client.close(move client)
+        match ran {
+            .Ok(.Some(e)) => assert e.code == .UnknownTag,
+            .Ok(.None) => fail Error.Protocol("no corr 0 error was recorded"),
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "live: one publish fans out to two subscriptions" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+        }
+        let client = Client.new(cfg)
+        let id = arteria.wire.Id { hi: std.time.wall_ns().to_u64(), lo: 11 }
+        let ran: Result<(), Error> = try {
+            client.declare_topic("LiveBloodFanout", 1)?
+            let topics: Vec<str> = ["LiveBloodFanout"]
+            client.declare_subscription("live-blood-fanout-a", topics)?
+            client.declare_subscription("live-blood-fanout-b", topics)?
+            let _ = client.publish(arteria.wire.Message {
+                topic: "LiveBloodFanout",
+                id,
+                body: std.bytes.of_str("fan out"),
+            })?
+            client.subscribe("live-blood-fanout-a", 4)?
+            client.subscribe("live-blood-fanout-b", 4)?
+            let seen_a = false
+            let seen_b = false
+            loop (steps: u64 = 0) {
+                if seen_a && seen_b || steps >= 1_000 { break }
+                let next = client.next_delivery(.Some(1_000))?
+                let .Some(d) = next else { break }
+                client.ack(d.tag)?
+                if d.id == id {
+                    if d.subscription == "live-blood-fanout-a" { seen_a = true }
+                    if d.subscription == "live-blood-fanout-b" { seen_b = true }
+                }
+                continue(steps + 1)
+            }
+            if !(seen_a && seen_b) { fail Error.Protocol("fanout saw a=$seen_a b=$seen_b") }
+        }
+        Client.close(move client)
+        match ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
+
+test "live: credit bounds unacked deliveries and ack returns credit" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+        }
+        let client = Client.new(cfg)
+        let run = std.time.wall_ns().to_u64()
+        let ran: Result<(), Error> = try {
+            client.declare_topic("LiveBloodCredit", 1)?
+            let topics: Vec<str> = ["LiveBloodCredit"]
+            client.declare_subscription("live-blood-credit", topics)?
+            let messages: Vec<arteria.wire.Message> = [
+                arteria.wire.Message { topic: "LiveBloodCredit", id: arteria.wire.Id { hi: run, lo: 1 }, body: std.bytes.of_str("one") },
+                arteria.wire.Message { topic: "LiveBloodCredit", id: arteria.wire.Id { hi: run, lo: 2 }, body: std.bytes.of_str("two") },
+            ]
+            let outcomes = client.publish_batch(move messages)?
+            if outcomes.len() != 2 { fail Error.Protocol("expected 2 outcomes") }
+            client.subscribe("live-blood-credit", 1)?
+            let first = loop (steps: u64 = 0) {
+                let next = client.next_delivery(.Some(1_000))?
+                let .Some(d) = next else { fail Error.Protocol("no credit delivery") }
+                if d.id.hi == run { break d }
+                client.ack(d.tag)?
+                if steps >= 1_000 { fail Error.Protocol("own credit delivery not seen") }
+                continue(steps + 1)
+            }
+            if first.id.lo != 1 { fail Error.Protocol("expected first message, got ${first.id.lo}") }
+            let blocked = client.next_delivery(.Some(300))?
+            if blocked is .Some(d) {
+                client.ack(d.tag)?
+                fail Error.Protocol("credit 1 delivered unacked ${d.tag}")
+            }
+            client.ack(first.tag)?
+            let second = loop (steps: u64 = 0) {
+                let next = client.next_delivery(.Some(1_000))?
+                let .Some(d) = next else { fail Error.Protocol("no second delivery after ack") }
+                if d.id.hi == run { break d }
+                client.ack(d.tag)?
+                if steps >= 1_000 { fail Error.Protocol("second credit delivery not seen") }
+                continue(steps + 1)
+            }
+            if second.id.lo != 2 { fail Error.Protocol("expected second message, got ${second.id.lo}") }
+            client.ack(second.tag)?
+        }
+        Client.close(move client)
+        match ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}

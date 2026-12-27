@@ -13,17 +13,21 @@ type Kind =
   | Arteria
   /// sync = "interval" (the default): confirm once written, fsync every 100 ms, like RabbitMQ classic queues.
   | ArteriaInterval
+  /// Three nodes on this machine (docs/cluster.md) with sync = "interval", in one cgroup.
+  /// Clients spread over the nodes, so most publishes and deliveries take a forwarding hop.
+  | ArteriaCluster
   | RabbitClassic
 
-  member k.IsArteriaBroker = (k = Arteria || k = ArteriaInterval)
+  member k.IsArteriaBroker = (k <> RabbitClassic)
 
   /// The broker's `sync` setting.
-  member k.Sync = if k = ArteriaInterval then "interval" else "group"
+  member k.Sync = if k = Arteria then "group" else "interval"
 
   member k.Name =
     match k with
     | Arteria -> "arteria"
     | ArteriaInterval -> "arteria-interval"
+    | ArteriaCluster -> "arteria-cluster"
     | RabbitClassic -> "rabbitmq-classic"
 
 type Settings =
@@ -32,7 +36,9 @@ type Settings =
     /// Root of every data directory this run creates (on /home, never tmpfs).
     dataRoot: string
     /// bench/ in the repository, for rabbitmq/90-bench.conf.
-    benchDir: string }
+    benchDir: string
+    /// Where results go (default bench/results).
+    results: string }
 
 let ArteriaPort = 25680
 let RabbitPort = 25672
@@ -42,6 +48,16 @@ let RabbitVolume = "arteria-bench-rabbit-data"
 let Token = "secret"
 let TokenSha = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
 
+/// The cluster's nodes and their client ports; node a listens on ArteriaPort.
+let ClusterNodes = [ "a"; "b"; "c" ]
+let clusterPort (i: int) = ArteriaPort + i
+let ClusterToken = "bench-cluster"
+
+/// The client port for the `i`th client connection of a broker: on a cluster, one node after
+/// another.
+let clientPort (kind: Kind) (i: int) =
+  if kind = ArteriaCluster then clusterPort (i % ClusterNodes.Length) else ArteriaPort
+
 type Running =
   { kind: Kind
     /// cgroup v2 path (under /sys/fs/cgroup) that holds every broker process.
@@ -50,8 +66,9 @@ type Running =
     port: int
     /// Host path of the broker's data, for du.
     dataPath: string
-    /// Wall time from launch to the first accepted TCP connection.
+    /// Wall time from launch to the first accepted TCP connection (on a cluster, on every node).
     startupMs: float
+    /// The process systemd-run started: the broker, or on a cluster the shell around its nodes.
     proc: Process option }
 
 let private cgroupOf (pid: int) =
@@ -83,9 +100,114 @@ declare = true
 
   path
 
+let clusterDataDir (s: Settings) = Path.Combine(s.dataRoot, "arteria-cluster")
+
+let private sha256Hex (text: string) =
+  Convert.ToHexStringLower(Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes text))
+
+/// Node `i`'s config: the bench token, the peer token, the cluster list, no admin listener.
+let private writeClusterConfig (s: Settings) (i: int) =
+  let id = ClusterNodes[i]
+  let path = Path.Combine(s.dataRoot, $"arteria-cluster-{id}.toml")
+
+  let nodes =
+    ClusterNodes
+    |> List.mapi (fun k n -> $"[[cluster.nodes]]\nid = \"{n}\"\naddr = \"127.0.0.1:{clusterPort k}\"\n")
+    |> String.concat "\n"
+
+  File.WriteAllText(
+    path,
+    $"""# Written by bench/: node {id} of a three-node cluster.
+listen = "127.0.0.1:{clusterPort i}"
+admin_listen = ""
+data_dir = "{Path.Combine(clusterDataDir s, id)}"
+sync = "interval"
+
+[[token]]
+name = "bench"
+sha256 = "{TokenSha}"
+publish = ["*"]
+consume = ["*"]
+declare = true
+
+[[token]]
+name = "cluster"
+sha256 = "{sha256Hex ClusterToken}"
+peer = true
+
+[cluster]
+node = "{id}"
+
+{nodes}"""
+  )
+
+  path
+
+/// The broker processes in `cgroup`.
+let private brokerPids (cgroup: string) =
+  File.ReadAllLines($"/sys/fs/cgroup{cgroup}/cgroup.procs")
+  |> Array.map int
+  |> Array.filter (fun pid ->
+    try
+      File.ReadAllText($"/proc/{pid}/comm").Trim() = "arteria"
+    with _ ->
+      false)
+
+/// Starts the three nodes in one systemd scope, so the sampler sees all of them, and waits until
+/// every node accepts connections and its peer links had time to come up.
+let private startCluster (s: Settings) =
+  task {
+    let dataDir = clusterDataDir s
+    Directory.CreateDirectory dataDir |> ignore
+    let configs = [ for i in 0 .. ClusterNodes.Length - 1 -> writeClusterConfig s i ]
+    let unit = $"arteria-bench-{unixMs ()}"
+
+    let nodes =
+      configs
+      |> List.mapi (fun i c ->
+        let logPath = Path.Combine(s.dataRoot, "arteria-cluster-" + ClusterNodes[i] + ".log")
+        $"'{s.binary}' serve '{c}' >>'{logPath}' 2>&1 &")
+      |> String.concat " "
+
+    let psi =
+      ProcessStartInfo(
+        "/bin/sh",
+        [ "-c"
+          $"export ARTERIA_CLUSTER_TOKEN='{ClusterToken}'; exec systemd-run --user --scope --quiet --unit={unit} -- /bin/sh -c \"{nodes} wait\"" ]
+      )
+
+    let t0 = Stopwatch.GetTimestamp()
+    let p = Process.Start psi
+    let mutable ms = 0.0
+
+    for i in 0 .. ClusterNodes.Length - 1 do
+      let! m = waitForPort (clusterPort i) t0 (TimeSpan.FromSeconds 30.0)
+      ms <- m
+
+    let cgroup = cgroupOf p.Id
+    let pids = brokerPids cgroup
+
+    if pids.Length <> ClusterNodes.Length then
+      failwithf "expected %d arteria processes in %s, found %d" ClusterNodes.Length cgroup pids.Length
+
+    // Links connect with a backoff from 100 ms; give them time so the first scenario does not
+    // measure fallbacks.
+    do! Task.Delay 1000
+
+    return
+      { kind = ArteriaCluster
+        cgroup = cgroup
+        pid = p.Id
+        port = ArteriaPort
+        dataPath = dataDir
+        startupMs = ms
+        proc = Some p }
+  }
+
 /// Starts the broker in its own systemd scope, so it has a cgroup like the container does.
 /// systemd-run --scope execs the command in place: the pid is the broker's.
-let startArteria (s: Settings) (kind: Kind) =
+let private startSingle (s: Settings) (kind: Kind) =
+
   task {
     let dataDir = arteriaDataDir s
     Directory.CreateDirectory dataDir |> ignore
@@ -118,11 +240,19 @@ let startArteria (s: Settings) (kind: Kind) =
         proc = Some p }
   }
 
-/// SIGTERM and wait; returns the milliseconds the broker took to exit.
+/// Starts the broker, or every node of the cluster.
+let startArteria (s: Settings) (kind: Kind) =
+  if kind = ArteriaCluster then startCluster s else startSingle s kind
+
+/// SIGTERM and wait; returns the milliseconds the broker (every node of a cluster) took to exit.
 let stopArteria (r: Running) =
   task {
     let t0 = Stopwatch.GetTimestamp()
-    kill (r.pid, SIGTERM) |> ignore
+    let pids = if r.kind = ArteriaCluster then brokerPids r.cgroup else [| r.pid |]
+
+    for pid in pids do
+      kill (pid, SIGTERM) |> ignore
+
     do! r.proc.Value.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 60.0)
     return elapsedMs t0
   }

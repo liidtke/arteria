@@ -1,0 +1,86 @@
+/// The admin HTTP API from the client side, shared by `arteria ctl` and `arteria tui`: one
+/// request per connection, its status checked and its JSON decoded with one error type, and
+/// the text formatting both print.
+namespace arteria.cli
+
+/// Why `ctl` or `tui` could not do what was asked, as the text to show.
+@derive(Eq, Show)
+pub struct CliError {
+    pub text: str,
+}
+
+/// A `CliError` with `text`.
+priv fn cli_err(text: str) -> CliError {
+    CliError { text: text.clone() }
+}
+
+/// Where and how to reach the admin server.
+@derive(Eq, Show)
+pub struct AdminAuth {
+    pub admin: str,
+    pub token: str,
+}
+
+/// Status code and body of one HTTP exchange with the admin server.
+priv fn admin_exchange(a: AdminAuth, method: str, target: str) -> (u16, str) needs { std.sys.Net } fails { CliError } {
+    let admin = a.admin
+    let addr = std.sys.SocketAddr.parse(admin) ?? fail cli_err("--admin must be IP:PORT, not $admin")
+    let fd = try { std.sys.Net.connect(addr, .None)? } catch { e => fail cli_err("cannot reach the admin server at $admin: ${std.text.show(e.kind)}") }
+    defer std.sys.Net.close_quiet(move fd)
+    let auth = if a.token.is_empty() { "" } else { "Authorization: Bearer ${a.token}\r\n" }
+    let req = "$method $target HTTP/1.1\r\nHost: $admin\r\n${auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    let got = std.bytes.Bytes.new()
+    let read: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(fd, std.bytes.of_str(req))?
+        loop {
+            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
+            continue
+        }
+    }
+    if read is .Err(e) { fail cli_err("admin request failed: ${std.text.show(e.kind)}") }
+    let text = std.text.from_utf8_lossy(got)
+    let head_end = (try text.find("\r\n\r\n")).ok() ?? fail cli_err("the admin server sent no HTTP response")
+    let status_line = text[0..head_end].clone().split("\r\n")[0].clone()
+    let parts = status_line.split(" ")
+    let status = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0
+    (status.to_u16(), text[head_end + 4..].clone())
+}
+
+/// `body` when `status` is 200; otherwise the server's answer as the error.
+priv fn expect_ok(status: u16, body: str) -> str fails { CliError } {
+    if status != 200 { fail cli_err("admin server answered $status: ${body.trim()}") }
+    body.clone()
+}
+
+/// The body of `method target`, which the server must answer with 200.
+pub fn admin_ok(a: AdminAuth, method: str, target: str) -> str needs { std.sys.Net } fails { CliError } {
+    let (status, body) = admin_exchange(a, method, target)?
+    expect_ok(status, body)?
+}
+
+/// `body` decoded as `T`.
+pub fn decode_json<T: std.Json>(body: str) -> T fails { CliError } {
+    try { std.json.decode<T>(body)? } catch { std.json.Bad { .. } => fail cli_err("unexpected answer from the admin server") }
+}
+
+// ---- formatting ----
+
+/// `s` padded with spaces to `width` columns.
+priv fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    if s.len() < width { out.push(std.text.repeat(" ", width - s.len())) }
+    out
+}
+
+/// `ms` as a short duration: `45s`, `3m12s`, `2h05m`, `3d04h`.
+pub fn duration(ms: u64) -> str {
+    let s = ms / 1000
+    if s < 60 { return "${s}s" }
+    if s < 3600 { return "${s / 60}m${two(s % 60)}s" }
+    if s < 86_400 { return "${s / 3600}h${two(s / 60 % 60)}m" }
+    "${s / 86_400}d${two(s / 3600 % 24)}h"
+}
+
+priv fn two(n: u64) -> str {
+    if n < 10 { "0$n" } else { "$n" }
+}

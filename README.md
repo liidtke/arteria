@@ -2,7 +2,7 @@
 
 A small self-hosted message broker: one binary, at-least-once delivery, retries and dead letters, fanout to subscriptions and competing consumers inside each. Design: `docs/plan.md`. Wire protocol: `docs/protocol.md`.
 
-Status: phases 0 to 3 and most of 5. The broker runs: declare topics and subscriptions, publish with confirms (after the write by default, after fsync with `sync = "group"`), consume with credit, ack, nack with retry and dead letters, ordered and shared subscriptions, token permissions and clean shutdown. The F# client and a Wolverine transport work against it (`client/dotnet/README.md`). Operations: structured logs, Prometheus metrics, an admin API with `arteria ctl` (status, clients, logs, peek, dead letter redrive and purge, snapshots), a terminal dashboard `arteria tui` and a container image. Works (`~/Projects/works`) uses it for its integration events. Not done: the Blood client (phase 4).
+Status: phases 0 to 3 and most of 5. The broker runs: declare topics and subscriptions, publish with confirms (after the write by default, after fsync with `sync = "group"`), consume with credit, ack, nack with retry and dead letters, ordered and shared subscriptions, token permissions and clean shutdown. The F# client and a Wolverine transport work against it (`client/dotnet/README.md`). The Blood client (`client/blood/README.md`) has connection, declares, confirmed publish (single or pipelined split batches), consume with credit, ack/nack/extend and reconnect with backoff across a node list. Operations: structured logs, Prometheus metrics, an admin API with `arteria ctl` (status, clients, logs, peek, dead letter redrive and purge, snapshots), a terminal dashboard `arteria tui` and a container image. Works (`~/Projects/works`) uses the F# client for its integration events. Not done: collecting concurrent Blood publishes into shared frames and the `works.events` integration (phase 4).
 
 ## Benchmark
 
@@ -29,6 +29,7 @@ Arteria uses a fraction of RabbitMQ's CPU and memory on this traffic. With the d
 | `deploy/arteria.toml` | Example config with every key and its default |
 | `deploy/Containerfile`, `deploy/container.toml` | Container image and its config |
 | `client/dotnet/` | F# client `Arteria.Client`, Wolverine transport `Arteria.Wolverine`, and their tests |
+| `client/blood/` | Blood client `arteria.client` and its unit and live tests |
 | `testdata/frames/` | Golden frames every codec must match byte for byte |
 
 ## Run
@@ -67,11 +68,11 @@ peer = true
 ARTERIA_CLUSTER_TOKEN=... ./arteria serve a.toml
 ```
 
-Peer links run on the client port without TLS: keep the nodes on a private network or WireGuard. Clients connect to any node. `deploy/cluster-local.sh` starts three nodes on this machine for development; `arteria ctl cluster` and the `arteria_cluster_*` metrics show each node's view of the others.
+Peer links run on the client port without TLS: keep the nodes on a private network or WireGuard. Clients connect to any node. `deploy/cluster-local.sh` starts three nodes on this machine for development; `arteria ctl cluster` and the `arteria_cluster_*` metrics show each node's view of the others. With every node's admin address (`--admin a:5681,b:5681,c:5681` or `ARTERIA_ADMIN`), `arteria ctl` runs each command on every node and merges the answers ([`docs/admin.md`](docs/admin.md#arteria-ctl)).
 
 ## Operate
 
-The broker logs one logfmt line per event on stderr (`ts=... level=info msg="client connected" conn=1 name=works-app`): connections, refused clients, declares, dead letters, retention, snapshots and failures it survives.
+The broker logs one logfmt line per event on stderr (`ts=... level=info msg="client connected" arteria.conn.id=1 arteria.client.name=works-app arteria.token.name=app`): connections, refused clients, declares, dead letters, retention, snapshots and failures it survives. Each event name and canonical `arteria.*` attribute key is stable for JSON and OpenTelemetry export (`docs/otel-logging-plan.md`). Set `[log] format = "json"` for one OTel-shaped JSON object per line, and `level = "debug" | "info" | "warn" | "error"` to filter both output and `/api/logs` history; `otel` resource fields can be overridden with `OTEL_SERVICE_NAME` and `OTEL_RESOURCE_ATTRIBUTES`. Set `[log] otlp_endpoint = "http://127.0.0.1:4318"` (or `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` / `OTEL_EXPORTER_OTLP_ENDPOINT`, with `OTEL_EXPORTER_OTLP_HEADERS` and `OTEL_EXPORTER_OTLP_COMPRESSION=gzip`) to export logs as OTLP/HTTP JSON to a local OpenTelemetry Collector, Datadog Agent or Elastic Agent; export runs on a bounded background queue with `arteria_log_export_*` metrics and never blocks the broker loop. Only cleartext `http://` with an IP or `localhost` is accepted, so route SaaS intakes through a local collector/agent. Full format, event catalog, config reference and Datadog/Elastic collector recipes are in [`docs/logging.md`](docs/logging.md).
 
 The admin HTTP server (`admin_listen`, default `127.0.0.1:5681`) serves `/health`, `/ready` and `/metrics` (Prometheus text) to anyone, and `/api/*` (including `/api/clients` and `/api/logs`) to tokens with `admin = true`. Full API, key bindings and container usage are in [`docs/admin.md`](docs/admin.md). `arteria ctl` uses it:
 
@@ -79,8 +80,8 @@ The admin HTTP server (`admin_listen`, default `127.0.0.1:5681`) serves `/health
 export ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=<admin token>
 arteria ctl status                          # topics; subscriptions with lag, in flight, retrying, consumers, dead letters
 arteria ctl clients                         # open client sessions and what they consume
-arteria ctl cluster                         # cluster nodes, link state, forwarded messages and fallbacks
-arteria ctl logs --count 100 --level warn   # recent structured log entries (or --grep TEXT)
+arteria ctl cluster                         # cluster nodes, link state, forwarded messages, forward time, fallbacks
+arteria ctl logs --count 100 --level warn   # recent structured log entries (or --grep TEXT, --event EVENT, --trace TRACE_ID)
 arteria ctl peek PaymentConfirmed --count 5
 arteria ctl dlq works-accounting            # pending dead letters with x-reason, x-attempts, x-topic
 arteria ctl redrive works-accounting        # back to that subscription only (or --offset N for one)
@@ -110,7 +111,7 @@ The image's `container.toml` includes a sample admin token (`admin-secret`) so `
 ## Test
 
 ```sh
-blood test                                   # wire and broker
+blood test                                   # wire, broker and Blood client
 cd client/dotnet && dotnet test              # F# client
 ```
 

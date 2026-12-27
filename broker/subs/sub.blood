@@ -88,6 +88,7 @@ pub struct FailState {
     pub dead: bool,
 }
 
+/// One subscription's delivery state: streams, consumers, leases and retries.
 pub struct Sub {
     pub name: str,
     pub mode: arteria.wire.Mode,
@@ -111,6 +112,7 @@ pub fn Sub.new(name: str, mode: arteria.wire.Mode, policy: Policy, streams: [(st
     Sub { name: name.clone(), mode, policy, streams: ss, consumers: Map.new(), leases: Map.new(), rr: 0, dead: [], changes: [] }
 }
 
+/// How many streams (topic partitions) the subscription reads.
 pub fn Sub.stream_count(sub: Sub) -> u64 {
     sub.streams.len()
 }
@@ -123,10 +125,12 @@ pub fn Sub.stream_of(sub: Sub, topic: str, partition: u16) -> Option<u64> {
     .None
 }
 
+/// The topic of stream `stream`.
 pub fn Sub.topic(sub: Sub, stream: u64) -> str {
     sub.streams[stream].topic.clone()
 }
 
+/// The partition of stream `stream`.
 pub fn Sub.partition(sub: Sub, stream: u64) -> u16 {
     sub.streams[stream].partition
 }
@@ -142,6 +146,7 @@ pub fn Sub.lag(sub: Sub, stream: u64) -> u64 {
     s.end - s.floor - s.done.len()
 }
 
+/// Deliveries leased to consumers now.
 pub fn Sub.in_flight(sub: Sub) -> u64 {
     sub.leases.len()
 }
@@ -154,6 +159,7 @@ pub fn Sub.retrying(sub: Sub) -> u64 {
     }
 }
 
+/// Consumers attached now.
 pub fn Sub.consumer_count(sub: Sub) -> u64 {
     sub.consumers.len()
 }
@@ -166,6 +172,11 @@ pub fn Sub.has_consumer(sub: Sub, consumer: u64) -> bool {
 /// Every attached consumer, in attach order.
 pub fn Sub.consumer_ids(sub: Sub) -> Vec<u64> {
     sub.consumers.keys_view().to_vec()
+}
+
+/// Every attached consumer, in attach order, without copying the list.
+pub fn Sub.consumer_ids_view(sub: Sub) -> [u64] {
+    sub.consumers.keys_view()
 }
 
 /// The consumer holding `tag`, while it is in flight.
@@ -238,10 +249,12 @@ pub fn Sub.restore(mut sub: Sub, stream: u64, floor: u64, done: [u64], failed: [
 
 // ---- consumers ----
 
+/// Adds `consumer` with `credit`.
 pub fn Sub.attach(mut sub: Sub, consumer: u64, credit: u32) {
     sub.consumers.insert(consumer, Consumer { credit, held: 0 })
 }
 
+/// Changes an attached consumer's credit; `false` when it is not attached.
 pub fn Sub.set_credit(mut sub: Sub, consumer: u64, credit: u32) -> bool {
     let .Some(c) = sub.consumers.lookup(consumer) else { return false }
     sub.consumers.insert(consumer, Consumer { credit, held: c.held })
@@ -258,7 +271,7 @@ pub fn Sub.detach(mut sub: Sub, consumer: u64, now_ms: u64) {
     for t in tags {
         let .Some(l) = sub.leases.remove(t) else { continue }
         let _ = sub.streams[l.stream].inflight.remove(l.offset)
-        record_failure(mut sub, l.stream, l.offset, now_ms, false, 0, "consumer disconnected")
+        record_failure(mut sub, l.stream, l.offset, now_ms, .Later(.None), "consumer disconnected")
     }
 }
 
@@ -271,17 +284,33 @@ priv fn mark_done(mut sub: Sub, stream: u64, offset: u64) {
     sub.changes.push(.Done { stream, offset })
 }
 
+/// What a failed delivery asks for.
+@derive(Copy, Eq, Show)
+priv enum NextTry {
+    /// Another attempt after this many ms, or `.None` for the policy's backoff.
+    Later(Option<u64>)
+    /// The dead letter topic now.
+    Dead
+}
+
+/// A nack's action and delay as a `NextTry`: on the wire a delay of `0` means the backoff.
+priv fn retry_of(action: arteria.wire.Action, delay_ms: u32) -> NextTry {
+    if action == .Dead { return .Dead }
+    .Later(if delay_ms > 0 { .Some(delay_ms.to_u64()) } else { .None })
+}
+
 /// Records one failed delivery of `offset`: a retry later, or the dead letter topic once the
-/// attempts run out or `dead` asks for it.
-priv fn record_failure(mut sub: Sub, stream: u64, offset: u64, now_ms: u64, dead: bool, delay_ms: u32, reason: str) {
+/// attempts run out or `then` asks for it.
+priv fn record_failure(mut sub: Sub, stream: u64, offset: u64, now_ms: u64, then: NextTry, reason: str) {
     let failures = (sub.streams[stream].failures.lookup(offset) ?? 0) + 1
     sub.streams[stream].failures.insert(offset, failures)
-    if dead || failures >= sub.policy.max_attempts {
+    if then == .Dead || failures >= sub.policy.max_attempts {
         let _ = sub.streams[stream].dying.insert(offset)
         sub.dead.push(Dead { stream, topic: sub.streams[stream].topic.clone(), partition: sub.streams[stream].partition, offset, attempts: failures, reason: reason.clone() })
         sub.changes.push(.Failed { stream, offset, attempts: failures, due_ms: 0, dead: true })
     } else {
-        let wait = if delay_ms > 0 { delay_ms.to_u64() } else { sub.policy.delay_ms(failures, offset ^ (stream << 48)) }
+        let asked: Option<u64> = if then is .Later(d) { d } else { .None }
+        let wait = asked ?? sub.policy.delay_ms(failures, offset ^ (stream << 48))
         let due = now_ms + wait
         sub.streams[stream].waiting.insert(offset, due)
         sub.changes.push(.Failed { stream, offset, attempts: failures, due_ms: due, dead: false })
@@ -310,7 +339,7 @@ pub fn Sub.ack(mut sub: Sub, tag: u64, consumer: u64) -> bool {
 /// `.Dead`, dead-letter it now.
 pub fn Sub.nack(mut sub: Sub, tag: u64, consumer: u64, action: arteria.wire.Action, delay_ms: u32, reason: str, now_ms: u64) -> bool {
     let .Some(l) = take_lease(mut sub, tag, consumer) else { return false }
-    record_failure(mut sub, l.stream, l.offset, now_ms, action == .Dead, delay_ms, reason)
+    record_failure(mut sub, l.stream, l.offset, now_ms, retry_of(action, delay_ms), reason)
     true
 }
 
@@ -333,7 +362,7 @@ pub fn Sub.tick(mut sub: Sub, now_ms: u64) {
     for t in expired {
         let .Some(l) = sub.leases.lookup(t) else { continue }
         let _ = take_lease(mut sub, t, l.consumer)
-        record_failure(mut sub, l.stream, l.offset, now_ms, false, 0, "lease expired")
+        record_failure(mut sub, l.stream, l.offset, now_ms, .Later(.None), "lease expired")
     }
 }
 
@@ -355,6 +384,16 @@ pub fn Sub.dead_written(mut sub: Sub, stream: u64, offset: u64) {
 /// Changes since the last call, in order, for `state.blood` to persist.
 pub fn Sub.take_changes(mut sub: Sub) -> Vec<Change> {
     std.mem.take(mut sub.changes)
+}
+
+/// Puts back changes taken with `take_changes` that could not be persisted, ahead of any taken
+/// since, so the next `take_changes` returns them again in order.
+pub fn Sub.untake_changes(mut sub: Sub, move changes: Vec<Change>) {
+    let later = std.mem.take(mut sub.changes)
+    sub.changes = changes
+    for c in move later {
+        sub.changes.push(c)
+    }
 }
 
 // ---- delivery ----
@@ -462,11 +501,11 @@ pub fn Sub.starved(sub: Sub, consumer: u64) -> bool {
 /// broker shares across subscriptions so a connection never sees one twice.
 pub fn Sub.pump(mut sub: Sub, now_ms: u64, mut next_tag: u64) -> Vec<Assign> {
     let out: Vec<Assign> = []
+    let ids = sorted_consumers(sub)
+    if ids.is_empty() || sub.streams.is_empty() { return out }
     for s in mut sub.streams {
         promote(mut s, now_ms)
     }
-    let ids = sorted_consumers(sub)
-    if ids.is_empty() || sub.streams.is_empty() { return out }
     match sub.mode {
         .Ordered => {
             for i in 0..sub.streams.len() {
@@ -535,7 +574,7 @@ pub fn Sub.snapshot(sub: Sub) -> Vec<StreamState> {
     out
 }
 
-// ---- self-check ----
+// ---- test hooks ----
 
 /// What breaks the delivery invariants, or `""` when nothing does. Tests run it after every step.
 priv fn audit(sub: Sub) -> str {

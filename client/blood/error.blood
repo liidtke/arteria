@@ -1,0 +1,16 @@
+/// Errors returned by the Arteria Blood client.
+namespace arteria.client
+
+@derive(Eq, Show)
+pub enum Error {
+    /// Bad client configuration, such as a malformed `host:port`.
+    Config(str)
+    /// The socket or poller failed; the connection is closed.
+    Io(str)
+    /// The broker closed the connection with `CLOSE`.
+    Closed(u16, str)
+    /// The broker answered a request with `ERROR`.
+    Broker(arteria.wire.Code, str)
+    /// A frame could not be encoded or decoded, or the broker sent an unexpected frame.
+    Protocol(str)
+}

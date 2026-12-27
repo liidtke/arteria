@@ -2,6 +2,7 @@
 /// default resolved, so a restart reopens exactly what clients declared.
 namespace arteria
 
+/// A topic with every default resolved, as `topology.json` keeps it.
 @derive(std.Json, Eq, Show)
 pub struct TopicSpec {
     pub name: str,
@@ -10,6 +11,7 @@ pub struct TopicSpec {
     pub max_age_ms: u64,
 }
 
+/// A subscription with every default resolved, as `topology.json` keeps it.
 @derive(std.Json, Eq, Show)
 pub struct SubSpec {
     pub name: str,
@@ -24,6 +26,7 @@ pub struct SubSpec {
     pub lease_ms: u32,
 }
 
+/// What `topology.json` holds: every declared topic and subscription.
 @derive(std.Json, Eq, Show)
 pub struct Topology {
     pub version: u16 = 1,
@@ -31,6 +34,17 @@ pub struct Topology {
     pub subscriptions: Vec<SubSpec> = [],
 }
 
+/// The mode `name` stands for (`mode_name`'s inverse), `.None` for anything else.
+pub fn mode_of_name(name: str) -> Option<arteria.wire.Mode> {
+    if name == "shared" { .Some(.Shared) } else if name == "ordered" { .Some(.Ordered) } else { .None }
+}
+
+/// The backoff `name` stands for (`backoff_name`'s inverse), `.None` for anything else.
+pub fn backoff_of_name(name: str) -> Option<arteria.wire.Backoff> {
+    if name == "exponential" { .Some(.Exponential) } else if name == "fixed" { .Some(.Fixed) } else { .None }
+}
+
+/// The name `topology.json` and the config use for `m`.
 pub fn mode_name(m: arteria.wire.Mode) -> str {
     match m {
         .Shared => "shared",
@@ -38,6 +52,33 @@ pub fn mode_name(m: arteria.wire.Mode) -> str {
     }
 }
 
+// ---- broker topics ----
+//
+// Topics the broker makes for itself start with `$`, which client names cannot (`is_name`):
+// each subscription's dead letters and the redrive topic only it reads.
+
+/// Whether `name` is a topic the broker made, not a client.
+pub fn is_internal_topic(name: str) -> bool {
+    name.starts_with("$$")
+}
+
+/// The dead letter topic of subscription `sub`.
+pub fn dlq_name(sub: str) -> str {
+    "$$dlq.$sub"
+}
+
+/// The topic redriven dead letters of `sub` go to; only `sub` reads it.
+pub fn redrive_name(sub: str) -> str {
+    "$$redrive.$sub"
+}
+
+/// The subscription whose dead letter topic `topic` is.
+pub fn dlq_subscription(topic: str) -> Option<str> {
+    let prefix = dlq_name("")
+    if topic.starts_with(prefix) && topic.len() > prefix.len() { .Some(topic[prefix.len()..].clone()) } else { .None }
+}
+
+/// The name `topology.json` and the config use for `b`.
 pub fn backoff_name(b: arteria.wire.Backoff) -> str {
     match b {
         .Exponential => "exponential",
@@ -45,20 +86,34 @@ pub fn backoff_name(b: arteria.wire.Backoff) -> str {
     }
 }
 
+/// The spec's mode. `Topology.load` refuses specs whose mode or backoff it does not know, so
+/// the fallbacks here only cover specs built by hand.
 pub fn SubSpec.mode_of(s: SubSpec) -> arteria.wire.Mode {
-    if s.mode == "ordered" { .Ordered } else { .Shared }
+    mode_of_name(s.mode) ?? .Shared
 }
 
+/// The spec's retry policy.
 pub fn SubSpec.policy(s: SubSpec) -> arteria.subs.Policy {
-    let backoff: arteria.wire.Backoff = if s.backoff == "fixed" { .Fixed } else { .Exponential }
+    let backoff = backoff_of_name(s.backoff) ?? .Exponential
     arteria.subs.Policy { max_attempts: s.max_attempts, backoff, min_ms: s.min_ms, max_ms: s.max_ms, lease_ms: s.lease_ms }
 }
 
-/// `retry` with defaults resolved, as a spec for subscription `name`.
+/// `topics` sorted, each once.
+pub fn distinct_topics(topics: [str]) -> Vec<str> {
+    let sorted: Vec<str> = topics.to_vec()
+    sorted.sort()
+    let out: Vec<str> = []
+    for t in sorted {
+        if out.is_empty() || out[out.len() - 1] != t { out.push(t.clone()) }
+    }
+    out
+}
+
+/// `retry` with defaults resolved, as a spec for subscription `name`. A topic named twice is
+/// read once: two streams on one partition would deliver each message twice.
 pub fn SubSpec.of(name: str, topics: [str], mode: arteria.wire.Mode, retry: arteria.wire.Retry) -> SubSpec {
     let p = arteria.subs.Policy.of(retry)
-    let ts: Vec<str> = topics.to_vec()
-    ts.sort()
+    let ts = distinct_topics(topics)
     SubSpec { name: name.clone(), topics: ts, mode: mode_name(mode), max_attempts: p.max_attempts, backoff: backoff_name(p.backoff), min_ms: p.min_ms, max_ms: p.max_ms, lease_ms: p.lease_ms }
 }
 
@@ -66,6 +121,8 @@ priv fn topology_path(data_dir: str) -> str {
     std.path.join(data_dir, "topology.json")
 }
 
+/// `<data_dir>/topology.json`, or an empty topology when there is none. Unknown versions, modes and
+/// backoffs are `Malformed`.
 pub fn Topology.load(data_dir: str) -> Topology needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
     let path = topology_path(data_dir)
     if !std.sys.Fs.exists(path)? { return Topology {} }
@@ -74,6 +131,12 @@ pub fn Topology.load(data_dir: str) -> Topology needs { std.sys.Fs } fails { std
         std.json.Bad { .. } => fail std.Malformed { at: 0 },
     }
     if t.version != 1 { fail std.Malformed { at: 0 } }
+    for sub in t.subscriptions {
+        if mode_of_name(sub.mode).is_none() || backoff_of_name(sub.backoff).is_none() { fail std.Malformed { at: 0 } }
+    }
+    for sub in mut t.subscriptions {
+        sub.topics = distinct_topics(sub.topics)
+    }
     t
 }
 

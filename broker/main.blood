@@ -10,7 +10,7 @@ priv fn config_path(args: [str]) -> str needs { std.sys.Env } {
     std.sys.Env.var("ARTERIA_CONFIG") ?? "arteria.toml"
 }
 
-priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.tasks.Tasks } {
+priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
     let loaded: Result<Config, ConfigError> = try Config.load(path)
     let cfg = match move loaded {
         .Ok(c) => move c,
@@ -34,21 +34,32 @@ priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.S
         }
         cfg.cluster.secret = secret.clone()
     }
+    let instance = if cfg.clustered() { cfg.cluster.node.clone() } else {
+        let drawn: Vec<u8> = try { std.sys.Random.bytes(8)? } catch {
+            err => {
+                std.sys.Stdio.eprintln("arteria: no random source for the log instance id: ${std.text.show(err)}")
+                []
+            }
+        }
+        if drawn.is_empty() { "arteria" } else { "arteria-${std.enc.hex_str(drawn)}" }
+    }
+    let log = resolve_log_settings(cfg.log, instance)
     let failed = try {
-        serve(cfg)?
+        serve(cfg, log)?
         ""
     } catch {
         ServeError { text } => text,
     }
     if failed.is_empty() {
-        log_info("stopped", [])
+        log_event_with(log, LogEvent.info(EVENT_SERVE_STOPPED, "stopped", []))
         0
     } else {
-        log_event(LogEvent { level: "error", msg: "stopped", fields: [("error", failed)] })
+        log_event_with(log, LogEvent.error(EVENT_SERVE_STOPPED, "stopped", [("error.message", failed)]))
         1
     }
 }
 
+/// The `arteria` binary: `serve`, `hash-token`, `ctl` and `tui`. Returns the exit status.
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "serve" {
@@ -65,22 +76,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         return ctl(args[1..])
     }
     if args[0] == "tui" {
-        return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { tui(args[1..]) }
+        return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { arteria.dashboard.tui(args[1..]) }
     }
     std.sys.Stdio.eprintln(USAGE)
     2
 }
 
 priv fn ctl(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
-    let done: Result<str, CtlError> = try {
-        let a = parse_ctl(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))?
-        if a.command == "help" { fail CtlError { text: CTL_USAGE } }
-        run_ctl(a)?
+    let done: Result<arteria.cli.CtlReport, arteria.cli.CliError> = try {
+        let a = arteria.cli.parse_ctl(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))?
+        if a.command == "help" { fail arteria.cli.CliError { text: arteria.cli.CTL_USAGE } }
+        arteria.cli.run_ctl(a)?
     }
     match done {
-        .Ok(out) => {
-            let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(out))
-            if written.is_ok() { 0 } else { 1 }
+        .Ok(report) => {
+            let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(report.out))
+            for f in report.failed {
+                std.sys.Stdio.eprintln("arteria ctl: $f")
+            }
+            if written.is_ok() && report.failed.is_empty() { 0 } else { 1 }
         },
         .Err(e) => {
             std.sys.Stdio.eprintln("arteria ctl: ${e.text}")

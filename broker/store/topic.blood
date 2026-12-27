@@ -1,6 +1,7 @@
 /// A topic: a fixed number of partition logs under `<root>/topics/<name>/<partition>/`.
 namespace arteria.store
 
+/// A topic: its partition logs and where messages without a key go.
 pub struct Topic {
     pub name: str,
     priv logs: Vec<Log>,
@@ -48,16 +49,24 @@ pub fn Topic.open(root: str, name: str, partitions: u16, opts: Options) -> Topic
     }
     if opened is .Err(e) {
         close_logs(move logs)
+        // A new topic that failed halfway leaves no partitions behind: a retry would take them
+        // for a topic with fewer partitions.
+        if on_disk == 0 {
+            let cleaned: Result<(), std.sys.IoError> = try std.sys.Fs.remove_tree(dir)
+            if cleaned is .Err(c) { fail .Corrupt("${std.text.show(e)}; then could not remove ${c.path}") }
+        }
         fail e
     }
     Topic { name: name.clone(), logs, rr: 0, by_id: false }
 }
 
+/// Closes every partition. Unsynced records may be lost; `sync` first to keep them.
 pub fn Topic.close(move t: Topic) needs { std.sys.Fs } {
     let Topic { logs, .. } = move t
     close_logs(move logs)
 }
 
+/// How many partitions the topic has.
 pub fn Topic.partitions(t: Topic) -> u16 {
     t.logs.len().to_u16()
 }
@@ -135,16 +144,34 @@ pub fn sync_topics(mut topics: [Topic], which: [u64]) -> Vec<Option<Error>> need
     errors
 }
 
+/// The offset past partition `partition`'s last durable record.
+pub fn Topic.synced_next(t: Topic, partition: u16) -> u64 {
+    let p = partition.to_u64()
+    if p >= t.logs.len() { return 0 }
+    t.logs[p].synced_next()
+}
+
+/// `Log.rollback` on every partition: records not durable yet are dropped.
+pub fn Topic.rollback(mut t: Topic) needs { std.sys.Fs } fails { Error } {
+    for i in 0..t.logs.len() {
+        t.logs[i].rollback()?
+    }
+}
+
+/// Up to `max_records` records of `partition` from offset `from`, stopping once their bodies reach
+/// `max_bytes` (`0`: no limit).
 pub fn Topic.read_from(t: Topic, partition: u16, from: u64, max_records: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
     let p = partition.to_u64()
     if p >= t.logs.len() { return [] }
     t.logs[p].read_from(from, max_records, max_bytes)?
 }
 
+/// The oldest offset `partition` still stores.
 pub fn Topic.start(t: Topic, partition: u16) -> u64 {
     t.logs[partition.to_u64()].start()
 }
 
+/// The offset the next record of `partition` gets.
 pub fn Topic.next_offset(t: Topic, partition: u16) -> u64 {
     t.logs[partition.to_u64()].next_offset()
 }

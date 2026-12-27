@@ -192,6 +192,27 @@ test "a nacked message is retried, then dead-lettered with its reason" {
     }
 }
 
+test "dead-lettered logs keep the message trace context" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        let headers: Vec<arteria.wire.Header> = [arteria.wire.Header { key: "traceparent", value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" }]
+        let traced = arteria.wire.Message { topic: "T", id: arteria.wire.Id { hi: 9, lo: 1 }, headers, body: std.bytes.of_str("m1") }
+        req(mut b, 1, 0, 1, .Publish([traced]), 0)
+        let _ = b.settle(0)
+        let _ = b.take_events()
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-a", credit: 1 }, 0)
+        let ds = deliveries(to(b.settle(0), 2))
+        assert ds.len() == 1
+        req(mut b, 2, 0, 3, .Nack { tag: ds[0].tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
+        let _ = b.settle(0)
+        let events = b.take_events()
+        let logged = events.filter { e => e.event == EVENT_MESSAGE_DEAD_LETTERED }
+        assert logged.len() == 1 && logged[0].trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" && logged[0].span_id == "00f067aa0ba902b7" && logged[0].trace_flags == 1
+        b.close()
+    }
+}
+
 test "a publish with corr 0 gets no frame but frees its window" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
         let b = open_broker()?
@@ -452,4 +473,17 @@ test "a clustered broker places messages without a key by id" {
             assert outcomes[k].partition.to_u64() == arteria.store.id_partition(id, 2)
         }
     }
+}
+
+test "a publish is answered the same way by the broker and the router" {
+    let ok = arteria.wire.Outcome { partition: 1, offset: 4 }
+    let bad = arteria.wire.Outcome { code: arteria.wire.Code.Full.to_u16() }
+    let both: Vec<arteria.wire.Outcome> = [ok, bad]
+    let confirmed = publish_reply(3, 9, both.clone(), 2)
+    assert confirmed.conn == 3 && confirmed.released == 2
+    assert confirmed.frame == .Some(arteria.wire.Frame { corr: 9, body: .Confirm(both.clone()) })
+    let quiet = publish_reply(3, 0, [ok].to_vec(), 1)
+    assert quiet.frame.is_none() && quiet.released == 1
+    let refused = publish_reply(3, 0, both, 2)
+    assert refused.frame == .Some(arteria.wire.Frame { corr: 0, body: .Error { code: .Full, text: "publish refused" } })
 }

@@ -10,10 +10,13 @@
 /// wire encodings (`docs/protocol.md#encodings`).
 namespace arteria.store
 
+/// The first bytes of every segment file: `ARTL`.
 pub const MAGIC: u32 = 0x4152544c
 
+/// The segment format version this build writes and reads.
 pub const FORMAT_VERSION: u16 = 1
 
+/// Bytes of the segment header before the first record.
 pub const SEGMENT_HEADER_LEN: u64 = 16
 
 /// `len` and `crc` before each payload.
@@ -37,6 +40,7 @@ pub enum Error {
     Conflict(str)
 }
 
+/// A file system error as a store `Error`.
 pub fn Error.of_io(e: std.sys.IoError) -> Error {
     .Io("${std.text.show(e.kind)} ${e.path}")
 }
@@ -147,7 +151,7 @@ priv fn decode_record(raw: [u8], at: u64) -> Record fails { Error } {
     let lo = r.u64_be() ?? fail bad("id")
     let key = get_str(mut r)?
     let count = (r.u16_be() ?? fail bad("header count")).to_u64()
-    let headers: Vec<arteria.wire.Header> = []
+    let headers: Vec<arteria.wire.Header> = Vec.with_capacity(count)
     for _ in 0..count {
         let k = get_str(mut r)?
         let v = get_str(mut r)?

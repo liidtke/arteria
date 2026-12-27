@@ -64,5 +64,5 @@ EOF
 done
 
 echo "nodes a, b, c on 127.0.0.1:5690-5692; logs in $dir/*.log"
-echo "status: ARTERIA_ADMIN=127.0.0.1:5790 ARTERIA_ADMIN_TOKEN=admin-secret $bin ctl cluster"
+echo "status: ARTERIA_ADMIN=127.0.0.1:5790,127.0.0.1:5791,127.0.0.1:5792 ARTERIA_ADMIN_TOKEN=admin-secret $bin ctl cluster"
 echo "stop:   kill \$(cat $dir/*.pid)"

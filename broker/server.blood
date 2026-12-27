@@ -15,8 +15,11 @@ priv const TICK_NS: u64 = 50_000_000
 /// Bytes read from a socket per readiness event.
 priv const READ_CHUNK: u64 = 262_144
 
+/// The socket loop: sessions, admin connections, peer links and the broker they feed.
 pub struct Server {
     priv cfg: Config,
+    priv log: LogSettings,
+    priv log_sink: Option<LogExportSink>,
     priv broker: Broker,
     priv conns: Map<i32, Session>,
     /// Session id to descriptor.
@@ -41,7 +44,24 @@ priv struct AdminConn {
     inbox: std.bytes.Bytes,
     outbox: std.bytes.Bytes,
     answered: bool,
+    /// When it was accepted, in clock nanoseconds.
+    opened_ns: u64,
 }
+
+/// Admin connections open at once; more are closed at accept.
+priv const MAX_ADMIN_CONNS: u64 = 64
+
+/// How long an admin connection may take to send its request and read the answer.
+priv const ADMIN_TIMEOUT_NS: u64 = 10_000_000_000
+
+/// How long a stopping broker waits for confirms and replies to go out.
+priv const SHUTDOWN_NS: u64 = 5_000_000_000
+
+/// How long a stopping broker waits for its `CLOSE` frames to go out.
+priv const CLOSE_FLUSH_NS: u64 = 1_000_000_000
+
+/// One poll wait while stopping.
+priv const STOP_POLL_NS: u64 = 20_000_000
 
 /// What one socket call did.
 @derive(Copy)
@@ -105,22 +125,33 @@ priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.
     put
 }
 
-/// Writes the outbox until it is empty or the socket is full, then watches the socket:
-/// writable while bytes remain (reads pause, which pushes back on the client), readable
-/// otherwise. Returns whether the connection stays open.
-priv fn flush(mut poll: std.sys.Poller, fd: i32, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net } {
+/// Writes `outbox` to `fd` until it is empty or the socket is full, and drops what was
+/// written. Returns `false` when the socket failed.
+priv fn write_out(fd: i32, mut outbox: std.bytes.Bytes) -> bool needs { std.sys.Net } {
     let sent: Step = loop (at: u64 = 0) {
-        if at == s.outbox.len() { break .Moved(at) }
-        match write_some(fd, s.outbox, at) {
+        if at == outbox.len() { break .Moved(at) }
+        match write_some(fd, outbox, at) {
             .Moved(n) => continue(at + n),
             .Blocked => break .Moved(at),
             _ => break .Failed,
         }
     }
     let .Moved(n) = sent else { return false }
-    s.outbox.consume(n)
+    outbox.consume(n)
+    true
+}
+
+/// Writes the outbox until it is empty or the socket is full, then watches the socket:
+/// writable while bytes remain (reads pause, which pushes back on the client), readable
+/// otherwise. Returns whether the connection stays open.
+priv fn flush(mut poll: std.sys.Poller, fd: i32, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net } {
+    if !write_out(fd, mut s.outbox) { return false }
     if s.outbox.is_empty() && s.phase == .Closing { return false }
-    let interest = if s.outbox.is_empty() { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
+    // Only a change of interest costs a poll call.
+    let writing = !s.outbox.is_empty()
+    if writing == s.writing { return true }
+    s.writing = writing
+    let interest = if writing { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
     watch(mut poll, fd, interest)
 }
 
@@ -132,7 +163,7 @@ priv fn now_ms() -> u64 needs { std.sys.Clock } {
 priv fn hang_up(mut srv: Server, mut poll: std.sys.Poller, fd: i32, id: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     srv.broker.disconnect(id, now_ms())
     if srv.clustered { srv.router.disconnect(id) }
-    srv.broker.record(LogEvent { level: "info", msg: "connection closed", fields: [("conn", "$id")] })
+    srv.broker.record(LogEvent.info(EVENT_CLIENT_CLOSED, "connection closed", [("arteria.conn.id", "$id")]))
     let _ = srv.fds.remove(id)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
     close_fd(fd)
@@ -178,10 +209,10 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
     let requests = s.receive(srv.cfg, std.sys.Clock.now())
     if was == .Greeting && s.phase == .Ready {
         let token = srv.cfg.tokens.get_view(s.token) ?? return
-        srv.broker.record(LogEvent { level: "info", msg: "client connected", fields: [("conn", "${s.id}"), ("name", s.name.clone()), ("token", token.name.clone())] })
+        srv.broker.record(LogEvent.info(EVENT_CLIENT_CONNECTED, "client connected", [("arteria.conn.id", "${s.id}"), ("arteria.client.name", s.name.clone()), ("arteria.token.name", token.name.clone())]))
         srv.broker.client_ready(s.id, s.name, token.name)
     } else if was == .Greeting && s.phase == .Closing {
-        srv.broker.record(LogEvent { level: "warn", msg: "client refused", fields: [("conn", "${s.id}")] })
+        srv.broker.record(LogEvent.warn(EVENT_CLIENT_REFUSED, "client refused", [("arteria.conn.id", "${s.id}")]))
     }
     let at = now_ms()
     let routed = srv.clustered && !s.peer
@@ -216,7 +247,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
     }
 }
 
-priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net } {
+priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     loop {
         let l = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try {
@@ -227,10 +258,10 @@ priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) n
         let _ = std.os.into_raw(move l)
         let .Some(client) = next else { break }
         let fd = std.os.into_raw(move client)
-        if srv.admin.len() >= 64 || !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+        if srv.admin.len() >= MAX_ADMIN_CONNS || !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
             close_fd(fd)
         } else {
-            srv.admin.insert(fd, AdminConn { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), answered: false })
+            srv.admin.insert(fd, AdminConn { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), answered: false, opened_ns: std.sys.Clock.now() })
         }
         continue
     }
@@ -260,7 +291,8 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
         match parse_request(c.inbox) {
             .None => {},
             .Some(.Ok(req)) => {
-                if srv.clustered { srv.broker.set_cluster(srv.router.info()) }
+                if srv.clustered { srv.broker.set_cluster(srv.router.info(now_ms())) }
+                if srv.log_sink is .Some(h) { srv.broker.set_log_export_metrics(h.metrics()) }
                 c.outbox = srv.broker.http(req, srv.conns.len(), now_ms()).render()
                 c.answered = true
             },
@@ -271,19 +303,10 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
         }
     }
     if c.answered {
-        let sent: Step = loop (at: u64 = 0) {
-            if at == c.outbox.len() { break .Moved(at) }
-            match write_some(fd, c.outbox, at) {
-                .Moved(n) => continue(at + n),
-                .Blocked => break .Moved(at),
-                _ => break .Failed,
-            }
-        }
-        let .Moved(n) = sent else {
+        if !write_out(fd, mut c.outbox) {
             close_admin(mut poll, fd)
             return
         }
-        c.outbox.consume(n)
         if c.outbox.is_empty() {
             close_admin(mut poll, fd)
             return
@@ -307,6 +330,9 @@ priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock 
         let .Some(fd) = srv.fds.lookup(o.conn) else { continue }
         let .Some(s) = srv.conns.remove(fd) else { continue }
         s.unconfirmed -= std.num.min(s.unconfirmed, o.released)
+        // Confirms that come later (from other nodes) let a session that stopped at
+        // `max_inflight` go on with the frames still in its inbox.
+        if o.released > 0 && !s.inbox.is_empty() && s.phase == .Ready { srv.backlog = true }
         if o.frame is .Some(f) { s.send(f) }
         srv.conns.insert(fd, move s)
     }
@@ -314,10 +340,14 @@ priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock 
 
 priv fn log_events(mut srv: Server, move events: Vec<LogEvent>) needs { std.sys.Stdio, std.sys.Clock } {
     for e in move events {
-        let line = log_line(e)
+        if !level_enabled(srv.log.level, e.level) { continue }
+        let at = now_ms()
+        let line = log_line_with(srv.log, e)
         std.sys.Stdio.eprintln(line)
-        srv.broker.push_log(now_ms(), e, line)
+        if srv.log_sink is .Some(h) { h.record(at, e) }
+        srv.broker.push_log(at, e, line)
     }
+    if srv.log_sink is .Some(h) { srv.broker.set_log_export_metrics(h.metrics()) }
 }
 
 /// Hands the router's frames on: this node's to the broker, the others' to their links.
@@ -376,6 +406,13 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
             hang_up(mut srv, mut poll, fd, s.id)
         }
     }
+    for fd in srv.admin.keys_view().to_vec() {
+        let late = if srv.admin.get_view(fd) is .Some(c) { now - std.num.min(now, c.opened_ns) >= ADMIN_TIMEOUT_NS } else { false }
+        if late {
+            let _ = srv.admin.remove(fd)
+            close_admin(mut poll, fd)
+        }
+    }
     // After the replies are out, so an interval fsync does not hold them up.
     srv.broker.sync_due(now_ms())
 }
@@ -386,16 +423,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
 priv fn flush_link(mut srv: Server, mut poll: std.sys.Poller, node: u64) -> bool needs { std.sys.Poll, std.sys.Net } {
     let fd = srv.links[node].fd
     if fd < 0 { return true }
-    let sent: Step = loop (at: u64 = 0) {
-        if at == srv.links[node].outbox.len() { break .Moved(at) }
-        match write_some(fd, srv.links[node].outbox, at) {
-            .Moved(n) => continue(at + n),
-            .Blocked => break .Moved(at),
-            _ => break .Failed,
-        }
-    }
-    let .Moved(n) = sent else { return false }
-    srv.links[node].outbox.consume(n)
+    if !write_out(fd, mut srv.links[node].outbox) { return false }
     let interest = if srv.links[node].outbox.is_empty() && srv.links[node].phase != .Connecting { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
     watch(mut poll, fd, interest)
 }
@@ -412,7 +440,7 @@ priv fn close_link(mut srv: Server, mut poll: std.sys.Poller, node: u64, why: st
     }
     srv.links[node].reset(std.sys.Clock.now())
     if was == .Up {
-        srv.broker.record(LogEvent { level: "warn", msg: "peer link closed", fields: [("node", srv.cfg.cluster.nodes[node].id.clone()), ("reason", why.clone())] })
+        srv.broker.record(LogEvent.warn(EVENT_CLUSTER_PEER_LINK_CLOSED, "peer link closed", [("arteria.node.id", srv.cfg.cluster.nodes[node].id.clone()), ("arteria.reason", why.clone())]))
     }
     srv.router.link_down(srv.broker, node, now_ms())
 }
@@ -445,8 +473,7 @@ priv fn tick_links(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Po
             if !flush_link(mut srv, mut poll, n) { close_link(mut srv, mut poll, n, "connect failed") }
             continue
         }
-        let why = srv.links[n].tick(beat, timeout, now)
-        if !why.is_empty() {
+        if srv.links[n].tick(beat, timeout, now) is .Some(why) {
             close_link(mut srv, mut poll, n, why)
         } else if !srv.links[n].outbox.is_empty() && !flush_link(mut srv, mut poll, n) {
             close_link(mut srv, mut poll, n, "write failed")
@@ -477,7 +504,7 @@ priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: 
                 for f in input.frames {
                     srv.router.on_link(node, f, at)
                 }
-                if !input.failure.is_empty() { return close_link(mut srv, mut poll, node, input.failure) }
+                if input.failure is .Some(why) { return close_link(mut srv, mut poll, node, why) }
             },
             .Blocked => {},
             _ => return close_link(mut srv, mut poll, node, "closed by the node"),
@@ -541,7 +568,44 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
     }
 }
 
-/// Tells every client the broker is stopping and closes their sockets and the peer links.
+/// Whether a session still waits for confirms or has bytes to write.
+priv fn busy(srv: Server) -> bool {
+    for fd in srv.conns.keys_view() {
+        if srv.conns.get_view(fd) is .Some(s) && (s.unconfirmed > 0 || !s.outbox.is_empty()) { return true }
+    }
+    false
+}
+
+/// Stops taking connections and handing out deliveries, then runs the loop until every
+/// publish is confirmed and every reply written, for at most `SHUTDOWN_NS`.
+priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32, admin: Option<i32>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    std.sys.Poll.deregister(mut poll, listener) ?? ()
+    if admin is .Some(a) { std.sys.Poll.deregister(mut poll, a) ?? () }
+    srv.broker.stop_delivering()
+    let until = std.sys.Clock.now() + SHUTDOWN_NS
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        drain_backlog(mut srv)
+        settle(mut srv, mut poll)
+        if !busy(srv) || std.sys.Clock.now() >= until { break }
+        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(STOP_POLL_NS))
+        if waited.is_err() { break }
+        for ev in ready {
+            let fd = (ev.token.raw - 1).to_i32()
+            if srv.admin.contains(fd) {
+                on_admin(mut srv, mut poll, fd, ev)
+            } else if srv.link_fds.lookup(fd) is .Some(node) {
+                on_link_event(mut srv, mut poll, node, ev)
+            } else if srv.conns.contains(fd) {
+                on_client(mut srv, mut poll, fd, ev)
+            }
+        }
+        continue
+    }
+}
+
+/// Tells every client the broker is stopping and closes their sockets and the peer links,
+/// after up to a second for the `CLOSE` frames to go out.
 priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
     for n in 0..srv.links.len() {
         if srv.links[n].fd >= 0 {
@@ -556,97 +620,152 @@ priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
     for fd in fds {
         let .Some(s) = srv.conns.remove(fd) else { continue }
         s.send(arteria.wire.Frame { corr: 0, body: .Close { code: arteria.wire.Code.ShuttingDown.to_u16(), text: "broker stopping" } })
-        let _ = flush(mut poll, fd, mut s)
+        if flush(mut poll, fd, mut s) && !s.outbox.is_empty() {
+            srv.conns.insert(fd, move s)
+        } else {
+            hang_up(mut srv, mut poll, fd, s.id)
+        }
+    }
+    let until = std.sys.Clock.now() + CLOSE_FLUSH_NS
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    loop {
+        if srv.conns.is_empty() || std.sys.Clock.now() >= until { break }
+        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(STOP_POLL_NS))
+        if waited.is_err() { break }
+        for ev in ready {
+            let fd = (ev.token.raw - 1).to_i32()
+            let .Some(s) = srv.conns.remove(fd) else { continue }
+            if !ev.error && flush(mut poll, fd, mut s) && !s.outbox.is_empty() {
+                srv.conns.insert(fd, move s)
+            } else {
+                hang_up(mut srv, mut poll, fd, s.id)
+            }
+        }
+        continue
+    }
+    for fd in srv.conns.keys_view().to_vec() {
+        let .Some(s) = srv.conns.remove(fd) else { continue }
         hang_up(mut srv, mut poll, fd, s.id)
     }
 }
 
+/// A non-blocking listening socket on `addr:port`, as a raw descriptor.
+priv fn listen_raw(addr: str, port: u16) -> i32 needs { std.sys.Net } fails { std.sys.IoError } {
+    let at = std.sys.SocketAddr.parse_ip(addr, port) ?? fail std.sys.io(std.sys.IoKind.Invalid, "$addr is not an IP address")
+    let l = std.sys.Net.listen(at, std.sys.ListenOptions {})?
+    let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(l, true)
+    let r = std.os.into_raw(move l)
+    if nb is .Err(e) {
+        close_fd(r)
+        fail e
+    }
+    r
+}
+
+/// Runs the poll loop and tears everything down, with an optional OTLP log sink already wired
+/// to a worker.
+priv fn run_server_loop(cfg: Config, log: LogSettings, move broker: Broker, raw: i32, admin: Option<i32>, mut poll: std.sys.Poller, move w: std.sys.SignalWatcher, move export_sink: Option<LogExportSink>) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let peer_token = loop (i: u64 = 0) {
+        if i >= cfg.tokens.len() || cfg.tokens[i].peer { break i }
+        continue(i + 1)
+    }
+    let srv = Server {
+        cfg: cfg.clone(),
+        log: log.clone(),
+        log_sink: export_sink,
+        broker,
+        conns: Map.new(),
+        fds: Map.new(),
+        next_id: 1,
+        backlog: false,
+        admin: Map.new(),
+        clustered: cfg.clustered(),
+        router: arteria.cluster.Router.new(cfg, now_ms()),
+        links: [arteria.cluster.Link.new(n) for n in 0..cfg.cluster.nodes.len()],
+        link_fds: Map.new(),
+        peer_token,
+    }
+    let listening = LogEvent.info(EVENT_SERVE_LISTENING, "listening", [("arteria.addr", "${cfg.addr}:${cfg.port}"), ("arteria.admin.addr", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("arteria.data_dir", cfg.data_dir.clone())])
+    log_events(mut srv, [listening])
+    let stopped = run(mut srv, raw, admin, mut poll, w)
+    drain_and_stop(mut srv, mut poll, raw, admin)
+    close_all(mut srv, mut poll)
+    let synced: Result<(), AdminError> = try srv.broker.sync_all()
+    if synced is .Err(e) { log_events(mut srv, [LogEvent.error(EVENT_STORAGE_FINAL_SYNC_FAILED, "final sync failed", [("error.message", e.text.clone())])]) }
+    log_events(mut srv, srv.broker.take_events())
+    let Server { broker: b, log_sink, .. } = move srv
+    match move log_sink {
+        .Some(h) => h.close(),
+        .None => (),
+    }
+    std.sys.Poll.close(mut poll) ?? ()
+    close_fd(raw)
+    if admin is .Some(a) { close_fd(a) }
+    std.sys.Signals.close(move w) ?? ()
+    b.close()
+    stopped
+}
+
+/// Why `serve` could not start or stopped.
 @derive(Eq, Show)
 pub struct ServeError {
     pub text: str,
 }
 
+priv fn serve_err(text: str) -> ServeError {
+    ServeError { text: text.clone() }
+}
+
 /// Opens the broker on `cfg.data_dir`, listens on `cfg.addr:cfg.port` and serves until SIGTERM
 /// or SIGINT, then settles, syncs and closes everything.
-pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
-    let key = try { std.crypto.SipKey.random()? } catch { _ => fail ServeError { text: "no random source for the dedup key" } }
-    let broker = try { Broker.open(cfg, key)? } catch { e => fail ServeError { text: e.text } }
-    let addr = try { std.sys.SocketAddr.parse_ip(cfg.addr, cfg.port)? } catch { _ => fail ServeError { text: "listen address ${cfg.addr} is not an IP address" } }
-    let listened: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.listen(addr, std.sys.ListenOptions {})
-    let listener = match move listened {
-        .Ok(l) => move l,
+pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+    if !log.otlp_endpoint.is_empty() && parse_otlp_endpoint(log.otlp_endpoint) is .None {
+        fail serve_err("invalid OTLP endpoint: use http://HOST[:PORT] with an IP or localhost")
+    }
+    let key = try { std.crypto.SipKey.random()? } catch { _ => fail serve_err("no random source for the dedup key") }
+    let broker = try { Broker.open(cfg, key)? } catch { e => fail serve_err(e.text) }
+    let listened: Result<i32, std.sys.IoError> = try listen_raw(cfg.addr, cfg.port)
+    let raw = match listened {
+        .Ok(r) => r,
         .Err(e) => {
             broker.close()
-            fail ServeError { text: "cannot listen on ${cfg.addr}:${cfg.port}: ${std.text.show(e.kind)}" }
+            fail serve_err("cannot listen on ${cfg.addr}:${cfg.port}: ${std.text.show(e.kind)} ${e.path}")
         },
     }
-    let blocked: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(listener, true)
-    let raw = std.os.into_raw(move listener)
     let admin: Option<i32> = if cfg.admin_addr.is_empty() { .None } else {
-        let opened_admin: Result<i32, std.sys.IoError> = try {
-            let a = std.sys.SocketAddr.parse_ip(cfg.admin_addr, cfg.admin_port) ?? fail std.sys.io(std.sys.IoKind.Invalid, cfg.admin_addr)
-            let l = std.sys.Net.listen(a, std.sys.ListenOptions {})?
-            let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(l, true)
-            let r = std.os.into_raw(move l)
-            if nb is .Err(e) {
-                close_fd(r)
-                fail e
-            }
-            r
-        }
+        let opened_admin: Result<i32, std.sys.IoError> = try listen_raw(cfg.admin_addr, cfg.admin_port)
         match opened_admin {
             .Ok(r) => .Some(r),
             .Err(e) => {
                 close_fd(raw)
                 broker.close()
-                fail ServeError { text: "cannot listen on admin ${cfg.admin_addr}:${cfg.admin_port}: ${std.text.show(e.kind)}" }
+                fail serve_err("cannot listen on admin ${cfg.admin_addr}:${cfg.admin_port}: ${std.text.show(e.kind)}")
             },
         }
     }
-    let opened: Result<std.sys.Poller, std.sys.IoError> = try {
-        if blocked is .Err(e) { fail e }
-        std.sys.Poll.open()?
-    }
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let watcher: Result<std.sys.SignalWatcher, std.sys.IoError> = try std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])
     match (move opened, move watcher) {
         (.Ok(q), .Ok(w)) => {
             let poll = q
-            let listening = LogEvent {
-                level: "info",
-                msg: "listening",
-                fields: [("addr", "${cfg.addr}:${cfg.port}"), ("admin", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("data_dir", cfg.data_dir.clone())],
+            let stopped: Option<std.sys.IoError> = if log.otlp_endpoint.is_empty() {
+                run_server_loop(cfg, log, move broker, raw, admin, mut poll, move w, .None)
+            } else {
+                scope {
+                    let export_queue = LogExportQueue.new(log.otlp_queue)
+                    let export_sink = export_queue.sink()
+                    let export_closer = export_queue.sink()
+                    let export_config = log.clone()
+                    let export_worker = fork { log_export_worker(export_queue, export_config) }
+                    defer {
+                        export_closer.close()
+                        let _ = std.tasks.Task.join<(), std.tasks.NoError>(move export_worker)
+                        export_queue.close()
+                    }
+                    run_server_loop(cfg, log, move broker, raw, admin, mut poll, move w, move .Some(export_sink))
+                }
             }
-            let line = log_line(listening)
-            std.sys.Stdio.eprintln(line)
-            broker.push_log(now_ms(), listening, line)
-            let peer_token = loop (i: u64 = 0) {
-                if i >= cfg.tokens.len() || cfg.tokens[i].peer { break i }
-                continue(i + 1)
-            }
-            let srv = Server {
-                cfg: cfg.clone(),
-                broker,
-                conns: Map.new(),
-                fds: Map.new(),
-                next_id: 1,
-                backlog: false,
-                admin: Map.new(),
-                clustered: cfg.clustered(),
-                router: arteria.cluster.Router.new(cfg),
-                links: [arteria.cluster.Link.new(n) for n in 0..cfg.cluster.nodes.len()],
-                link_fds: Map.new(),
-                peer_token,
-            }
-            let stopped = run(mut srv, raw, admin, mut poll, w)
-            settle(mut srv, mut poll)
-            close_all(mut srv, mut poll)
-            std.sys.Poll.close(mut poll) ?? ()
-            close_fd(raw)
-            if admin is .Some(a) { close_fd(a) }
-            std.sys.Signals.close(move w) ?? ()
-            let Server { broker: b, .. } = move srv
-            b.close()
-            if stopped is .Some(e) { fail ServeError { text: "poll failed: ${std.text.show(e.kind)}" } }
+            if stopped is .Some(e) { fail serve_err("poll failed: ${std.text.show(e.kind)}") }
         },
         (q, w) => {
             if move q is .Ok(p) { let pp = p; std.sys.Poll.close(mut pp) ?? () }
@@ -654,7 +773,7 @@ pub fn serve(cfg: Config) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.
             close_fd(raw)
             if admin is .Some(a) { close_fd(a) }
             broker.close()
-            fail ServeError { text: "cannot set up the poll queue or signal watcher" }
+            fail serve_err("cannot set up the poll queue or signal watcher")
         },
     }
 }

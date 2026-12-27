@@ -64,7 +64,8 @@ let runBroker (s: Settings) (device: string) (kind: Kind) (run: int) (scale: flo
     let version, size, selfStart =
       if kind.IsArteriaBroker then
         let rev = runOk "git" [ "-C"; s.benchDir; "describe"; "--always"; "--dirty" ]
-        $"{kind.Sync} sync, checkout {rev}", FileInfo(s.binary).Length, nan
+        let nodes = if kind = ArteriaCluster then $", {ClusterNodes.Length} nodes" else ""
+        $"{kind.Sync} sync{nodes}, checkout {rev}", FileInfo(s.binary).Length, nan
       else
         rabbitVersion (), rabbitImageSize (), rabbitSelfReportedStartMs ()
 
@@ -90,7 +91,7 @@ let runBroker (s: Settings) (device: string) (kind: Kind) (run: int) (scale: flo
     let apparent, allocated = diskUsage r.dataPath
     log $"{kind.Name}: data {apparent / 1048576L} MiB apparent, {allocated / 1048576L} MiB allocated"
 
-    let samplesPath = Path.Combine(s.benchDir, "results", $"samples-{kind.Name}-{run}.csv")
+    let samplesPath = Path.Combine(s.results, $"samples-{kind.Name}-{run}.csv")
 
     File.WriteAllLines(samplesPath, Array.append [| header |] (sampler.Samples |> Array.map toCsv))
 
@@ -169,7 +170,8 @@ let bench (argv: string list) =
     let s =
       { binary = get "binary" (Path.Combine(home, ".cache/arteria-bench/arteria"))
         dataRoot = get "data" (Path.Combine(home, ".cache/arteria-bench/data"))
-        benchDir = Path.GetFullPath(get "bench-dir" ".") }
+        benchDir = Path.GetFullPath(get "bench-dir" ".")
+        results = Path.GetFullPath(get "results" (Path.Combine(get "bench-dir" ".", "results"))) }
 
     let scale = float (get "scale" "1")
     let runs = int (get "runs" "1")
@@ -185,6 +187,7 @@ let bench (argv: string list) =
       |> Array.map (function
         | "arteria" -> Arteria
         | "arteria-interval" -> ArteriaInterval
+        | "arteria-cluster" -> ArteriaCluster
         | "rabbitmq-classic" -> RabbitClassic
         | x -> failwithf "unknown broker %s" x)
 
@@ -192,7 +195,7 @@ let bench (argv: string list) =
       failwith "the data root is on tmpfs; fsync would cost nothing"
 
     Directory.CreateDirectory s.dataRoot |> ignore
-    Directory.CreateDirectory(Path.Combine(s.benchDir, "results")) |> ignore
+    Directory.CreateDirectory s.results |> ignore
     let device = deviceOf s.dataRoot
     log $"data in {s.dataRoot} on {device}; scale {scale}; runs {runs}; suite {suite}"
     removeRabbit ()
@@ -202,7 +205,7 @@ let bench (argv: string list) =
     let! direct = measureArteriaStartup s 5 None
     let infos = ResizeArray()
     let phases = ResizeArray()
-    let out = Path.Combine(s.benchDir, "results")
+    let out = s.results
 
     let save () =
       let r =

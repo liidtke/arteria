@@ -80,6 +80,8 @@ Delivery = tag u64, subscription str, topic str, partition u16, offset u64, atte
 - An empty `key` means no key (round-robin partition).
 - `Outcome.code` is `0` when the message is stored; otherwise it is an error code and `partition` and `offset` are `0`. A repeated message `id` within the deduplication window gets the original outcome.
 - `Delivery.tag` is unique per connection; `attempt` starts at `1`.
+- `credit` in `SUBSCRIBE`, `CREDIT`, `PEER_SUBSCRIBE` and `PEER_CREDIT` counts as at most the broker's `max_credit` (default 1024): the broker never has more unacked deliveries out to one consumer than that.
+- Under `sync = "group"`, a message whose fsync failed gets `Internal` in its `Outcome`; the other messages of the `PUBLISH` keep their own outcomes. The message is not stored and its id is forgotten, so a resend stores it.
 
 ## Error codes
 

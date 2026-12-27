@@ -323,7 +323,7 @@ priv fn get_id(mut r: std.bytes.Reader) -> Id fails { Error } {
 
 priv fn get_headers(mut r: std.bytes.Reader) -> Vec<Header> fails { Error } {
     let n = get_u16(mut r)?.to_u64()
-    let out: Vec<Header> = []
+    let out: Vec<Header> = Vec.with_capacity(n)
     for _ in 0..n {
         let key = get_str(mut r)?
         let value = get_str(mut r)?
@@ -430,7 +430,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         0x11 => {
             let name = get_str(mut r)?
             let n = get_u16(mut r)?.to_u64()
-            let topics: Vec<str> = []
+            let topics: Vec<str> = Vec.with_capacity(n)
             for _ in 0..n {
                 topics.push(get_str(mut r)?)
             }
@@ -440,7 +440,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         },
         0x20 => {
             let n = get_u16(mut r)?.to_u64()
-            let messages: Vec<Message> = []
+            let messages: Vec<Message> = Vec.with_capacity(n)
             for _ in 0..n {
                 messages.push(get_message(mut r)?)
             }
@@ -448,7 +448,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         },
         0x21 => {
             let n = get_u16(mut r)?.to_u64()
-            let outcomes: Vec<Outcome> = []
+            let outcomes: Vec<Outcome> = Vec.with_capacity(n)
             for _ in 0..n {
                 let code = get_u16(mut r)?
                 let partition = get_u16(mut r)?
@@ -470,7 +470,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         0x32 => .Deliver(get_delivery(mut r)?),
         0x33 => {
             let n = get_u16(mut r)?.to_u64()
-            let tags: Vec<u64> = []
+            let tags: Vec<u64> = Vec.with_capacity(n)
             for _ in 0..n {
                 tags.push(get_u64(mut r)?)
             }

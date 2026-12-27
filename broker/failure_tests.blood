@@ -1,0 +1,271 @@
+namespace arteria
+
+// Failures the broker must survive without losing or inventing messages: failed writes and
+// fsyncs (the `k`th write, sync or truncate of `std.sim.SimDisk` fails `EIO`), declares that
+// cannot be saved, and limits on what one consumer may hold.
+
+/// How many disk operations each fault sweep fails in turn, counted from the start of the
+/// simulated disk (setup included); each sweep checks that some of them hit its scenario.
+priv const FAULT_OPS: u64 = 120
+priv const PUBLISH_FAULT_OPS: u64 = 160
+priv const REDRIVE_FAULT_OPS: u64 = 200
+
+priv fn no_faults() needs { std.sim.Disk } {
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+}
+
+priv fn fail_op(k: u64) needs { std.sim.Disk } {
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: k, space: 0 })
+}
+
+priv fn outcomes_of(frames: [arteria.wire.Frame], corr: u32) -> Vec<arteria.wire.Outcome> {
+    for f in frames {
+        if f.corr == corr && f.body is .Confirm(os) { return os.clone() }
+    }
+    []
+}
+
+/// Ids of `topic` stored in every partition, oldest first per partition.
+priv fn stored_ids(b: Broker, topic: str) -> Vec<str> needs { std.sys.Fs } fails { AdminError } {
+    let out: Vec<str> = []
+    let parts = b.partitions_of(topic) ?? 0
+    for p in 0..parts {
+        for r in b.peek(topic, p, .Some(0), 1000)? {
+            out.push(r.id.clone())
+        }
+    }
+    out
+}
+
+/// What one run of `fsync_run` saw.
+@derive(Copy, Eq, Show)
+priv struct FsyncRun {
+    refused: u64,
+    /// One publish got both stored and refused messages.
+    mixed: bool,
+}
+
+/// One publish of four messages to `T` and four to `U` while the `k`th disk operation fails,
+/// then a resend of what was refused with the disk healthy, then a power loss. Checks that no
+/// refused message was delivered, that a resend stores it, and that everything confirmed is
+/// still there after the crash.
+priv fn fsync_run(k: u64) -> FsyncRun needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { OpenError, AdminError } {
+    let b = open_broker()?
+    setup(mut b)
+    req(mut b, 1, 0, 4, .DeclareTopic { name: "U", partitions: 1, max_bytes: 0, max_age_ms: 0 }, 0)
+    let both: Vec<str> = ["T", "U"]
+    req(mut b, 1, 0, 5, .DeclareSubscription { name: "works-all", topics: both, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+    req(mut b, 2, 0, 6, .Subscribe { subscription: "works-all", credit: 100 }, 0)
+    let _ = b.settle(0)
+    let ms: Vec<arteria.wire.Message> = [msg(if n < 4 { "T" } else { "U" }, n) for n in 0..8]
+    fail_op(k)
+    req(mut b, 1, 0, 7, .Publish(ms), 100)
+    let outs = b.settle(100)
+    no_faults()
+    let first = outcomes_of(to(outs, 1), 7)
+    assert first.len() == 8
+    let refused: Vec<u64> = [n for n in 0..8].filter { n => first[n].code != 0 }
+    for c in refused {
+        assert first[c].code == arteria.wire.Code.Internal.to_u16()
+    }
+    // A consumer never sees a message whose publish was refused.
+    for d in deliveries(to(outs, 2)) {
+        assert first[d.id.lo].code == 0
+    }
+    // A resend stores what was refused; deduplication forgot it.
+    let again: Vec<arteria.wire.Message> = [msg(if n < 4 { "T" } else { "U" }, n) for n in refused]
+    req(mut b, 1, 0, 8, .Publish(again), 200)
+    let second = outcomes_of(to(b.settle(200), 1), 8)
+    assert second.len() == refused.len() && second.filter { o => o.code != 0 }.is_empty()
+    std.sim.Env.disk_crash()
+    let back = open_broker()?
+    let ids = stored_ids(back, "T")?
+    for id in stored_ids(back, "U")? {
+        ids.push(id.clone())
+    }
+    for n in 0..8 {
+        assert ids.contains(uuid_of(arteria.wire.Id { hi: 9, lo: n }))
+    }
+    back.close()
+    let ok = 8 - refused.len()
+    FsyncRun { refused: refused.len(), mixed: ok > 0 && !refused.is_empty() }
+}
+
+test "a failed group fsync refuses only its topic's messages, hides them and forgets their ids" {
+    let refusing: u64 = 0
+    let mixed: u64 = 0
+    for k in 1..PUBLISH_FAULT_OPS {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+            std.sim.TapeCtrl.seed(k)
+            let r = fsync_run(k)?
+            if r.refused > 0 { refusing += 1 }
+            if r.mixed { mixed += 1 }
+        }
+    }
+    // Some runs hit the publish's writes or fsyncs, and in some of them the other topic's
+    // messages were still stored and confirmed.
+    assert refusing > 0 && mixed > 0
+}
+
+/// Declares `V` while the `k`th disk operation fails; returns whether the declare was refused.
+/// Whatever it answered, a retry with the disk healthy succeeds and `V` exists after a reopen.
+priv fn declare_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { OpenError } {
+    let b = open_broker()?
+    setup(mut b)
+    fail_op(k)
+    req(mut b, 1, 0, 4, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
+    let first = to(b.settle(0), 1)
+    no_faults()
+    let refused = !is_ok(first[0], 4)
+    // A refused declare left nothing behind that a retry would take for done.
+    if refused { assert b.partitions_of("V").is_none() }
+    req(mut b, 1, 0, 5, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
+    assert is_ok(to(b.settle(0), 1)[0], 5)
+    b.close()
+    let again = open_broker()?
+    assert again.partitions_of("V") == .Some(2)
+    again.close()
+    refused
+}
+
+test "a declare whose topology.json cannot be written is undone, so a retry saves it" {
+    let refused: u64 = 0
+    for k in 1..FAULT_OPS {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+            if declare_run(k)? { refused += 1 }
+        }
+    }
+    assert refused > 0
+}
+
+/// Acks two deliveries while the `k`th disk operation fails, then lets the journal sync with
+/// the disk healthy and cuts the power. Acked messages must not come back: a journal write
+/// that failed keeps its changes for the next one.
+priv fn journal_run(k: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { OpenError } {
+    let b = open_broker()?
+    setup(mut b)
+    req(mut b, 1, 0, 7, .Publish([msg("T", 1), msg("T", 2), msg("T", 3)]), 0)
+    let _ = b.settle(0)
+    req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 10 }, 0)
+    let ds = deliveries(to(b.settle(0), 2))
+    assert ds.len() == 3
+    fail_op(k)
+    req(mut b, 2, 0, 9, .Ack([ds[0].tag, ds[1].tag]), 10)
+    let _ = b.settle(10)
+    no_faults()
+    // Past the 200 ms journal sync, twice: the first may only retry the failed write.
+    let _ = b.settle(300)
+    let _ = b.settle(600)
+    std.sim.Env.disk_crash()
+    let back = open_broker()?
+    let lag = back.lag("works-b")
+    back.close()
+    lag
+}
+
+test "a failed journal write keeps its changes for the next one" {
+    for k in 1..FAULT_OPS {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+            std.sim.TapeCtrl.seed(k)
+            assert journal_run(k)? == 1
+        }
+    }
+}
+
+test "a topic named twice in a subscription is read once" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        let twice: Vec<str> = ["T", "T"]
+        req(mut b, 1, 0, 4, .DeclareSubscription { name: "works-twice", topics: twice, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        req(mut b, 1, 0, 5, .Publish([msg("T", 1), msg("T", 2)]), 0)
+        let _ = b.settle(0)
+        req(mut b, 2, 0, 6, .Subscribe { subscription: "works-twice", credit: 10 }, 0)
+        let ds = deliveries(to(b.settle(0), 2))
+        assert ds.len() == 2 && b.lag("works-twice") == 2
+        let once: Vec<str> = ["T"]
+        req(mut b, 1, 0, 7, .DeclareSubscription { name: "works-twice", topics: once, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        assert is_ok(to(b.settle(0), 1)[0], 7)
+        b.close()
+    }
+}
+
+test "credit counts as at most max_credit" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(Config { max_credit: 3, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]))?
+        setup(mut b)
+        req(mut b, 1, 0, 7, .Publish([msg("T", n) for n in 0..10]), 0)
+        let _ = b.settle(0)
+        req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 1_000_000 }, 0)
+        assert deliveries(to(b.settle(0), 2)).len() == 3
+        req(mut b, 2, 0, 9, .Credit { subscription: "works-b", credit: 50 }, 0)
+        assert deliveries(to(b.settle(0), 2)).is_empty()
+        b.close()
+    }
+}
+
+/// Five dead letters, redriven while the `k`th disk operation fails, then again with the disk
+/// healthy. Returns whether the first redrive failed.
+priv fn redrive_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { OpenError, AdminError } {
+    let b = open_broker()?
+    setup(mut b)
+    req(mut b, 1, 0, 7, .Publish([msg("T", n) for n in 0..5]), 0)
+    let _ = b.settle(0)
+    req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 10 }, 0)
+    let ds = deliveries(to(b.settle(0), 2))
+    assert ds.len() == 5
+    for d in ds {
+        req(mut b, 2, 0, 9, .Nack { tag: d.tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
+    }
+    let _ = b.settle(0)
+    req(mut b, 2, 0, 10, .Unsubscribe("works-b"), 0)
+    let _ = b.settle(0)
+    fail_op(k)
+    let first: Result<u64, AdminError> = try b.redrive("works-b", .None, 0)
+    no_faults()
+    let why = if first is .Err(e) { e.text.clone() } else { "" }
+    let _ = b.redrive("works-b", .None, 0)?
+    let ids = stored_ids(b, "$$redrive.works-b")?
+    let distinct: Set<str> = []
+    for id in ids {
+        let _ = distinct.insert(id.clone())
+    }
+    assert distinct.len() == 5
+    // Copies are kept once, unless the copy was synced and only the floor could not be saved.
+    if !why.contains("dlq.floor") { assert ids.len() == 5 }
+    let left = b.subscription_infos().filter { s => s.name == "works-b" }[0].dead_letters
+    assert left == 0
+    b.close()
+    first.is_err()
+}
+
+test "a redrive that fails partway can run again without copying a dead letter twice" {
+    let failed: u64 = 0
+    for k in 1..REDRIVE_FAULT_OPS {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+            if redrive_run(k)? { failed += 1 }
+        }
+    }
+    assert failed > 0
+}
+
+test "a topology.json with an unknown mode or backoff is refused" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        std.sys.Fs.make_dir_all("/data")?
+        let bad: Vec<(str, str)> = [("sharded", "fixed"), ("shared", "linear")]
+        for pair in bad {
+            let spec = SubSpec { name: "works-x", topics: ["T"], mode: pair.0.clone(), max_attempts: 3, backoff: pair.1.clone(), min_ms: 10, max_ms: 10, lease_ms: 1000 }
+            let t = Topology { topics: [TopicSpec { name: "T", partitions: 1, max_bytes: 0, max_age_ms: 0 }], subscriptions: [spec] }
+            std.sys.write_text("/data/topology.json", std.json.encode(t))?
+            let opened: Result<Broker, OpenError> = try open_broker()
+            let refused = match move opened {
+                .Ok(b) => {
+                    b.close()
+                    false
+                },
+                .Err(e) => e.text.contains("topology.json"),
+            }
+            assert refused
+        }
+    }
+}

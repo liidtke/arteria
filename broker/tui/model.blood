@@ -1,0 +1,292 @@
+/// TUI model: parsed data, rate history, scroll state and admin API refresh.
+namespace arteria.dashboard
+
+@derive(Copy, Eq, Show)
+enum Tab { Overview, Topics, Queues, Clients, Logs, Console }
+
+priv fn tab_of(i: u64) -> Tab {
+    match i {
+        1 => .Topics,
+        2 => .Queues,
+        3 => .Clients,
+        4 => .Logs,
+        5 => .Console,
+        _ => .Overview,
+    }
+}
+
+priv fn tab_index(t: Tab) -> u64 {
+    match t {
+        .Overview => 0,
+        .Topics => 1,
+        .Queues => 2,
+        .Clients => 3,
+        .Logs => 4,
+        .Console => 5,
+    }
+}
+
+priv fn tab_title(t: Tab) -> str {
+    match t {
+        .Overview => "Overview",
+        .Topics => "Topics",
+        .Queues => "Queues",
+        .Clients => "Clients",
+        .Logs => "Logs",
+        .Console => "Console",
+    }
+}
+
+@derive(Copy, Eq, Show)
+enum Tone { Input, Output, Info, Error }
+
+struct ConsoleLine {
+    text: str,
+    tone: Tone,
+}
+
+struct TopicRow {
+    name: str,
+    partitions: u64,
+    messages: u64,
+    bytes: u64,
+    published: u64,
+    expired: u64,
+    /// Messages published per second since the previous sample.
+    rate: u64,
+    /// Recent rates, oldest first.
+    hist: Vec<u64> = [],
+}
+
+struct SubRow {
+    name: str,
+    mode: str,
+    topics: str,
+    lag: u64,
+    in_flight: u64,
+    retrying: u64,
+    consumers: u64,
+    dead_letters: u64,
+    delivered: u64,
+    dead_lettered: u64,
+    rate: u64,
+    hist: Vec<u64> = [],
+}
+
+struct App {
+    admin: str,
+    token: str,
+    tab: Tab = .Overview,
+    width: u64 = 80,
+    height: u64 = 24,
+    connected: bool = false,
+    error: str = "",
+    last_sample_ns: u64 = 0,
+    topics: Vec<TopicRow> = [],
+    subs: Vec<SubRow> = [],
+    clients: Vec<arteria.ClientInfo> = [],
+    logs: Vec<arteria.LogEntry> = [],
+    /// Total published over user-visible topics, and its previous sample.
+    pub_total: u64 = 0,
+    prev_pub_total: u64 = 0,
+    pub_rate: u64 = 0,
+    pub_hist: Vec<u64> = [],
+    /// Total delivered over subscriptions, and its previous sample.
+    del_total: u64 = 0,
+    prev_del_total: u64 = 0,
+    del_rate: u64 = 0,
+    del_hist: Vec<u64> = [],
+    topic_sel: u64 = 0,
+    topic_scroll: u64 = 0,
+    sub_sel: u64 = 0,
+    sub_scroll: u64 = 0,
+    client_sel: u64 = 0,
+    client_scroll: u64 = 0,
+    log_scroll: u64 = 0,
+    log_follow: bool = true,
+    console_input: str = "",
+    console_output: Vec<ConsoleLine> = [],
+    console_scroll: u64 = 0,
+    console_follow: bool = true,
+    console_history: Vec<str> = [],
+    console_hist_pos: u64 = 0,
+    console_saved: str = "",
+}
+
+const HISTORY: u64 = 90
+const REFRESH_NS: u64 = 1_000_000_000
+const NS_PER_MS: u64 = 1_000_000
+const MIN_COLS: u64 = 60
+const MIN_ROWS: u64 = 16
+const CONSOLE_MAX_LINES: u64 = 2000
+
+// ---- admin data ----
+
+/// The list at `path`; a failure names `label`, the panel it was for.
+priv fn fetch_json<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Vec<T> needs { std.sys.Net } fails { arteria.cli.CliError } {
+    try { arteria.cli.decode_json<Vec<T>>(arteria.cli.admin_ok(a, "GET", path)?)? } catch { arteria.cli.CliError { text } => fail arteria.cli.CliError { text: "$label: $text" } }
+}
+
+priv fn rate_of(delta: u64, dt_ms: u64) -> u64 {
+    if dt_ms == 0 { 0 } else { (delta * 1000) / dt_ms }
+}
+
+priv fn sample_rate(previous: u64, current: u64, known: bool, dt_ms: u64) -> u64 {
+    if !known || dt_ms == 0 { return 0 }
+    rate_of(current - std.num.min(previous, current), dt_ms)
+}
+
+priv fn push_hist(mut h: Vec<u64>, v: u64) {
+    h.push(v)
+    if h.len() > HISTORY {
+        h = h.slice(h.len() - HISTORY, h.len())
+    }
+}
+
+priv fn find_topic(rows: [TopicRow], name: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn find_sub(rows: [SubRow], name: str) -> Option<u64> {
+    for i in 0..rows.len() {
+        if rows[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+priv fn update_topics(mut u: App, infos: [arteria.TopicInfo], dt_ms: u64) {
+    let next: Vec<TopicRow> = []
+    let total: u64 = 0
+    for info in infos {
+        if arteria.is_internal_topic(info.name) { continue }
+        total += info.published
+        let old = find_topic(u.topics.view_of(), info.name)
+        let prev: u64 = match old { .Some(i) => u.topics[i].published, .None => info.published }
+        let hist: Vec<u64> = match old { .Some(i) => u.topics[i].hist.clone(), .None => Vec.new<u64>() }
+        let rate = sample_rate(prev, info.published, old.is_some(), dt_ms)
+        push_hist(mut hist, rate)
+        next.push(TopicRow {
+            name: info.name.clone(),
+            partitions: info.partitions.to_u64(),
+            messages: info.messages,
+            bytes: info.bytes,
+            published: info.published,
+            expired: info.expired,
+            rate,
+            hist,
+        })
+    }
+    u.topics = next
+    u.pub_rate = sample_rate(u.prev_pub_total, total, u.last_sample_ns > 0, dt_ms)
+    push_hist(mut u.pub_hist, u.pub_rate)
+    u.prev_pub_total = total
+    u.pub_total = total
+}
+
+priv fn update_subs(mut u: App, infos: [arteria.SubscriptionInfo], dt_ms: u64) {
+    let next: Vec<SubRow> = []
+    let total: u64 = 0
+    for info in infos {
+        total += info.delivered
+        let old = find_sub(u.subs.view_of(), info.name)
+        let prev: u64 = match old { .Some(i) => u.subs[i].delivered, .None => info.delivered }
+        let hist: Vec<u64> = match old { .Some(i) => u.subs[i].hist.clone(), .None => Vec.new<u64>() }
+        let rate = sample_rate(prev, info.delivered, old.is_some(), dt_ms)
+        push_hist(mut hist, rate)
+        next.push(SubRow {
+            name: info.name.clone(),
+            mode: info.mode.clone(),
+            topics: std.text.join(info.topics, ","),
+            lag: info.lag,
+            in_flight: info.in_flight,
+            retrying: info.retrying,
+            consumers: info.consumers,
+            dead_letters: info.dead_letters,
+            delivered: info.delivered,
+            dead_lettered: info.dead_lettered,
+            rate,
+            hist,
+        })
+    }
+    u.subs = next
+    u.del_rate = sample_rate(u.prev_del_total, total, u.last_sample_ns > 0, dt_ms)
+    push_hist(mut u.del_hist, u.del_rate)
+    u.prev_del_total = total
+    u.del_total = total
+}
+
+priv fn max_scroll(len: u64, page: u64) -> u64 {
+    if page == 0 || len <= page { 0 } else { len - page }
+}
+
+priv fn ensure_visible(mut scroll: u64, sel: u64, page: u64) {
+    if page == 0 { return }
+    if sel < scroll { scroll = sel }
+    if sel >= scroll + page { scroll = sel + 1 - page }
+}
+
+priv fn clamp_all(mut u: App) {
+    let p = table_page(u)
+    if u.topics.is_empty() {
+        u.topic_sel = 0
+        u.topic_scroll = 0
+    } else {
+        if u.topic_sel >= u.topics.len() { u.topic_sel = u.topics.len() - 1 }
+        ensure_visible(mut u.topic_scroll, u.topic_sel, p)
+    }
+    if u.subs.is_empty() {
+        u.sub_sel = 0
+        u.sub_scroll = 0
+    } else {
+        if u.sub_sel >= u.subs.len() { u.sub_sel = u.subs.len() - 1 }
+        ensure_visible(mut u.sub_scroll, u.sub_sel, p)
+    }
+    if u.clients.is_empty() {
+        u.client_sel = 0
+        u.client_scroll = 0
+    } else {
+        if u.client_sel >= u.clients.len() { u.client_sel = u.clients.len() - 1 }
+        ensure_visible(mut u.client_scroll, u.client_sel, p)
+    }
+    let lp = log_page(u)
+    let lmax = max_scroll(u.logs.len(), lp)
+    if u.log_follow { u.log_scroll = lmax }
+    if u.log_scroll > lmax { u.log_scroll = lmax }
+    let cp = console_page(u)
+    let cmax = max_scroll(u.console_output.len(), cp)
+    if u.console_follow { u.console_scroll = cmax }
+    if u.console_scroll > cmax { u.console_scroll = cmax }
+}
+
+/// Pulls every panel from the admin server and advances the one-second rate samples.
+pub fn App.refresh(mut u: App) needs { std.sys.Net } {
+    let auth = arteria.cli.AdminAuth { admin: u.admin.clone(), token: u.token.clone() }
+    let fetched: Result<(Vec<arteria.TopicInfo>, Vec<arteria.SubscriptionInfo>, Vec<arteria.ClientInfo>, Vec<arteria.LogEntry>), arteria.cli.CliError> = try {
+        let topics = fetch_json<arteria.TopicInfo>(auth, "/api/topics", "topics")?
+        let subs = fetch_json<arteria.SubscriptionInfo>(auth, "/api/subscriptions", "subscriptions")?
+        let clients = fetch_json<arteria.ClientInfo>(auth, "/api/clients", "clients")?
+        let logs = fetch_json<arteria.LogEntry>(auth, "/api/logs?count=300", "logs")?
+        (topics, subs, clients, logs)
+    }
+    let (topics, subs, clients, logs) = match move fetched {
+        .Ok(all) => move all,
+        .Err(e) => {
+            u.connected = false
+            u.error = e.text.clone()
+            return
+        },
+    }
+    let now = std.perf.now_ns()
+    let dt_ms = if u.last_sample_ns > 0 && now > u.last_sample_ns { (now - u.last_sample_ns) / NS_PER_MS } else { 0 }
+    u.last_sample_ns = now
+    update_topics(mut u, topics.view_of(), dt_ms)
+    update_subs(mut u, subs.view_of(), dt_ms)
+    u.clients = clients
+    u.logs = logs
+    u.connected = true
+    u.error = ""
+    clamp_all(mut u)
+}

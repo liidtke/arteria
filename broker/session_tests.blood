@@ -235,3 +235,30 @@ test "a peer link pings on the peer heartbeat" {
     s.tick(peer_session_cfg(), 3_000_000_000)
     assert s.phase == .Closing
 }
+
+test "a frame that trickles in for longer than the frame timeout closes the connection" {
+    let sec: u64 = 1_000_000_000
+    let whole = std.bytes.Bytes.new()
+    arteria.wire.encode(arteria.wire.Frame { corr: 2, body: .Ping }, mut whole)?
+    assert whole.len() >= 3
+    // A byte now and then keeps the heartbeat alive but never finishes the frame.
+    let s = ready(0)?
+    s.inbox.push_byte(whole.view_of()[0])
+    let _ = s.receive(cfg(), 0)
+    s.inbox.push_byte(whole.view_of()[1])
+    let _ = s.receive(cfg(), 20 * sec)
+    s.tick(cfg(), 20 * sec)
+    assert s.phase == .Ready
+    s.tick(cfg(), 31 * sec)
+    assert s.phase == .Closing
+    let got = drain(mut s)?
+    assert error_code(got[got.len() - 1]) == .Some(arteria.wire.Code.Protocol)
+    // A frame that completes in time is fine.
+    let t = ready(0)?
+    t.inbox.push_byte(whole.view_of()[0])
+    let _ = t.receive(cfg(), 0)
+    t.inbox.push_bytes(whole.view_of()[1..])
+    let _ = t.receive(cfg(), 29 * sec)
+    t.tick(cfg(), 40 * sec)
+    assert t.phase == .Ready && t.partial_since.is_none()
+}

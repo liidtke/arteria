@@ -8,6 +8,7 @@ namespace arteria
 /// The largest request the admin server reads.
 pub const MAX_ADMIN_REQUEST: u64 = 16_384
 
+/// One admin HTTP request: method, path, decoded query, bearer token and W3C trace context.
 @derive(Eq, Show)
 pub struct HttpRequest {
     pub method: str,
@@ -15,8 +16,12 @@ pub struct HttpRequest {
     pub query: Vec<(str, str)> = [],
     /// The bearer token, or empty.
     pub bearer: str = "",
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub trace_flags: u8 = 0,
 }
 
+/// An admin HTTP answer; `render` turns it into bytes.
 @derive(Eq, Show)
 pub struct HttpResponse {
     pub status: u16,
@@ -83,17 +88,25 @@ pub fn parse_request(raw: [u8]) -> Option<Result<HttpRequest, str>> {
     let path: str = target[0..mark].clone()
     let q: str = if mark < target.len() { target[mark + 1..].clone() } else { "" }
     let .Some(query) = parse_query(q) else { return .Some(.Err("bad query string")) }
-    let bearer = loop (i: u64 = 1) {
-        if i >= lines.len() { break "" }
+    let bearer = ""
+    let trace_raw = ""
+    let trace_count: u64 = 0
+    let i: u64 = 1
+    while i < lines.len() {
         let line = lines[i].clone()
         if find_in(line, ":") is .Some(colon) {
             let name = std.text.ascii_lower_str(line[0..colon].trim())
             let value = line[colon + 1..].trim()
-            if name == "authorization" && value.starts_with("Bearer ") { break value[7..].trim() }
+            if name == "authorization" && value.starts_with("Bearer ") && bearer.is_empty() { bearer = value[7..].trim() }
+            if name == "traceparent" {
+                trace_count += 1
+                if trace_count == 1 { trace_raw = value.clone() }
+            }
         }
-        continue(i + 1)
+        i += 1
     }
-    .Some(.Ok(HttpRequest { method: parts[0].clone(), path, query, bearer }))
+    let trace = if trace_count == 1 { parse_traceparent(trace_raw) ?? TraceContext {} } else { TraceContext {} }
+    .Some(.Ok(HttpRequest { method: parts[0].clone(), path, query, bearer, trace_id: trace.trace_id, span_id: trace.span_id, trace_flags: trace.trace_flags }))
 }
 
 priv fn param(req: HttpRequest, key: str) -> Option<str> {
@@ -139,9 +152,14 @@ priv fn api(mut b: Broker, req: HttpRequest, now_ms: u64) -> HttpResponse needs 
     if route == "GET /api/logs" {
         let count = number(req, "count")? ?? number(req, "limit")? ?? 200
         if count > 1000 { fail AdminError { status: 400, text: "count is at most 1000" } }
-        let level = param(req, "level") ?? ""
-        let grep = param(req, "grep") ?? param(req, "q") ?? ""
-        return json(std.json.encode(b.log_entries(count, level, grep)))
+        let filter = LogFilter {
+            count,
+            level: param(req, "level") ?? "",
+            grep: param(req, "grep") ?? param(req, "q") ?? "",
+            event: param(req, "event") ?? "",
+            trace_id: param(req, "trace_id") ?? param(req, "trace") ?? "",
+        }
+        return json(std.json.encode(b.log_entries(filter)))
     }
     if route == "GET /api/peek" {
         let topic = required(req, "topic")?
@@ -175,12 +193,25 @@ pub fn Broker.http(mut b: Broker, req: HttpRequest, connections: u64, now_ms: u6
     if !req.path.starts_with("/api/") { return text(404, "not found") }
     let allowed = if b.cfg.accepts(req.bearer) is .Some(i) { b.cfg.tokens[i].admin } else { false }
     if req.bearer.is_empty() || !allowed {
-        note(mut b, "warn", "admin request refused", [("path", req.path.clone())])
+        let refused = LogEvent.warn(EVENT_ADMIN_REFUSED, "admin request refused", [("arteria.path", req.path.clone())])
+        note(mut b, LogEvent { trace_id: req.trace_id.clone(), span_id: req.span_id.clone(), trace_flags: req.trace_flags, ..refused })
         return text(401, "an admin token is required (Authorization: Bearer <token>)")
     }
-    try { api(mut b, req, now_ms)? } catch {
+    let before = b.events.len()
+    let answer = try { api(mut b, req, now_ms)? } catch {
         AdminError { status, text: t } => text(status, t),
     }
+    // Events caused by an admin request (redrive, purge, snapshot) inherit its trace context.
+    if !req.trace_id.is_empty() {
+        for i in before..b.events.len() {
+            if b.events[i].trace_id.is_empty() {
+                b.events[i].trace_id = req.trace_id.clone()
+                b.events[i].span_id = req.span_id.clone()
+                b.events[i].trace_flags = req.trace_flags
+            }
+        }
+    }
+    answer
 }
 
 priv fn reason(status: u16) -> str {

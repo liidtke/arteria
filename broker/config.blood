@@ -1,6 +1,7 @@
 /// Broker settings from `arteria.toml` (see `deploy/arteria.toml` for every key with its default).
 namespace arteria
 
+/// The client port when `listen` gives none.
 pub const DEFAULT_PORT: u16 = 5680
 
 /// One accepted client token and what it may do.
@@ -85,6 +86,34 @@ pub struct ClusterConfig {
     pub secret: str = "",
 }
 
+/// `[log]`: line format, minimum level and resource metadata for log records.
+@derive(Eq, Show)
+pub struct LogConfig {
+    /// `logfmt` (default) or `json`.
+    pub format: str = "logfmt",
+    /// Minimum level: `debug`, `info` (default), `warn` or `error`.
+    pub level: str = "info",
+    /// `service.name` for JSON/OTLP resource metadata; `OTEL_SERVICE_NAME` overrides it.
+    pub service_name: str = "arteria",
+    /// `deployment.environment.name`; empty omits it.
+    pub environment: str = "",
+    /// OTLP/HTTP JSON logs endpoint (`http://HOST:PORT`); empty disables export.
+    pub otlp_endpoint: str = "",
+    /// OTLP/HTTP encoding; `http/json` (the only supported protocol for now).
+    pub otlp_protocol: str = "http/json",
+    /// Per-request connect/read/write deadline.
+    pub otlp_timeout_ms: u64 = 5_000,
+    /// Maximum records per OTLP request.
+    pub otlp_batch: u64 = 256,
+    /// Maximum time a record waits for a batch before export.
+    pub otlp_flush_ms: u64 = 1_000,
+    /// Bounded queue capacity; overflow drops newest records.
+    pub otlp_queue: u64 = 2_048,
+    /// Flush deadline when the broker stops.
+    pub otlp_shutdown_ms: u64 = 2_000,
+}
+
+/// `arteria.toml`: every key with its default (`deploy/arteria.toml` lists the same).
 @derive(Eq, Show)
 pub struct Config {
     /// IPv4 address and port to listen on.
@@ -104,6 +133,9 @@ pub struct Config {
     pub max_frame: u32 = 1_114_112,
     /// Unconfirmed messages a connection may have; past it the broker stops reading it.
     pub max_inflight: u32 = 256,
+    /// The most credit a consumer gets: a larger `SUBSCRIBE` or `CREDIT` counts as this much,
+    /// which bounds the leases and delivery frames one consumer can hold.
+    pub max_credit: u32 = 1024,
     pub heartbeat_ms: u32 = 10_000,
     /// How long a connection may stay before `HELLO`.
     pub hello_timeout_ms: u32 = 5_000,
@@ -120,6 +152,12 @@ pub struct Config {
     pub topics: Vec<TopicConfig> = [],
     pub subscriptions: Vec<SubscriptionConfig> = [],
     pub cluster: ClusterConfig = ClusterConfig {},
+    pub log: LogConfig = LogConfig {},
+}
+
+/// Nanoseconds in `ms` milliseconds: config and protocol times are in ms, the clock in ns.
+pub fn ms_to_ns(ms: u64) -> u64 {
+    ms * 1_000_000
 }
 
 /// Whether this broker is a node of a cluster.
@@ -127,6 +165,7 @@ pub fn Config.clustered(cfg: Config) -> bool {
     !cfg.cluster.nodes.is_empty()
 }
 
+/// Why `arteria.toml` was refused, naming the key.
 @derive(Eq, Show)
 pub struct ConfigError {
     pub text: str,
@@ -210,15 +249,14 @@ priv fn parse_token(t: toml.Value) -> Token fails { ConfigError } {
 }
 
 priv fn parse_mode(s: str, where: str) -> arteria.wire.Mode fails { ConfigError } {
-    if s == "shared" { .Shared } else if s == "ordered" { .Ordered } else { fail bad("$where: mode must be shared or ordered") }
+    mode_of_name(s) ?? fail bad("$where: mode must be shared or ordered")
 }
 
 priv fn parse_subscription(t: toml.Value) -> SubscriptionConfig fails { ConfigError } {
     let name = name_in(t, "subscription")?
     let topics = strings(t, "topics")?
     if topics.is_empty() { fail bad("subscription $name: topics is empty") }
-    let backoff_name = string(t, "backoff", "exponential")?
-    let backoff: arteria.wire.Backoff = if backoff_name == "exponential" { .Exponential } else if backoff_name == "fixed" { .Fixed } else { fail bad("subscription $name: backoff must be exponential or fixed") }
+    let backoff = backoff_of_name(string(t, "backoff", "exponential")?) ?? fail bad("subscription $name: backoff must be exponential or fixed")
     let retry = arteria.wire.Retry {
         max_attempts: int_in(t, "max_attempts", 0, 65535, 0)?.to_u16(),
         backoff,
@@ -272,48 +310,16 @@ priv fn parse_cluster(c: toml.Value, tokens: [Token]) -> ClusterConfig fails { C
 /// Parses `arteria.toml`. Unknown keys are not errors, so a newer file still loads.
 pub fn Config.parse(text: str) -> Config fails { ConfigError } {
     let doc = try { toml.parse(text)? } catch { toml.Error { line, col, msg, .. } => fail bad("line $line, column $col: $msg") }
+    // Every key left out keeps the struct's default.
     let cfg = Config {}
-    let (addr, port) = address(string(doc, "listen", "127.0.0.1:5680")?, "listen")?
-    cfg.addr = addr
-    cfg.port = port
-    let admin = string(doc, "admin_listen", "127.0.0.1:5681")?
-    if admin.is_empty() {
-        cfg.admin_addr = ""
-    } else {
-        let (aaddr, aport) = address(admin, "admin_listen")?
-        cfg.admin_addr = aaddr
-        cfg.admin_port = aport
-    }
-    cfg.backup_dir = string(doc, "backup_dir", "")?
-    cfg.data_dir = string(doc, "data_dir", "data")?
-    let sync = string(doc, "sync", "interval")?
-    cfg.sync = if sync == "group" { .Group } else if sync == "interval" { .Interval } else if sync == "off" { .Off } else { fail bad("sync must be group, interval or off") }
-    cfg.sync_interval_ms = int_in(doc, "sync_interval_ms", 1, 60_000, 100)?
-    if doc.get_table("limits") is .Some(l) {
-        cfg.max_frame = int_in(l, "max_frame", 65536, 67_108_864, 1_114_112)?.to_u32()
-        cfg.max_inflight = int_in(l, "max_inflight", 1, 1_000_000, 256)?.to_u32()
-        cfg.heartbeat_ms = int_in(l, "heartbeat_ms", 100, 3_600_000, 10_000)?.to_u32()
-        cfg.hello_timeout_ms = int_in(l, "hello_timeout_ms", 100, 600_000, 5_000)?.to_u32()
-        cfg.max_connections = int_in(l, "max_connections", 1, 1_000_000, 1024)?
-        cfg.dedup_window_ms = int_in(l, "dedup_window_ms", 0, 86_400_000, 600_000)?
-        cfg.dedup_max = int_in(l, "dedup_max", 0, 10_000_000, 100_000)?
-    }
-    if doc.get_table("defaults") is .Some(d) {
-        cfg.partitions = int_in(d, "partitions", 1, 1024, 1)?.to_u16()
-        cfg.max_bytes = int_in(d, "max_bytes", 0, std.i64.MAX.to_u64(), 0)?
-        cfg.max_age_ms = int_in(d, "max_age_ms", 0, std.i64.MAX.to_u64(), 604_800_000)?
-        cfg.segment_bytes = int_in(d, "segment_bytes", 1_048_576, 1_073_741_824, 67_108_864)?
-    }
+    parse_top(doc, mut cfg)?
+    if doc.get_table("limits") is .Some(l) { parse_limits(l, mut cfg)? }
+    if doc.get_table("defaults") is .Some(d) { parse_defaults(d, mut cfg)? }
     for t in tables(doc, "token")? {
         cfg.tokens.push(parse_token(t)?)
     }
     for t in tables(doc, "topic")? {
-        cfg.topics.push(TopicConfig {
-            name: name_in(t, "topic")?,
-            partitions: int_in(t, "partitions", 0, 1024, 0)?.to_u16(),
-            max_bytes: int_in(t, "max_bytes", 0, std.i64.MAX.to_u64(), 0)?,
-            max_age_ms: int_in(t, "max_age_ms", 0, std.i64.MAX.to_u64(), 0)?,
-        })
+        cfg.topics.push(parse_topic(t)?)
     }
     for t in tables(doc, "subscription")? {
         cfg.subscriptions.push(parse_subscription(t)?)
@@ -321,7 +327,104 @@ pub fn Config.parse(text: str) -> Config fails { ConfigError } {
     if doc.get_table("cluster") is .Some(c) {
         cfg.cluster = parse_cluster(c, cfg.tokens)?
     }
+    if doc.get_table("log") is .Some(l) {
+        parse_log(l, mut cfg)?
+    }
     cfg
+}
+
+/// `[log]`: format, level and resource metadata.
+priv fn parse_log(l: toml.Value, mut cfg: Config) fails { ConfigError } {
+    let format = string(l, "format", cfg.log.format)?
+    if format != "logfmt" && format != "json" { fail bad("log format must be logfmt or json") }
+    let level = string(l, "level", cfg.log.level)?
+    if level != "debug" && level != "info" && level != "warn" && level != "error" { fail bad("log level must be debug, info, warn or error") }
+    let service_name = string(l, "service_name", cfg.log.service_name)?
+    if service_name.is_empty() { fail bad("log service_name must not be empty") }
+    let environment = string(l, "environment", cfg.log.environment)?
+    let otlp_endpoint = string(l, "otlp_endpoint", cfg.log.otlp_endpoint)?
+    if !otlp_endpoint_ok(otlp_endpoint) {
+        fail bad("log otlp_endpoint must be http://HOST[:PORT] with an IP or localhost and no credentials/query")
+    }
+    let otlp_protocol = string(l, "otlp_protocol", cfg.log.otlp_protocol)?
+    if otlp_protocol != "http/json" {
+        fail bad("log otlp_protocol must be http/json (use a local collector for protobuf or HTTPS)")
+    }
+    cfg.log = LogConfig {
+        format,
+        level,
+        service_name,
+        environment,
+        otlp_endpoint,
+        otlp_protocol,
+        otlp_timeout_ms: int_in(l, "otlp_timeout_ms", 100, 600_000, cfg.log.otlp_timeout_ms)?,
+        otlp_batch: int_in(l, "otlp_batch", 1, 100_000, cfg.log.otlp_batch)?,
+        otlp_flush_ms: int_in(l, "otlp_flush_ms", 0, 60_000, cfg.log.otlp_flush_ms)?,
+        otlp_queue: int_in(l, "otlp_queue", 1, 1_000_000, cfg.log.otlp_queue)?,
+        otlp_shutdown_ms: int_in(l, "otlp_shutdown_ms", 0, 60_000, cfg.log.otlp_shutdown_ms)?,
+    }
+}
+
+priv fn host_port(addr: str, port: u16) -> str {
+    "$addr:$port"
+}
+
+/// The top-level keys: listeners, directories and the sync policy.
+priv fn parse_top(doc: toml.Value, mut cfg: Config) fails { ConfigError } {
+    let (addr, port) = address(string(doc, "listen", host_port(cfg.addr, cfg.port))?, "listen")?
+    cfg.addr = addr
+    cfg.port = port
+    let admin = string(doc, "admin_listen", host_port(cfg.admin_addr, cfg.admin_port))?
+    if admin.is_empty() {
+        cfg.admin_addr = ""
+    } else {
+        let (aaddr, aport) = address(admin, "admin_listen")?
+        cfg.admin_addr = aaddr
+        cfg.admin_port = aport
+    }
+    cfg.backup_dir = string(doc, "backup_dir", cfg.backup_dir)?
+    cfg.data_dir = string(doc, "data_dir", cfg.data_dir)?
+    let sync = string(doc, "sync", sync_name(cfg.sync))?
+    cfg.sync = if sync == "group" { .Group } else if sync == "interval" { .Interval } else if sync == "off" { .Off } else { fail bad("sync must be group, interval or off") }
+    cfg.sync_interval_ms = int_in(doc, "sync_interval_ms", 1, 60_000, cfg.sync_interval_ms)?
+}
+
+priv fn sync_name(p: SyncPolicy) -> str {
+    match p {
+        .Group => "group",
+        .Interval => "interval",
+        .Off => "off",
+    }
+}
+
+/// `[limits]`.
+priv fn parse_limits(l: toml.Value, mut cfg: Config) fails { ConfigError } {
+    cfg.max_frame = int_in(l, "max_frame", 65536, 67_108_864, cfg.max_frame.to_u64())?.to_u32()
+    cfg.max_inflight = int_in(l, "max_inflight", 1, 1_000_000, cfg.max_inflight.to_u64())?.to_u32()
+    cfg.max_credit = int_in(l, "max_credit", 1, 1_000_000, cfg.max_credit.to_u64())?.to_u32()
+    cfg.heartbeat_ms = int_in(l, "heartbeat_ms", 100, 3_600_000, cfg.heartbeat_ms.to_u64())?.to_u32()
+    cfg.hello_timeout_ms = int_in(l, "hello_timeout_ms", 100, 600_000, cfg.hello_timeout_ms.to_u64())?.to_u32()
+    cfg.max_connections = int_in(l, "max_connections", 1, 1_000_000, cfg.max_connections)?
+    cfg.dedup_window_ms = int_in(l, "dedup_window_ms", 0, 86_400_000, cfg.dedup_window_ms)?
+    cfg.dedup_max = int_in(l, "dedup_max", 0, 10_000_000, cfg.dedup_max)?
+}
+
+/// `[defaults]`: what a declare that leaves a field at 0 gets.
+priv fn parse_defaults(d: toml.Value, mut cfg: Config) fails { ConfigError } {
+    cfg.partitions = int_in(d, "partitions", 1, 1024, cfg.partitions.to_u64())?.to_u16()
+    cfg.max_bytes = int_in(d, "max_bytes", 0, std.i64.MAX.to_u64(), cfg.max_bytes)?
+    cfg.max_age_ms = int_in(d, "max_age_ms", 0, std.i64.MAX.to_u64(), cfg.max_age_ms)?
+    cfg.segment_bytes = int_in(d, "segment_bytes", 1_048_576, 1_073_741_824, cfg.segment_bytes)?
+}
+
+/// One `[[topic]]`.
+priv fn parse_topic(t: toml.Value) -> TopicConfig fails { ConfigError } {
+    TopicConfig {
+        name: name_in(t, "topic")?,
+        partitions: int_in(t, "partitions", 0, 1024, 0)?.to_u16(),
+        max_bytes: int_in(t, "max_bytes", 0, std.i64.MAX.to_u64(), 0)?,
+        max_age_ms: int_in(t, "max_age_ms", 0, std.i64.MAX.to_u64(), 0)?,
+    }
 }
 
 /// Reads and parses the config file at `path`.
@@ -337,20 +440,21 @@ pub fn Config.load(path: str) -> Config needs { std.sys.Fs } fails { ConfigError
 
 /// Whether `name` matches `pattern`, where `*` matches any run of characters.
 pub fn glob(pattern: str, name: str) -> bool {
-    let p = std.bytes.of_str(pattern)
-    let n = std.bytes.of_str(name)
-    // Iterative matcher with one backtrack point per `*`.
+    // Iterative matcher with one backtrack point per `*`. Bytes are read in place so an ACL
+    // check does not allocate two copies of the pattern and name.
+    let plen = pattern.len()
+    let nlen = name.len()
     loop (pi: u64 = 0, ni: u64 = 0, star: u64 = std.u64.MAX, mark: u64 = 0) {
-        if ni == n.len() {
+        if ni == nlen {
             let rest = loop (k: u64 = pi) {
-                if k == p.len() { break true }
-                if p[k] != '*' { break false }
+                if k == plen { break true }
+                if pattern.byte(k) != '*' { break false }
                 continue(k + 1)
             }
             break rest
         }
-        if pi < p.len() && p[pi] == '*' { continue(pi + 1, ni, pi, ni) }
-        if pi < p.len() && p[pi] == n[ni] { continue(pi + 1, ni + 1, star, mark) }
+        if pi < plen && pattern.byte(pi) == '*' { continue(pi + 1, ni, pi, ni) }
+        if pi < plen && pattern.byte(pi) == name.byte(ni) { continue(pi + 1, ni + 1, star, mark) }
         if star != std.u64.MAX { continue(star + 1, mark + 1, star, mark + 1) }
         break false
     }
@@ -363,14 +467,29 @@ priv fn any_glob(patterns: [str], name: str) -> bool {
     false
 }
 
+/// Token `index` of the config, `.None` past the end.
+pub fn Config.token(cfg: Config, index: u64) -> Option<view Token> {
+    cfg.tokens.get_view(index)
+}
+
+/// Why a message for `topic` is refused before it is stored, or `.None`: the token may not
+/// publish there (`Denied`), or no such topic exists (`UnknownTopic`). The broker and the
+/// cluster router check the same way.
+pub fn Token.publish_refusal(t: Token, topic: str, exists: bool) -> Option<arteria.wire.Code> {
+    if !t.can_publish(topic) { .Some(.Denied) } else if !exists { .Some(.UnknownTopic) } else { .None }
+}
+
+/// Whether the token may publish to `topic` (a peer token may publish anywhere).
 pub fn Token.can_publish(t: Token, topic: str) -> bool {
     t.peer || any_glob(t.publish, topic)
 }
 
+/// Whether the token may consume `subscription`.
 pub fn Token.can_consume(t: Token, subscription: str) -> bool {
     t.peer || any_glob(t.consume, subscription)
 }
 
+/// Whether the token may declare topics and subscriptions.
 pub fn Token.can_declare(t: Token) -> bool {
     t.peer || t.declare
 }

@@ -1,0 +1,86 @@
+/// Connection settings: broker nodes, client name, token and reconnect timing.
+namespace arteria.client
+
+/// One broker node: a host name or IP literal and its TCP port.
+@derive(Eq, Show)
+pub struct Address {
+    pub host: str = "127.0.0.1"
+    pub port: u16 = 5680
+}
+
+/// Parses `host:port` (default port `5680` when omitted) or a bracketed IPv6 literal.
+pub fn Address.parse(text: str) -> Address fails { Error } {
+    let s = text.trim()
+    if s.is_empty() { fail Error.Config("address is empty") }
+    if s.starts_with("[") {
+        let close = (try s.find("]:")).ok() ?? fail Error.Config("missing ]: in '$text'")
+        let host: str = s[1..close].clone()
+        let port = parse_port(s[close + 2..s.len()])?
+        if host.is_empty() { fail Error.Config("address has no host") }
+        return Address { host, port }
+    }
+    let colon = last_colon(s)
+    if colon == 0 {
+        if s.starts_with(":") { fail Error.Config("address '$text' has no host") }
+        return Address { host: s.clone(), port: 5680 }
+    }
+    let host: str = s[..colon].clone()
+    if host.is_empty() { fail Error.Config("address '$text' has no host") }
+    let port = parse_port(s[colon + 1..s.len()])?
+    Address { host, port }
+}
+
+/// The host and port as `host:port`, bracketing an IPv6 host.
+pub fn Address.text(a: Address) -> str {
+    if a.host.contains(":") {
+        "[${a.host}]:${a.port}"
+    } else {
+        "${a.host}:${a.port}"
+    }
+}
+
+priv fn last_colon(s: str) -> u64 {
+    let n = s.len()
+    loop (i: u64 = 0, at: u64 = 0) {
+        if i == n { break at }
+        if s.byte(i) == ':' { continue(i + 1, i) }
+        continue(i + 1, at)
+    }
+}
+
+priv fn parse_port(text: str) -> u16 fails { Error } {
+    let n = (try std.num.parse_u64(text.trim())).ok() ?? fail Error.Config("invalid port '$text'")
+    if n == 0 || n > 65535 { fail Error.Config("port $n is outside 1..65535") }
+    n.to_u16()
+}
+
+/// Where and how to connect.
+@derive(Eq, Show)
+pub struct Config {
+    /// Broker nodes tried in order. Empty means `127.0.0.1:5680`.
+    pub nodes: Vec<Address> = []
+    /// Sent in `HELLO` and shown in broker logs.
+    pub name: str = "arteria-client"
+    /// The plain token from `arteria.toml`'s `[[token]]`.
+    pub token: str = ""
+    pub connect_timeout_ms: u64 = 5_000
+    /// First wait before reconnecting; it doubles up to `reconnect_max_ms`.
+    pub reconnect_min_ms: u64 = 200
+    pub reconnect_max_ms: u64 = 10_000
+    /// Most messages in one `PUBLISH` frame when `publish_batch` splits a larger batch.
+    pub max_batch: u64 = 256
+}
+
+/// A client for `127.0.0.1:5680`.
+pub fn Config.default() -> Config {
+    Config { nodes: [Address {}] }
+}
+
+/// The configured nodes, or the single default node when `nodes` is empty.
+pub fn Config.addresses(cfg: Config) -> Vec<Address> {
+    if cfg.nodes.is_empty() {
+        [Address {}]
+    } else {
+        cfg.nodes.clone()
+    }
+}

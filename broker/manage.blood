@@ -2,6 +2,7 @@
 /// peeking at stored messages, redriving and purging dead letters, and snapshots.
 namespace arteria
 
+/// Why an admin request failed, with the HTTP status to answer.
 @derive(Eq, Show)
 pub struct AdminError {
     /// HTTP status to answer with.
@@ -13,6 +14,7 @@ priv fn admin_err(status: u16, text: str) -> AdminError {
     AdminError { status, text: text.clone() }
 }
 
+/// One topic as `GET /api/topics` shows it.
 @derive(std.Json, Eq, Show)
 pub struct TopicInfo {
     pub name: str,
@@ -26,6 +28,7 @@ pub struct TopicInfo {
     pub expired: u64,
 }
 
+/// One subscription as `GET /api/subscriptions` shows it.
 @derive(std.Json, Eq, Show)
 pub struct SubscriptionInfo {
     pub name: str,
@@ -43,6 +46,7 @@ pub struct SubscriptionInfo {
     pub dead_letters: u64,
 }
 
+/// One open connection as `GET /api/clients` shows it.
 @derive(std.Json, Eq, Show)
 pub struct ClientInfo {
     pub id: u64,
@@ -69,8 +73,21 @@ pub struct PeerInfo {
     pub forwarded: u64,
     /// Messages that skipped it as owner because its link was down.
     pub fallbacks: u64,
+    /// How long its link has been up or down.
+    pub state_ms: u64 = 0,
+    /// Requests sent to it and not answered yet.
+    pub in_flight: u64 = 0,
+    /// Publishes forwarded to it, counted by how long its confirm took: one count per bound of
+    /// `FORWARD_BOUNDS_MS` (at most that many ms, above the bound before) and one for longer.
+    pub forward_ms: Vec<u64> = [],
+    /// The sum of those times.
+    pub forward_sum_ms: u64 = 0,
 }
 
+/// Bucket bounds of `arteria_cluster_forward_seconds`, in ms.
+pub const FORWARD_BOUNDS_MS: [u64; 12] = [1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000]
+
+/// This node's view of the cluster (`GET /api/cluster`).
 @derive(std.Json, Eq, Show)
 pub struct ClusterInfo {
     /// This node's id; empty when the broker is not in a cluster.
@@ -82,12 +99,14 @@ pub struct ClusterInfo {
     pub consumers: u64 = 0,
 }
 
+/// One message header in a peeked record.
 @derive(std.Json, Eq, Show)
 pub struct HeaderInfo {
     pub key: str,
     pub value: str,
 }
 
+/// One stored record as `GET /api/peek` shows it.
 @derive(std.Json, Eq, Show)
 pub struct RecordInfo {
     pub partition: u16,
@@ -111,6 +130,7 @@ priv fn uuid_of(id: arteria.wire.Id) -> str {
     "${h[0..8]}-${h[8..12]}-${h[12..16]}-${h[16..20]}-${h[20..32]}"
 }
 
+/// Every topic, broker topics included.
 pub fn Broker.topic_infos(b: Broker) -> Vec<TopicInfo> {
     let out: Vec<TopicInfo> = []
     for i in 0..b.topics.len() {
@@ -136,6 +156,7 @@ priv fn dlq_pending(b: Broker, si: u64) -> u64 {
     if end > floor { end - floor } else { 0 }
 }
 
+/// Every subscription with its lag and counters.
 pub fn Broker.subscription_infos(b: Broker) -> Vec<SubscriptionInfo> {
     let out: Vec<SubscriptionInfo> = []
     for si in 0..b.subs.len() {
@@ -180,15 +201,18 @@ pub fn Broker.client_infos(b: Broker, now_ms: u64) -> Vec<ClientInfo> {
     out
 }
 
-/// Recent log entries, oldest first, filtered by exact level and a substring, at most `count`.
-pub fn Broker.log_entries(b: Broker, count: u64, level: str, grep: str) -> Vec<LogEntry> {
+/// Recent log entries, oldest first, filtered by exact level, event and trace id and a
+/// substring, at most `f.count`.
+pub fn Broker.log_entries(b: Broker, f: LogFilter) -> Vec<LogEntry> {
     let matched: Vec<LogEntry> = []
     for e in b.logs {
-        if !level.is_empty() && e.level != level { continue }
-        if !grep.is_empty() && !e.line.contains(grep) && !e.msg.contains(grep) { continue }
+        if !f.level.is_empty() && e.level != f.level { continue }
+        if !f.event.is_empty() && e.event != f.event { continue }
+        if !f.trace_id.is_empty() && e.trace_id != f.trace_id { continue }
+        if !f.grep.is_empty() && !e.line.contains(f.grep) && !e.msg.contains(f.grep) { continue }
         matched.push(e.clone())
     }
-    let n = std.num.min(count, matched.len())
+    let n = std.num.min(f.count, matched.len())
     matched.slice(matched.len() - n, matched.len())
 }
 
@@ -207,8 +231,12 @@ priv fn record_info(partition: u16, r: arteria.store.Record) -> RecordInfo {
     }
 }
 
-/// Up to `count` (at most 1000) records of `topic`'s `partition` from offset `from`; with
-/// `.None`, from the oldest kept one (for a dead letter topic, the oldest not redriven or purged).
+/// The body bytes one peek reads at most; past them it stops after the record that crossed it.
+pub const PEEK_MAX_BYTES: u64 = 4_194_304
+
+/// Up to `count` (at most 1000) records of `topic`'s `partition` from offset `from`, stopping
+/// once their bodies pass `PEEK_MAX_BYTES`; with `.None`, from the oldest kept one (for a dead
+/// letter topic, the oldest not redriven or purged).
 pub fn Broker.peek(b: Broker, topic: str, partition: u16, from: Option<u64>, count: u64) -> Vec<RecordInfo> needs { std.sys.Fs } fails { AdminError } {
     let .Some(ti) = b.topic_index.lookup(topic) else { fail admin_err(404, "no topic $topic") }
     if partition >= b.topics[ti].partitions() { fail admin_err(404, "topic $topic has no partition $partition") }
@@ -218,7 +246,7 @@ pub fn Broker.peek(b: Broker, topic: str, partition: u16, from: Option<u64>, cou
         .None => std.num.max(start, dlq_floor_of(b, topic) ?? 0),
     }
     let n = std.num.min(count, 1000)
-    let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(partition, std.num.max(first, start), n, 0)
+    let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(partition, std.num.max(first, start), n, PEEK_MAX_BYTES)
     let records = match move got {
         .Ok(rs) => rs,
         .Err(e) => fail admin_err(500, std.text.show(e)),
@@ -258,28 +286,42 @@ pub fn Broker.redrive(mut b: Broker, subscription: str, offset: Option<u64>, now
         },
         .None => (floor, end),
     }
-    let copied = loop (at: u64 = from, n: u64 = 0) {
-        if at >= upto { break n }
+    // How far the copy got: the next offset to copy, how many were copied, and why it stopped
+    // early, if it did.
+    let (reached, copied, stopped) = loop (at: u64 = from, n: u64 = 0) {
+        if at >= upto { break (at, n, "") }
         let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[dlq].read_from(0, at, 256, 0)
         let records = match move got {
             .Ok(rs) => rs,
-            .Err(e) => fail admin_err(500, std.text.show(e)),
+            .Err(e) => break (at, n, std.text.show(e)),
         }
-        if records.is_empty() { break n }
+        if records.is_empty() { break (upto, n, "") }
         let next = loop (k: u64 = 0, last: u64 = at, count: u64 = n) {
-            if k == records.len() || records[k].offset >= upto { break (last, count) }
-            let r = records.get_cloned(k) ?? break (last, count)
-            let m = arteria.wire.Message { topic: redrive_name(subscription), key: r.key.clone(), id: r.id, headers: redriven_headers(r, now_ms), body: r.body.clone() }
-            let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[target].append(now_ms, m)
-            if put is .Err(e) { fail admin_err(507, "cannot write the redrive topic: ${std.text.show(e)}") }
-            continue(k + 1, r.offset + 1, count + 1)
+            if k == records.len() || records[k].offset >= upto { break (last, count, "") }
+            let record = records.get_cloned(k) ?? break (last, count, "")
+            let copy = arteria.wire.Message { topic: redrive_name(subscription), key: record.key.clone(), id: record.id, headers: redriven_headers(record, now_ms), body: record.body.clone() }
+            let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[target].append(now_ms, copy)
+            if put is .Err(err) { break (last, count, "cannot write the redrive topic: ${std.text.show(err)}") }
+            continue(k + 1, record.offset + 1, count + 1)
         }
+        if !next.2.is_empty() { break next }
         continue(next.0, next.1)
     }
     let synced: Result<(), arteria.store.Error> = try b.topics[target].sync()
-    if synced is .Err(e) { fail admin_err(500, "cannot sync the redrive topic: ${std.text.show(e)}") }
-    if offset.is_none() { set_dlq_floor(mut b, si, end)? }
-    note(mut b, "info", "dead letters redriven", [("subscription", subscription.clone()), ("count", "$copied")])
+    if synced is .Err(e) {
+        // Nothing of this redrive is kept, so running it again copies each message once.
+        let rolled: Result<(), arteria.store.Error> = try b.topics[target].rollback()
+        let also = if rolled is .Err(re) { "; dropping the copies failed too: ${std.text.show(re)}" } else { "" }
+        fail admin_err(500, "cannot sync the redrive topic: ${std.text.show(e)}$also")
+    }
+    // The floor moves past what was copied, also when the copy stopped early, so a retry
+    // starts where this one stopped instead of copying the same messages again.
+    if offset.is_none() && reached > floor { set_dlq_floor(mut b, si, std.num.min(reached, end))? }
+    if !stopped.is_empty() {
+        note(mut b, LogEvent.warn(EVENT_DEAD_LETTERS_PARTLY_REDRIVEN, "dead letters partly redriven", [("arteria.subscription.name", subscription.clone()), ("arteria.count", "$copied"), ("error.message", stopped.clone())]))
+        fail admin_err(507, "redrove $copied dead letters, then: $stopped")
+    }
+    note(mut b, LogEvent.info(EVENT_DEAD_LETTERS_REDRIVEN, "dead letters redriven", [("arteria.subscription.name", subscription.clone()), ("arteria.count", "$copied")]))
     copied
 }
 
@@ -296,14 +338,14 @@ pub fn Broker.purge(mut b: Broker, subscription: str) -> u64 needs { std.sys.Fs 
     let pending = dlq_pending(b, si)
     let dlq = b.topic_index.lookup(dlq_name(subscription)) ?? fail admin_err(500, "no dead letter topic")
     set_dlq_floor(mut b, si, b.topics[dlq].next_offset(0))?
-    note(mut b, "info", "dead letters purged", [("subscription", subscription.clone()), ("count", "$pending")])
+    note(mut b, LogEvent.info(EVENT_DEAD_LETTERS_PURGED, "dead letters purged", [("arteria.subscription.name", subscription.clone()), ("arteria.count", "$pending")]))
     pending
 }
 
 priv fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(to)?
+    let entries = std.sys.Fs.list(from)?
     let total = loop (i: u64 = 0, acc: u64 = 0) {
-        let entries = std.sys.Fs.list(from)?
         if i == entries.len() { break acc }
         let e = entries.get_cloned(i) ?? break acc
         let src = std.path.join(from, e.name)
@@ -329,27 +371,35 @@ priv fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sy
     total
 }
 
-/// Syncs everything, then copies the data directory to `<backup_dir>/arteria-<now_ms>`. The
-/// broker handles nothing else meanwhile, so the copy is consistent. Returns the copy's path.
-pub fn Broker.snapshot(mut b: Broker, now_ms: u64) -> str needs { std.sys.Fs } fails { AdminError } {
-    if b.cfg.backup_dir.is_empty() { fail admin_err(409, "backup_dir is not set in the config") }
+/// Fsyncs every topic, and every subscription's journal with the changes not journaled yet.
+/// Snapshots call it before copying, and a stopping broker before it closes its files.
+pub fn Broker.sync_all(mut b: Broker) needs { std.sys.Fs } fails { AdminError } {
     for i in 0..b.topics.len() {
         let r: Result<(), arteria.store.Error> = try b.topics[i].sync()
         if r is .Err(e) { fail admin_err(500, "cannot sync ${b.topic_specs[i].name}: ${std.text.show(e)}") }
     }
     for e in mut b.subs {
         let changes = e.sub.take_changes()
-        let r: Result<(), arteria.subs.StateError> = try {
-            if !changes.is_empty() { e.state.append(changes)? }
-            e.state.sync()?
+        let put: Result<(), arteria.subs.StateError> = try e.state.append(changes)
+        if put is .Err(err) {
+            e.sub.untake_changes(changes)
+            fail admin_err(500, "cannot sync ${e.spec.name}: ${std.text.show(err)}")
         }
+        let r: Result<(), arteria.subs.StateError> = try e.state.sync()
         if r is .Err(err) { fail admin_err(500, "cannot sync ${e.spec.name}: ${std.text.show(err)}") }
     }
+}
+
+/// Syncs everything, then copies the data directory to `<backup_dir>/arteria-<now_ms>`. The
+/// broker handles nothing else meanwhile, so the copy is consistent. Returns the copy's path.
+pub fn Broker.snapshot(mut b: Broker, now_ms: u64) -> str needs { std.sys.Fs } fails { AdminError } {
+    if b.cfg.backup_dir.is_empty() { fail admin_err(409, "backup_dir is not set in the config") }
+    b.sync_all()?
     let to = std.path.join(b.cfg.backup_dir, "arteria-$now_ms")
     let copied: Result<u64, std.sys.IoError> = try copy_tree(b.cfg.data_dir, to)
     match copied {
         .Ok(n) => {
-            note(mut b, "info", "snapshot written", [("path", to.clone()), ("bytes", "$n")])
+            note(mut b, LogEvent.info(EVENT_SNAPSHOT_WRITTEN, "snapshot written", [("arteria.path", to.clone()), ("arteria.bytes", "$n")]))
             to
         },
         .Err(e) => fail admin_err(500, "snapshot failed: ${std.text.show(e.kind)} ${e.path}"),
@@ -366,72 +416,85 @@ priv fn metric(mut out: str, name: str, kind: str, help: str) {
     out.push("# HELP $name $help\n# TYPE $name $kind\n")
 }
 
+/// A metric with one value per `key` label.
+priv struct Series {
+    name: str,
+    /// `gauge` or `counter`.
+    kind: str,
+    help: str,
+    key: str,
+}
+
+/// `m` with `rows`: each label value and its number.
+priv fn series(mut out: str, m: Series, rows: Vec<(str, u64)>) {
+    metric(mut out, m.name, m.kind, m.help)
+    for r in rows {
+        out.push("${m.name}{${m.key}=\"${label(r.0)}\"} ${r.1}\n")
+    }
+}
+
+/// `ms` as seconds in decimal: `1500` is `1.5`, `5` is `0.005`.
+pub fn seconds(ms: u64) -> str {
+    let frac = ms % 1000
+    if frac == 0 { return "${ms / 1000}" }
+    let digits = "${1000 + frac}"[1..4].clone()
+    let trimmed = loop (end: u64 = 3) {
+        if end == 1 || digits.byte(end - 1) != '0' { break digits[0..end].clone() }
+        continue(end - 1)
+    }
+    "${ms / 1000}.$trimmed"
+}
+
 /// Prometheus text exposition (version 0.0.4) of the broker's counters and gauges.
 pub fn Broker.metrics(b: Broker, connections: u64) -> str {
     let out = ""
     metric(mut out, "arteria_connections", "gauge", "Open client connections.")
     out.push("arteria_connections $connections\n")
     let topics = b.topic_infos()
-    metric(mut out, "arteria_topic_messages", "gauge", "Records stored per topic.")
-    for t in topics {
-        out.push("arteria_topic_messages{topic=\"${label(t.name)}\"} ${t.messages}\n")
-    }
-    metric(mut out, "arteria_topic_bytes", "gauge", "Record bytes stored per topic.")
-    for t in topics {
-        out.push("arteria_topic_bytes{topic=\"${label(t.name)}\"} ${t.bytes}\n")
-    }
-    metric(mut out, "arteria_published_total", "counter", "Messages accepted per topic since start.")
-    for t in topics {
-        out.push("arteria_published_total{topic=\"${label(t.name)}\"} ${t.published}\n")
-    }
-    metric(mut out, "arteria_expired_total", "counter", "Records deleted by max_age since start, acked or not.")
-    for t in topics {
-        out.push("arteria_expired_total{topic=\"${label(t.name)}\"} ${t.expired}\n")
-    }
+    series(mut out, Series { name: "arteria_topic_messages", kind: "gauge", help: "Records stored per topic.", key: "topic" }, [(t.name.clone(), t.messages) for t in topics])
+    series(mut out, Series { name: "arteria_topic_bytes", kind: "gauge", help: "Record bytes stored per topic.", key: "topic" }, [(t.name.clone(), t.bytes) for t in topics])
+    series(mut out, Series { name: "arteria_published_total", kind: "counter", help: "Messages accepted per topic since start.", key: "topic" }, [(t.name.clone(), t.published) for t in topics])
+    series(mut out, Series { name: "arteria_expired_total", kind: "counter", help: "Records deleted by max_age since start, acked or not.", key: "topic" }, [(t.name.clone(), t.expired) for t in topics])
     let subs = b.subscription_infos()
-    metric(mut out, "arteria_subscription_lag", "gauge", "Messages stored and not done per subscription.")
-    for s in subs {
-        out.push("arteria_subscription_lag{subscription=\"${label(s.name)}\"} ${s.lag}\n")
-    }
-    metric(mut out, "arteria_subscription_in_flight", "gauge", "Deliveries leased to consumers.")
-    for s in subs {
-        out.push("arteria_subscription_in_flight{subscription=\"${label(s.name)}\"} ${s.in_flight}\n")
-    }
-    metric(mut out, "arteria_subscription_retrying", "gauge", "Messages waiting for a retry.")
-    for s in subs {
-        out.push("arteria_subscription_retrying{subscription=\"${label(s.name)}\"} ${s.retrying}\n")
-    }
-    metric(mut out, "arteria_subscription_consumers", "gauge", "Connected consumers.")
-    for s in subs {
-        out.push("arteria_subscription_consumers{subscription=\"${label(s.name)}\"} ${s.consumers}\n")
-    }
-    metric(mut out, "arteria_delivered_total", "counter", "Deliveries since start, retries included.")
-    for s in subs {
-        out.push("arteria_delivered_total{subscription=\"${label(s.name)}\"} ${s.delivered}\n")
-    }
-    metric(mut out, "arteria_dead_lettered_total", "counter", "Messages dead-lettered since start.")
-    for s in subs {
-        out.push("arteria_dead_lettered_total{subscription=\"${label(s.name)}\"} ${s.dead_lettered}\n")
-    }
-    metric(mut out, "arteria_dead_letters", "gauge", "Dead letters not redriven or purged.")
-    for s in subs {
-        out.push("arteria_dead_letters{subscription=\"${label(s.name)}\"} ${s.dead_letters}\n")
+    series(mut out, Series { name: "arteria_subscription_lag", kind: "gauge", help: "Messages stored and not done per subscription.", key: "subscription" }, [(s.name.clone(), s.lag) for s in subs])
+    series(mut out, Series { name: "arteria_subscription_in_flight", kind: "gauge", help: "Deliveries leased to consumers.", key: "subscription" }, [(s.name.clone(), s.in_flight) for s in subs])
+    series(mut out, Series { name: "arteria_subscription_retrying", kind: "gauge", help: "Messages waiting for a retry.", key: "subscription" }, [(s.name.clone(), s.retrying) for s in subs])
+    series(mut out, Series { name: "arteria_subscription_consumers", kind: "gauge", help: "Connected consumers.", key: "subscription" }, [(s.name.clone(), s.consumers) for s in subs])
+    series(mut out, Series { name: "arteria_delivered_total", kind: "counter", help: "Deliveries since start, retries included.", key: "subscription" }, [(s.name.clone(), s.delivered) for s in subs])
+    series(mut out, Series { name: "arteria_dead_lettered_total", kind: "counter", help: "Messages dead-lettered since start.", key: "subscription" }, [(s.name.clone(), s.dead_lettered) for s in subs])
+    series(mut out, Series { name: "arteria_dead_letters", kind: "gauge", help: "Dead letters not redriven or purged.", key: "subscription" }, [(s.name.clone(), s.dead_letters) for s in subs])
+    series(mut out, Series { name: "arteria_logs_emitted_total", kind: "counter", help: "Log entries emitted per level since start.", key: "level" }, [("debug", b.log_emitted_debug), ("info", b.log_emitted_info), ("warn", b.log_emitted_warn), ("error", b.log_emitted_error)])
+    if b.log_export_metrics.enabled {
+        metric(mut out, "arteria_log_export_sent_total", "counter", "Log records exported to OTLP since start.")
+        out.push("arteria_log_export_sent_total ${b.log_export_metrics.sent}\n")
+        metric(mut out, "arteria_log_export_failed_total", "counter", "Log records whose OTLP export failed after retries.")
+        out.push("arteria_log_export_failed_total ${b.log_export_metrics.failed}\n")
+        metric(mut out, "arteria_log_export_dropped_total", "counter", "Log records dropped because the export queue was full or closed.")
+        out.push("arteria_log_export_dropped_total ${b.log_export_metrics.dropped}\n")
+        metric(mut out, "arteria_log_export_queue", "gauge", "Log records waiting in the OTLP export queue.")
+        out.push("arteria_log_export_queue ${b.log_export_metrics.queued}\n")
+        metric(mut out, "arteria_log_export_last_success_timestamp_seconds", "gauge", "Unix time of the last successful OTLP log export.")
+        out.push("arteria_log_export_last_success_timestamp_seconds ${b.log_export_metrics.last_success_seconds}\n")
     }
     if !b.cluster.nodes.is_empty() {
         let peers = b.cluster.nodes.filter { n => !n.me }
-        metric(mut out, "arteria_cluster_link_up", "gauge", "Whether the link to a peer is open.")
+        series(mut out, Series { name: "arteria_cluster_link_up", kind: "gauge", help: "Whether the link to a peer is open.", key: "peer" }, [(n.node.clone(), if n.up { 1 } else { 0 }) for n in peers])
+        series(mut out, Series { name: "arteria_cluster_forwarded_total", kind: "counter", help: "Messages this node sent to a peer as entry node.", key: "peer" }, [(n.node.clone(), n.forwarded) for n in peers])
+        metric(mut out, "arteria_cluster_forward_seconds", "histogram", "Time from forwarding a publish to a peer to its confirm, per forwarded request.")
         for n in peers {
-            let up: u64 = if n.up { 1 } else { 0 }
-            out.push("arteria_cluster_link_up{peer=\"${label(n.node)}\"} $up\n")
+            let peer = label(n.node)
+            let total = loop (k: u64 = 0, acc: u64 = 0) {
+                if k >= n.forward_ms.len() { break acc }
+                if k < FORWARD_BOUNDS_MS.len() {
+                    out.push("arteria_cluster_forward_seconds_bucket{peer=\"$peer\",le=\"${seconds(FORWARD_BOUNDS_MS[k])}\"} ${acc + n.forward_ms[k]}\n")
+                }
+                continue(k + 1, acc + n.forward_ms[k])
+            }
+            out.push("arteria_cluster_forward_seconds_bucket{peer=\"$peer\",le=\"+Inf\"} $total\n")
+            out.push("arteria_cluster_forward_seconds_sum{peer=\"$peer\"} ${seconds(n.forward_sum_ms)}\n")
+            out.push("arteria_cluster_forward_seconds_count{peer=\"$peer\"} $total\n")
         }
-        metric(mut out, "arteria_cluster_forwarded_total", "counter", "Messages this node sent to a peer as entry node.")
-        for n in peers {
-            out.push("arteria_cluster_forwarded_total{peer=\"${label(n.node)}\"} ${n.forwarded}\n")
-        }
-        metric(mut out, "arteria_cluster_fallback_total", "counter", "Messages that skipped a node as owner because it was unreachable.")
-        for n in b.cluster.nodes {
-            out.push("arteria_cluster_fallback_total{node=\"${label(n.node)}\"} ${n.fallbacks}\n")
-        }
+        series(mut out, Series { name: "arteria_cluster_fallback_total", kind: "counter", help: "Messages that skipped a node as owner because it was unreachable.", key: "node" }, [(n.node.clone(), n.fallbacks) for n in b.cluster.nodes])
         metric(mut out, "arteria_cluster_conflicts_total", "counter", "Declares a peer refused during topology merge.")
         out.push("arteria_cluster_conflicts_total ${b.cluster.conflicts}\n")
         metric(mut out, "arteria_cluster_consumers", "gauge", "Client consumers this node runs on the cluster.")
@@ -443,4 +506,9 @@ pub fn Broker.metrics(b: Broker, connections: u64) -> str {
 /// The cluster view the admin API and metrics show; the server sets it before each request.
 pub fn Broker.set_cluster(mut b: Broker, move info: ClusterInfo) {
     b.cluster = info
+}
+
+/// The OTLP log-export counters the server last read from the exporter; shown by `/metrics`.
+pub fn Broker.set_log_export_metrics(mut b: Broker, m: LogExportMetrics) {
+    b.log_export_metrics = m
 }

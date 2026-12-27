@@ -22,7 +22,7 @@ priv fn post(mut b: Broker, path: str, token: str) -> HttpResponse needs { std.s
 
 test "requests parse, with percent-decoded query values and the bearer token" {
     let raw = std.bytes.of_str("GET /api/peek?topic=%24dlq.works-a&count=5 HTTP/1.1\r\nauthorization: Bearer abc \r\n\r\n")
-    let .Some(.Ok(r)) = parse_request(raw) else { fail CtlError { text: "no request" } }
+    let .Some(.Ok(r)) = parse_request(raw) else { fail arteria.cli.CliError { text: "no request" } }
     assert r.method == "GET" && r.path == "/api/peek" && r.bearer == "abc"
     assert r.query == [("topic", "$$dlq.works-a"), ("count", "5")]
     assert parse_request(std.bytes.of_str("GET / HTTP/1.1\r\n")) == .None
@@ -30,7 +30,7 @@ test "requests parse, with percent-decoded query values and the bearer token" {
     assert bad is .Some(.Err(_))
     assert percent_decode("a%2Fb+c") == .Some("a/b c")
     assert percent_decode("%2") == .None
-    assert percent_encode("$$dlq.a b") == "%24dlq.a%20b"
+    assert arteria.cli.percent_encode("$$dlq.a b") == "%24dlq.a%20b"
 }
 
 test "health, ready and metrics are open; the API needs an admin token" {
@@ -129,8 +129,8 @@ test "admin clients and logs endpoints report sessions and recent log entries" {
         b.client_opened(7, 900)
         b.client_ready(7, "works-app", "app")
         b.client_status(7, "ready", 0)
-        b.push_log(1000, LogEvent { level: "info", msg: "topic declared", fields: [("topic", "T")] }, "ts=t level=info msg=\"topic declared\" topic=T")
-        b.push_log(1100, LogEvent { level: "warn", msg: "boom", fields: [] }, "ts=t level=warn msg=boom")
+        b.push_log(1000, LogEvent { event: "arteria.topic.declared", level: "info", msg: "topic declared", fields: [("arteria.topic.name", "T")] }, "ts=t level=info msg=\"topic declared\" arteria.topic.name=T")
+        b.push_log(1100, LogEvent { event: "arteria.serve.stopped", level: "warn", msg: "boom", fields: [], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }, "ts=t level=warn msg=boom")
         let clients = get(mut b, "/api/clients", "ops")
         assert clients.status == 200
         assert clients.body.contains("\"name\":\"works-app\"") && clients.body.contains("\"token\":\"app\"")
@@ -138,11 +138,24 @@ test "admin clients and logs endpoints report sessions and recent log entries" {
         assert get(mut b, "/api/clients", "a").status == 401
         let last = get(mut b, "/api/logs?count=1", "ops")
         assert last.status == 200 && last.body.contains("msg=boom") && !last.body.contains("topic declared")
+        assert last.body.contains("\"event\":\"arteria.serve.stopped\"") && last.body.contains("\"severity_number\":13") && last.body.contains("\"fields\":")
         let info = get(mut b, "/api/logs?level=info", "ops")
         assert info.body.contains("topic declared") && !info.body.contains("msg=boom")
         let grep = get(mut b, "/api/logs?grep=declared", "ops")
         assert grep.body.contains("topic declared") && !grep.body.contains("msg=boom")
+        let by_event = get(mut b, "/api/logs?event=arteria.topic.declared", "ops")
+        assert by_event.body.contains("topic declared") && !by_event.body.contains("msg=boom")
+        let by_trace = get(mut b, "/api/logs?trace_id=4bf92f3577b34da6a3ce929d0e0e4736", "ops")
+        assert by_trace.body.contains("msg=boom") && !by_trace.body.contains("topic declared")
         assert get(mut b, "/api/logs?count=1001", "ops").status == 400
+        let m = get(mut b, "/metrics", "").body
+        assert m.contains("arteria_logs_emitted_total{level=\"info\"} 1")
+        assert m.contains("arteria_logs_emitted_total{level=\"warn\"} 1")
+        b.set_log_export_metrics(LogExportMetrics { enabled: true, sent: 5, failed: 2, dropped: 3, queued: 4, last_success_seconds: 99 })
+        let m2 = get(mut b, "/metrics", "").body
+        assert m2.contains("arteria_log_export_sent_total 5") && m2.contains("arteria_log_export_failed_total 2")
+        assert m2.contains("arteria_log_export_dropped_total 3") && m2.contains("arteria_log_export_queue 4")
+        assert m2.contains("arteria_log_export_last_success_timestamp_seconds 99")
         b.disconnect(7, 1200)
         assert !get(mut b, "/api/clients", "ops").body.contains("works-app")
         b.close()
@@ -150,32 +163,78 @@ test "admin clients and logs endpoints report sessions and recent log entries" {
 }
 
 test "log lines are logfmt with quoted values where needed" {
-    let line = logfmt("2026-12-25T00:00:00Z", LogEvent { level: "warn", msg: "dead-lettered", fields: [("subscription", "works-a"), ("reason", "say \"no\"")] })
-    assert line == "ts=2026-12-25T00:00:00Z level=warn msg=dead-lettered subscription=works-a reason=\"say \\\"no\\\"\""
-    assert logfmt("t", LogEvent { level: "info", msg: "two words" }) == "ts=t level=info msg=\"two words\""
+    let line = logfmt("2026-12-25T00:00:00Z", LogEvent { event: "arteria.message.dead_lettered", level: "warn", msg: "dead-lettered", fields: [("arteria.subscription.name", "works-a"), ("arteria.reason", "say \"no\"")] })
+    assert line == "ts=2026-12-25T00:00:00Z level=warn msg=dead-lettered arteria.subscription.name=works-a arteria.reason=\"say \\\"no\\\"\""
+    assert logfmt("t", LogEvent { event: "arteria.serve.stopped", level: "info", msg: "two words" }) == "ts=t level=info msg=\"two words\""
+    let traced = LogEvent { event: "arteria.message.dead_lettered", level: "warn", msg: "boom", trace_id: "0123456789abcdef0123456789abcdef", span_id: "0123456789abcdef" }
+    assert logfmt("t", traced) == "ts=t level=warn msg=boom trace_id=0123456789abcdef0123456789abcdef span_id=0123456789abcdef"
 }
 
-test "ctl arguments map to admin requests" {
-    let args: Vec<str> = ["--token", "ops", "dlq", "works-a", "--count", "3"]
-    let a = parse_ctl(args, .None, .None)?
-    assert a.admin == "127.0.0.1:5681" && a.token == "ops"
-    assert ctl_request(a)? == ("GET", "/api/peek?topic=%24dlq.works-a&count=3")
-    let r: Vec<str> = ["redrive", "works-a", "--offset", "4"]
-    assert ctl_request(parse_ctl(r, .Some("10.0.0.1:9"), .None)?)? == ("POST", "/api/redrive?subscription=works-a&offset=4")
-    let none: Vec<str> = []
-    let refused = try {
-        let _ = parse_ctl(none, .None, .None)?
-        false
-    } catch {
-        CtlError { .. } => true,
+test "events are unique, severities map to OTel numbers, and entries stay bounded" {
+    let seen: Set<str> = Set.new()
+    for name in LOG_EVENTS {
+        assert seen.insert(name.clone())
     }
-    assert refused
-    let clients: Vec<str> = ["--token", "ops", "clients"]
-    assert ctl_request(parse_ctl(clients, .None, .None)?)? == ("GET", "/api/clients")
-    let logs: Vec<str> = ["logs", "--count", "20", "--level", "warn", "--grep", "dead"]
-    assert ctl_request(parse_ctl(logs, .None, .None)?)? == ("GET", "/api/logs?count=20&level=warn&grep=dead")
-    let table = status_table([TopicInfo { name: "T", partitions: 2, messages: 5, bytes: 100, max_bytes: 0, max_age_ms: 0, published: 5, expired: 0 }], [])
-    assert table.contains("T") && table.contains("SUBSCRIPTION")
+    assert LOG_EVENTS.len() == 28
+    assert severity_number("debug") == 5 && severity_number("info") == 9 && severity_number("warn") == 13 && severity_number("error") == 17
+    let many: Vec<(str, str)> = []
+    for i in 0..40 {
+        many.push(("k$i", "v$i"))
+    }
+    let cut = bounded_fields(many)
+    assert cut.len() == LOG_MAX_FIELDS
+    assert cut[LOG_MAX_FIELDS - 1].key == "truncated" && cut[LOG_MAX_FIELDS - 1].value == "true"
+    assert truncate_utf8("abcdef", 3) == "abc"
+    let entry = LogEntry { seq: 1, ts_ms: 10, level: "warn", msg: "m", line: "l", event: "arteria.admin.refused", severity_number: 13, fields: [LogField { key: "arteria.path", value: "/x" }], trace_id: "t", span_id: "s", trace_flags: 1 }
+    let encoded = std.json.encode(entry)
+    assert encoded.contains("\"event\":\"arteria.admin.refused\"") && encoded.contains("\"key\":\"arteria.path\"") && encoded.contains("\"severity_number\":13")
+}
+
+test "traceparent parses strict W3C values and rejects malformed ones" {
+    let t = parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") ?? TraceContext {}
+    assert t.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" && t.span_id == "00f067aa0ba902b7" && t.trace_flags == 1
+    assert parse_traceparent(" \t00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-00  ").is_some()
+    assert parse_traceparent("01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra").is_some()
+    assert parse_traceparent("ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-00000000000000000000000000000000-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01") is .None
+    assert parse_traceparent("00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
+    assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .None
+    assert parse_traceparent("nope") is .None
+    assert level_enabled("info", "warn") && !level_enabled("warn", "info")
+}
+
+test "JSON log lines follow the OTel shape with resource, scope and trace ids" {
+    let e = LogEvent { event: EVENT_MESSAGE_DEAD_LETTERED, level: "warn", msg: "dead-lettered", fields: [("arteria.subscription.name", "works-a")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
+    let s = LogSettings { format: "json", level: "info", service_name: "arteria-test", environment: "prod", instance_id: "node-a" }
+    let line = log_json("2026-12-25T00:00:00Z", e, s)
+    assert line == "{\"timestamp\":\"2026-12-25T00:00:00Z\",\"observedTimestamp\":\"2026-12-25T00:00:00Z\",\"severityText\":\"WARN\",\"severityNumber\":13,\"body\":\"dead-lettered\",\"attributes\":{\"event.name\":\"arteria.message.dead_lettered\",\"arteria.subscription.name\":\"works-a\"},\"resource\":{\"service.name\":\"arteria-test\",\"service.version\":\"0.1.0\",\"service.instance.id\":\"node-a\",\"deployment.environment.name\":\"prod\"},\"scope\":{\"name\":\"arteria\",\"version\":\"0.1.0\"},\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"traceFlags\":1}"
+    let plain = LogEvent { event: EVENT_SERVE_STOPPED, level: "info", msg: "say \"hi\"" }
+    let s2 = LogSettings { instance_id: "" }
+    let line2 = log_json("t", plain, s2)
+    assert line2.contains("\"severityText\":\"INFO\",\"severityNumber\":9,\"body\":\"say \\\"hi\\\"\"")
+    assert !line2.contains("traceId") && !line2.contains("deployment.environment.name") && !line2.contains("service.instance.id")
+}
+
+test "admin requests carry trace context into refusal logs" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        let raw = std.bytes.of_str("GET /api/topics HTTP/1.1\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\r\n")
+        let .Some(.Ok(r)) = parse_request(raw) else { fail arteria.cli.CliError { text: "no request" } }
+        assert r.trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" && r.span_id == "00f067aa0ba902b7" && r.trace_flags == 1
+        assert b.http(r, 3, 1000).status == 401
+        let events = b.take_events()
+        assert events.len() == 1 && events[0].event == EVENT_ADMIN_REFUSED && events[0].trace_id == "4bf92f3577b34da6a3ce929d0e0e4736"
+        let dup = std.bytes.of_str("GET /api/topics HTTP/1.1\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\ntraceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01\r\n\r\n")
+        let .Some(.Ok(r2)) = parse_request(dup) else { fail arteria.cli.CliError { text: "no request" } }
+        assert r2.trace_id.is_empty() && r2.span_id.is_empty() && r2.trace_flags == 0
+        b.close()
+    }
+}
+
+test "milliseconds print as seconds" {
+    assert seconds(0) == "0" && seconds(5) == "0.005" && seconds(250) == "0.25"
+    assert seconds(1_000) == "1" && seconds(2_500) == "2.5" && seconds(6_003) == "6.003"
 }
 
 test "the cluster view shows in the API and the metrics" {
@@ -184,7 +243,7 @@ test "the cluster view shows in the API and the metrics" {
         assert !get(mut b, "/metrics", "").body.contains("arteria_cluster")
         let nodes: Vec<PeerInfo> = [
             PeerInfo { node: "a", addr: "10.0.0.1:5680", me: true, up: true, drain: false, forwarded: 0, fallbacks: 0 },
-            PeerInfo { node: "b", addr: "10.0.0.2:5680", me: false, up: false, drain: false, forwarded: 7, fallbacks: 3 },
+            PeerInfo { node: "b", addr: "10.0.0.2:5680", me: false, up: false, drain: false, forwarded: 7, fallbacks: 3, state_ms: 65_000, forward_ms: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], forward_sum_ms: 6_003 },
         ]
         b.set_cluster(ClusterInfo { node: "a", nodes, conflicts: 1, consumers: 2 })
         let api = get(mut b, "/api/cluster", "ops")
@@ -196,8 +255,23 @@ test "the cluster view shows in the API and the metrics" {
         assert m.contains("arteria_cluster_forwarded_total{peer=\"b\"} 7")
         assert m.contains("arteria_cluster_fallback_total{node=\"b\"} 3")
         assert m.contains("arteria_cluster_conflicts_total 1")
-        let table = cluster_table(back)
+        assert m.contains("# TYPE arteria_cluster_forward_seconds histogram")
+        assert m.contains("arteria_cluster_forward_seconds_bucket{peer=\"b\",le=\"0.001\"} 2")
+        assert m.contains("arteria_cluster_forward_seconds_bucket{peer=\"b\",le=\"0.002\"} 3")
+        assert m.contains("arteria_cluster_forward_seconds_bucket{peer=\"b\",le=\"5\"} 3")
+        assert m.contains("arteria_cluster_forward_seconds_bucket{peer=\"b\",le=\"+Inf\"} 4")
+        assert m.contains("arteria_cluster_forward_seconds_sum{peer=\"b\"} 6.003")
+        assert m.contains("arteria_cluster_forward_seconds_count{peer=\"b\"} 4")
+        assert !m.contains("arteria_cluster_forward_seconds_count{peer=\"a\"}")
+        let table = arteria.cli.cluster_table(back)
         assert table.contains("down") && table.contains("self") && table.contains("conflicts 1")
-        assert cluster_table(ClusterInfo {}) == "not in a cluster\n"
+        assert table.contains("FOR") && table.contains("1m05s") && table.contains("1500ms")
+        assert arteria.cli.cluster_table(ClusterInfo {}) == "not in a cluster\n"
     }
+}
+
+test "broker topic names come from one place" {
+    assert dlq_subscription(dlq_name("works-a")) == .Some("works-a")
+    assert dlq_subscription(redrive_name("works-a")).is_none() && dlq_subscription(dlq_name("")).is_none()
+    assert is_internal_topic(dlq_name("x")) && is_internal_topic(redrive_name("x")) && !is_internal_topic("T")
 }

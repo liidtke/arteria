@@ -9,18 +9,26 @@ priv const DEBUG: bool = false
 
 priv const NODE_IDS: [str; 5] = ["a", "b", "c", "d", "e"]
 
+/// Runs of the randomized cluster test, and steps in each.
+priv const SIM_SEEDS: u64 = 12
+priv const SIM_STEPS: u64 = 120
+
+/// Seeds of each power loss test.
+priv const CRASH_SEEDS: u64 = 8
+
 priv fn nodes_of(n: u64) -> Vec<arteria.ClusterNode> {
     [arteria.ClusterNode { id: NODE_IDS[i], addr: "127.0.0.1", port: (5680 + i).to_u16() } for i in 0..n]
 }
 
-priv fn node_cfg(n: u64, i: u64) -> arteria.Config {
+priv fn node_cfg_with(n: u64, i: u64, sync: arteria.SyncPolicy) -> arteria.Config {
     let app = arteria.Token { name: "app", digest: arteria.token_digest("a").to_vec(), publish: ["*"], consume: ["*"], declare: true }
     let reader = arteria.Token { name: "reader", digest: arteria.token_digest("r").to_vec(), consume: ["works-*"] }
     let peer = arteria.Token { name: "cluster", digest: arteria.token_digest("p").to_vec(), peer: true }
     arteria.Config {
         data_dir: "/data/${NODE_IDS[i]}",
-        // No fsync, so nothing forks: the tests run on the native engine with `PoolTasks`.
-        sync: .Off,
+        // `.Off` in most tests: no fsync, so nothing forks and they run on the native engine with
+        // `PoolTasks`. The crash tests use `.Group`.
+        sync,
         tokens: [app, reader, peer],
         cluster: arteria.ClusterConfig { node: NODE_IDS[i], nodes: nodes_of(n) },
     }
@@ -51,13 +59,19 @@ priv struct Sim {
     silent: Set<u64>,
     got: Vec<Got>,
     now: u64,
+    /// Every node's sync policy.
+    sync: arteria.SyncPolicy,
 }
 
 priv fn sim(n: u64) -> Sim needs { std.sys.Fs } fails { arteria.OpenError } {
-    let s = Sim { brokers: [], routers: [], cut: [], silent: [], got: [], now: 0 }
+    sim_with(n, .Off)?
+}
+
+priv fn sim_with(n: u64, sync: arteria.SyncPolicy) -> Sim needs { std.sys.Fs } fails { arteria.OpenError } {
+    let s = Sim { brokers: [], routers: [], cut: [], silent: [], got: [], now: 0, sync }
     for i in 0..n {
-        s.brokers.push(arteria.Broker.open(node_cfg(n, i), std.crypto.SipKey.from_bytes([0; 16]))?)
-        s.routers.push(Router.new(node_cfg(n, i)))
+        s.brokers.push(arteria.Broker.open(node_cfg_with(n, i, sync), std.crypto.SipKey.from_bytes([0; 16]))?)
+        s.routers.push(Router.new(node_cfg_with(n, i, sync), 0))
     }
     for a in 0..n {
         for b in 0..n {
@@ -65,6 +79,11 @@ priv fn sim(n: u64) -> Sim needs { std.sys.Fs } fails { arteria.OpenError } {
         }
     }
     s
+}
+
+/// Node `node` as router `from` sees it, through the admin view.
+priv fn seen(s: Sim, from: u64, node: u64) -> arteria.PeerInfo {
+    s.routers[from].info(s.now).nodes[node].clone()
 }
 
 priv fn lost(s: Sim, a: u64, b: u64) -> bool {
@@ -150,6 +169,23 @@ priv fn open_link(mut s: Sim, a: u64, b: u64) {
     let _ = s.cut.remove(pair(a, b))
     s.routers[a].link_up(b, s.brokers[a].declares(), s.now)
     s.routers[b].link_up(a, s.brokers[b].declares(), s.now)
+}
+
+/// Node `node` starts again on what its disk kept: its links close, its broker and router are
+/// new, its clients are gone, and its links open again.
+priv fn restart(mut s: Sim, node: u64) needs { std.sys.Fs } fails { arteria.OpenError } {
+    let n = s.brokers.len()
+    for o in 0..n {
+        if o != node { close_link(mut s, node, o) }
+    }
+    let cfg = node_cfg_with(n, node, s.sync)
+    s.brokers[node] = arteria.Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]))?
+    s.routers[node] = Router.new(cfg, s.now)
+    let rest = std.mem.take(mut s.got)
+    s.got = rest.filter { g => g.node != node }
+    for o in 0..n {
+        if o != node { open_link(mut s, node, o) }
+    }
 }
 
 priv fn msg(topic: str, key: str, n: u64) -> arteria.wire.Message {
@@ -270,7 +306,7 @@ test "a publish is split over the owners and confirmed in order" {
         assert stored(s) == 30
         let holding = [i for i in 0..3].filter { i => s.brokers[i].stored("T") > 0 }
         assert holding.len() >= 2
-        assert count_forwarded(s.routers[0], 1) + count_forwarded(s.routers[0], 2) == 30 - s.brokers[0].stored("T")
+        assert seen(s, 0, 1).forwarded + seen(s, 0, 2).forwarded == 30 - s.brokers[0].stored("T")
         // The same ids again take the same routes and are recognized.
         let again: Vec<arteria.wire.Message> = [msg("T", "", k) for k in 0..30]
         request(mut s, 0, 1, 10, .Publish(again))
@@ -307,7 +343,7 @@ test "an unreachable owner's messages go to the next node" {
         let codes = confirm_codes(take(mut s, 0, 1), 9)
         assert codes.len() == 40 && codes.filter { c => c != 0 }.is_empty()
         assert s.brokers[2].stored("T") == 0
-        assert count_fallbacks(s.routers[0], 2) > 0
+        assert seen(s, 0, 2).fallbacks > 0
         open_link(mut s, 0, 2)
         request(mut s, 1, 2, 1, .Subscribe { subscription: "works-s", credit: 5 })
         let seen = consume(mut s, 1, 2, 5, 40, 200)
@@ -327,7 +363,7 @@ test "a peer that stops answering is cut off and its publishes go elsewhere" {
         s.now += 5_000
         s.routers[0].tick(s.brokers[0], s.now)
         assert s.routers[0].take_closes() == [2]
-        assert !link_is_up(s.routers[0], 2)
+        assert !seen(s, 0, 2).up
         pump(mut s)
         let codes = confirm_codes(take(mut s, 0, 1), 9)
         assert codes.len() == 30 && codes.filter { c => c != 0 }.is_empty()
@@ -459,7 +495,7 @@ test "declares reach every node, and nodes that missed them merge on reconnect" 
         for i in 0..3 {
             assert s.brokers[i].partitions_of("Y") == .Some(1)
         }
-        assert count_conflicts(s.routers[0]) + count_conflicts(s.routers[2]) > 0
+        assert s.routers[0].info(s.now).conflicts + s.routers[2].info(s.now).conflicts > 0
         // A declare that conflicts somewhere is refused to the client.
         request(mut s, 0, 1, 3, .DeclareTopic { name: "X", partitions: 2, max_bytes: 0, max_age_ms: 0 })
         let f = take(mut s, 0, 1)
@@ -482,7 +518,7 @@ priv fn next_rand(seed: u64) -> u64 {
 /// with every link back, every confirmed message has been delivered and nothing is left.
 test "random link failures keep credit and lose no confirmed message" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
-        for seed in 1..13 {
+        for seed in 1..SIM_SEEDS + 1 {
             let s = sim(3)?
             declare(mut s, 4)
             let credits: Vec<u32> = [1 + (seed % 3).to_u32(), 2]
@@ -495,7 +531,7 @@ test "random link failures keep credit and lose no confirmed message" {
             // Per consumer: tags it holds and the step it got each.
             let holding: Vec<Vec<(u64, u64)>> = [[], []]
             let next_id: u64 = 0
-            for step in 0..120 {
+            for step in 0..SIM_STEPS {
                 rng = next_rand(rng)
                 let op = rng % 10
                 if op < 4 {
@@ -587,10 +623,143 @@ test "the router reports its view of the cluster" {
         close_link(mut s, 0, 2)
         request(mut s, 0, 1, 9, .Publish([msg("T", "", k) for k in 0..30]))
         request(mut s, 0, 2, 1, .Subscribe { subscription: "works-s", credit: 1 })
-        let info = s.routers[0].info()
+        let info = s.routers[0].info(s.now)
         assert info.node == "a" && info.consumers == 1
         assert info.nodes[0].me && info.nodes[1].up && !info.nodes[2].up
-        assert info.nodes[2].fallbacks == count_fallbacks(s.routers[0], 2) && info.nodes[2].fallbacks > 0
-        assert info.nodes[1].forwarded == count_forwarded(s.routers[0], 1)
+        assert info.nodes[2].fallbacks > 0 && info.nodes[1].forwarded > 0
+        assert info.nodes[1].forwarded + info.nodes[2].forwarded + s.brokers[0].stored("T") == 30
+        assert info.nodes[1].in_flight == 0 && info.nodes[1].forward_sum_ms == 0
     }
+}
+
+test "the router times forwards and link changes" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+        let s = sim(2)?
+        declare(mut s, 8)
+        s.now = 1_000
+        close_link(mut s, 0, 1)
+        s.now = 1_500
+        open_link(mut s, 0, 1)
+        pump(mut s)
+        s.now = 2_000
+        // Sent at 2,000 and confirmed 30 ms later: the 50 ms bucket.
+        s.routers[0].handle(s.brokers[0], 1, 0, arteria.wire.Frame { corr: 9, body: .Publish([msg("T", "", k) for k in 0..40]) }, s.now)
+        let waiting = s.routers[0].info(s.now)
+        assert waiting.nodes[1].in_flight == 1 && waiting.nodes[0].in_flight == 1
+        s.now = 2_030
+        pump(mut s)
+        assert confirm_codes(take(mut s, 0, 1), 9).len() == 40
+        let info = s.routers[0].info(2_100)
+        let b = info.nodes[1]
+        assert b.up && b.state_ms == 600 && b.in_flight == 0
+        assert info.nodes[0].state_ms == 2_100 && info.nodes[0].forward_sum_ms == 0
+        assert b.forward_ms.len() == arteria.FORWARD_BOUNDS_MS.len() + 1
+        assert b.forward_ms[5] == 1 && b.forward_sum_ms == 30
+        let others = loop (k: u64 = 0, acc: u64 = 0) {
+            if k == b.forward_ms.len() { break acc }
+            continue(k + 1, acc + (if k == 5 { 0 } else { b.forward_ms[k] }))
+        }
+        assert others == 0
+    }
+}
+
+
+// ---- power loss ----
+
+/// Publishes ids `from..to` through `node` and returns those confirmed.
+priv fn publish_ids(mut s: Sim, node: u64, from: u64, to: u64) -> Vec<u64> needs { std.sys.Fs, std.tasks.Tasks } {
+    let ms: Vec<arteria.wire.Message> = [msg("T", if k % 3 == 0 { "org-${k % 5}" } else { "" }, k) for k in from..to]
+    request(mut s, node, 1, 77, .Publish(ms))
+    let codes = confirm_codes(take(mut s, node, 1), 77)
+    let out: Vec<u64> = []
+    for k in 0..codes.len() {
+        if codes[k] == 0 { out.push(from + k) }
+    }
+    out
+}
+
+/// What a power loss did: confirmed messages that never came after it, and messages the client
+/// had acked before it that came again.
+@derive(Copy, Eq, Show)
+priv struct CrashOutcome {
+    lost: u64,
+    again: u64,
+}
+
+priv fn count_in(ids: Set<u64>, of: Set<u64>) -> u64 {
+    loop (k: u64 = 0, acc: u64 = 0) {
+        let all = ids.items_view()
+        if k == all.len() { break acc }
+        continue(k + 1, acc + (if of.contains(all[k]) { 1 } else { 0 }))
+    }
+}
+
+/// Publishes through two nodes while a client on node 2 consumes and acks part of it, then cuts
+/// the power of every node at once (`disk_crash` keeps only what reached the simulated disk and
+/// drops every open descriptor, so the nodes of one process can only lose power together).
+/// Every node restarts on what its disk kept, the links come up again, and a new client on
+/// node 2 consumes until nothing is left.
+priv fn power_cut(seed: u64, sync: arteria.SyncPolicy) -> CrashOutcome needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { arteria.OpenError } {
+    std.sim.TapeCtrl.seed(seed)
+    let s = sim_with(3, sync)?
+    declare(mut s, 6)
+    let confirmed: Set<u64> = []
+    for id in publish_ids(mut s, 0, 0, 24) {
+        let _ = confirmed.insert(id)
+    }
+    // The acks reach every node's journal, which syncs every 200 ms; the power goes first.
+    request(mut s, 2, 7, 1, .Subscribe { subscription: "works-s", credit: 6 })
+    let acked: Set<u64> = []
+    for _ in 0..2 {
+        let ds = deliveries(take(mut s, 2, 7))
+        for d in ds {
+            let _ = acked.insert(d.id.lo)
+        }
+        if !ds.is_empty() { request(mut s, 2, 7, 0, .Ack([d.tag for d in ds])) }
+    }
+    for id in publish_ids(mut s, 1, 100, 124) {
+        let _ = confirmed.insert(id)
+    }
+    assert confirmed.len() == 48 && !acked.is_empty()
+    std.sim.Env.disk_crash()
+    for node in 0..3 {
+        restart(mut s, node)?
+    }
+    request(mut s, 2, 8, 1, .Subscribe { subscription: "works-s", credit: 6 })
+    let seen = consume(mut s, 2, 8, 6, confirmed.len(), 300)
+    assert audit_all(s) == ""
+    let kept: Set<u64> = []
+    for id in seen.items_view() {
+        let _ = kept.insert(id)
+    }
+    for id in acked.items_view() {
+        let _ = kept.insert(id)
+    }
+    let lost = confirmed.len() - count_in(confirmed, kept)
+    if lost == 0 { assert lag(s) == 0 }
+    CrashOutcome { lost, again: count_in(acked, seen) }
+}
+
+test "a power loss of every node keeps every message they confirmed" {
+    let again: u64 = 0
+    for seed in 0..CRASH_SEEDS {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+            let o = power_cut(seed, .Group)?
+            assert o.lost == 0
+            again += o.again
+        }
+    }
+    // Some cut came before the journals synced the acks: those messages came again.
+    assert again > 0
+}
+
+test "without fsync the same power loss loses confirmed messages" {
+    // So the test above fails when confirms do not wait for the disk.
+    let lost: u64 = 0
+    for seed in 0..CRASH_SEEDS {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
+            lost += power_cut(seed, .Off)?.lost
+        }
+    }
+    assert lost > 0
 }

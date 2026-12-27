@@ -19,17 +19,31 @@ pub struct Out {
     pub released: u64 = 0,
 }
 
+/// A message of a pending publish that got a place in a topic.
+priv struct Stored {
+    /// Its index in the publish.
+    idx: u64,
+    topic: u64,
+    /// Its deduplication key, empty when it is not remembered.
+    key: str,
+    /// Written by this publish, not found by deduplication.
+    fresh: bool,
+}
+
 /// Publishes waiting for the next fsync.
 priv struct Pending {
     conn: u64,
     corr: u32,
     outcomes: Vec<arteria.wire.Outcome>,
+    stored: Vec<Stored>,
 }
 
 priv struct SubEntry {
     spec: SubSpec,
     sub: arteria.subs.Sub,
     state: arteria.subs.State,
+    /// Topic index of each stream in `sub`, so settle and delivery skip map lookups.
+    stream_topics: Vec<u64>,
     /// Messages handed to consumers and dead-lettered since start.
     delivered: u64 = 0,
     dead: u64 = 0,
@@ -37,16 +51,36 @@ priv struct SubEntry {
     dlq_floor: u64 = 0,
 }
 
-/// One log line: a level (`info`, `warn`, `error`), a message, and `key=value` fields.
+/// One log event: a stable `event` name, a level (`debug`, `info`, `warn`, `error`), a human
+/// message, canonical `key=value` fields, and optional W3C trace context.
 @derive(Eq, Show)
 pub struct LogEvent {
+    pub event: str,
     pub level: str,
     pub msg: str,
     pub fields: Vec<(str, str)> = [],
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub trace_flags: u8 = 0,
 }
 
-priv fn note(mut b: Broker, level: str, msg: str, fields: Vec<(str, str)>) {
-    b.events.push(LogEvent { level: level.clone(), msg: msg.clone(), fields: fields.clone() })
+/// An `info` log event.
+pub fn LogEvent.info(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
+    LogEvent { event: event.clone(), level: "info", msg: msg.clone(), fields }
+}
+
+/// A `warn` log event: something went wrong and the broker carried on.
+pub fn LogEvent.warn(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
+    LogEvent { event: event.clone(), level: "warn", msg: msg.clone(), fields }
+}
+
+/// An `error` log event: an I/O failure or a refused write.
+pub fn LogEvent.error(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
+    LogEvent { event: event.clone(), level: "error", msg: msg.clone(), fields }
+}
+
+priv fn note(mut b: Broker, move e: LogEvent) {
+    b.events.push(e)
 }
 
 /// One remembered message id.
@@ -73,6 +107,8 @@ priv struct ClientEntry {
 /// How many log entries the admin log history keeps; it is trimmed to half when full.
 pub const LOG_HISTORY: u64 = 2000
 
+/// The broker without sockets: topics, subscriptions, deduplication and group commit (`handle`,
+/// then `settle`).
 pub struct Broker {
     priv cfg: Config,
     priv topology: Topology,
@@ -104,13 +140,28 @@ pub struct Broker {
     /// Recent log entries for the admin API.
     priv logs: Vec<LogEntry>,
     priv log_seq: u64,
+    priv log_bytes: u64,
+    priv log_emitted_debug: u64,
+    priv log_emitted_info: u64,
+    priv log_emitted_warn: u64,
+    priv log_emitted_error: u64,
+    priv log_export_metrics: LogExportMetrics,
     /// Peer consumers told `PEER_BLOCKED` since their last window change.
     priv blocked: Set<u64>,
     /// What the router last reported, for the admin API (`Broker.set_cluster`).
     priv cluster: ClusterInfo,
+    /// Stopping: no new deliveries (`stop_delivering`).
+    priv draining: bool,
 }
 
+/// Bits of a delivery tag below the subscription index.
 pub const TAG_BITS: u64 = 40
+
+/// How often subscription journals are fsynced at most: a lost ack only means a redelivery.
+priv const JOURNAL_SYNC_MS: u64 = 200
+
+/// How often retention looks for segments to delete.
+priv const RETENTION_EVERY_MS: u64 = 10_000
 
 /// Marks a consumer id that stands for consumer `cid` on peer link `conn`: `PEER_CONSUMER`,
 /// then `conn` in bits 32 to 62, then `cid`. A plain consumer's id is its connection id.
@@ -139,6 +190,7 @@ pub fn peer_cid(consumer: u64) -> Option<u32> {
     if consumer & PEER_CONSUMER == 0 { .None } else { .Some((consumer & 0xffff_ffff).to_u32()) }
 }
 
+/// Why `Broker.open` could not open the data directory.
 @derive(Eq, Show)
 pub struct OpenError {
     pub text: str,
@@ -155,14 +207,6 @@ priv fn store_code(e: arteria.store.Error) -> arteria.wire.Code {
         .Conflict(_) => .Conflict,
         .Io(_) | .Corrupt(_) => .Internal,
     }
-}
-
-priv fn dlq_name(sub: str) -> str {
-    "$$dlq.$sub"
-}
-
-priv fn redrive_name(sub: str) -> str {
-    "$$redrive.$sub"
 }
 
 // ---- dead letter floor ----
@@ -238,12 +282,14 @@ priv fn open_sub(mut b: Broker, spec: SubSpec) needs { std.sys.Fs } fails { Open
     let _ = try { ensure_internal_topic(mut b, redrive_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
     let _ = try { ensure_internal_topic(mut b, dlq_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
     let streams: Vec<(str, u16)> = []
+    let stream_topics: Vec<u64> = []
     let names: Vec<str> = spec.topics.clone()
     names.push(redrive_name(spec.name))
     for name in names {
         let .Some(ti) = b.topic_index.lookup(name) else { fail open_err("subscription ${spec.name}: no topic $name") }
         for p in 0..b.topics[ti].partitions() {
             streams.push((name.clone(), p))
+            stream_topics.push(ti)
         }
     }
     let sub = arteria.subs.Sub.new(spec.name, spec.mode_of(), spec.policy(), streams)
@@ -270,7 +316,7 @@ priv fn open_sub(mut b: Broker, spec: SubSpec) needs { std.sys.Fs } fails { Open
         std.Malformed { .. } => fail open_err("subscription ${spec.name}: dlq.floor is damaged"),
     }
     b.sub_index.insert(spec.name.clone(), b.subs.len())
-    b.subs.push(SubEntry { spec: spec.clone(), sub, state, dlq_floor: floor })
+    b.subs.push(SubEntry { spec: spec.clone(), sub, state, stream_topics, dlq_floor: floor })
 }
 
 /// Merges the config file's topics and subscriptions into the stored topology; a definition
@@ -329,8 +375,15 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey) -> Broker needs { std.sy
         clients: Map.new(),
         logs: [],
         log_seq: 0,
+        log_bytes: 0,
+        log_emitted_debug: 0,
+        log_emitted_info: 0,
+        log_emitted_warn: 0,
+        log_emitted_error: 0,
+        log_export_metrics: LogExportMetrics {},
         blocked: [],
         cluster: ClusterInfo {},
+        draining: false,
     }
     for spec in topology.topics {
         try { open_topic(mut b, spec.clone())? } catch { e => fail open_err("topic ${spec.name}: ${std.text.show(e)}") }
@@ -373,10 +426,6 @@ priv fn deny(mut b: Broker, conn: u64, corr: u32, code: arteria.wire.Code, text:
     emit(mut b, conn, corr, .Error { code, text: text.clone() })
 }
 
-priv fn token_of(b: Broker, index: u64) -> Option<Token> {
-    b.cfg.tokens.get_cloned(index)
-}
-
 // ---- declares ----
 
 priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64) needs { std.sys.Fs } {
@@ -390,11 +439,30 @@ priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: 
     let spec = resolve_topic(b.cfg, name, partitions, max_bytes, max_age_ms)
     let opened: Result<(), arteria.store.Error> = try open_topic(mut b, spec)
     if opened is .Err(e) { return deny(mut b, conn, corr, store_code(e), std.text.show(e)) }
-    note(mut b, "info", "topic declared", [("topic", name.clone()), ("partitions", "${spec.partitions}"), ("token", tok.name.clone())])
-    b.topology.topics.push(spec)
+    b.topology.topics.push(spec.clone())
     let saved: Result<(), std.sys.IoError> = try b.topology.save(b.cfg.data_dir)
-    if saved.is_err() { return deny(mut b, conn, corr, .Internal, "cannot write topology.json") }
+    if saved.is_err() {
+        // Not declared after all, so a retry saves it again.
+        b.topology.topics = without_last(b.topology.topics)
+        drop_last_topic(mut b)
+        return deny(mut b, conn, corr, .Internal, "cannot write topology.json")
+    }
+    note(mut b, LogEvent.info(EVENT_TOPIC_DECLARED, "topic declared", [("arteria.topic.name", name.clone()), ("arteria.topic.partitions", "${spec.partitions}"), ("arteria.token.name", tok.name.clone())]))
     accept(mut b, conn, corr)
+}
+
+/// Undoes the last `open_topic`. Its empty partition directories stay; opening it again uses them.
+priv fn drop_last_topic(mut b: Broker) needs { std.sys.Fs } {
+    let .Ok(t) = try b.topics.pop() else { return }
+    let _ = b.topic_index.remove(t.name)
+    t.close()
+    b.topic_specs = without_last(b.topic_specs)
+    b.published = without_last(b.published)
+    b.expired = without_last(b.expired)
+}
+
+priv fn without_last<T: Clone>(v: [T]) -> Vec<T> {
+    if v.is_empty() { [] } else { v.to_vec().slice(0, v.len() - 1) }
 }
 
 priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, topics: [str], mode: arteria.wire.Mode, retry: arteria.wire.Retry) needs { std.sys.Fs } {
@@ -411,17 +479,29 @@ priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token,
     }
     let opened: Result<(), OpenError> = try open_sub(mut b, spec)
     if opened is .Err(e) { return deny(mut b, conn, corr, .Internal, e.text) }
-    note(mut b, "info", "subscription declared", [("subscription", name.clone()), ("topics", std.text.join(spec.topics, ",")), ("mode", spec.mode.clone()), ("token", tok.name.clone())])
-    b.topology.subscriptions.push(spec)
+    b.topology.subscriptions.push(spec.clone())
     let saved: Result<(), std.sys.IoError> = try b.topology.save(b.cfg.data_dir)
-    if saved.is_err() { return deny(mut b, conn, corr, .Internal, "cannot write topology.json") }
+    if saved.is_err() {
+        b.topology.subscriptions = without_last(b.topology.subscriptions)
+        if (try b.subs.pop()) is .Ok(e) {
+            let _ = b.sub_index.remove(e.spec.name)
+            let SubEntry { state, .. } = move e
+            state.close()
+        }
+        return deny(mut b, conn, corr, .Internal, "cannot write topology.json")
+    }
+    note(mut b, LogEvent.info(EVENT_SUBSCRIPTION_DECLARED, "subscription declared", [("arteria.subscription.name", name.clone()), ("arteria.subscription.topics", std.text.join(spec.topics, ",")), ("arteria.subscription.mode", spec.mode.clone()), ("arteria.token.name", tok.name.clone())]))
     accept(mut b, conn, corr)
 }
 
 // ---- publish and deduplication ----
 
 priv fn dedup_key(topic: str, id: arteria.wire.Id) -> str {
-    "$topic\n${id.hi}:${id.lo}"
+    let out = "$topic\n"
+    std.text.push_u64(mut out, id.hi)
+    out.push(":")
+    std.text.push_u64(mut out, id.lo)
+    out
 }
 
 /// Forgets ids past the window or over the limit.
@@ -449,45 +529,61 @@ priv fn refused_with(c: arteria.wire.Code) -> arteria.wire.Outcome {
     arteria.wire.Outcome { code: c.to_u16() }
 }
 
-priv fn publish_one(mut b: Broker, tok: Token, m: arteria.wire.Message, now_ms: u64) -> arteria.wire.Outcome needs { std.sys.Fs } {
-    if !tok.can_publish(m.topic) { return refused_with(.Denied) }
-    let .Some(ti) = b.topic_index.lookup(m.topic) else { return refused_with(.UnknownTopic) }
+/// Stores `m` and returns its outcome, and where it went when it has a place: the message
+/// index is filled in by the caller.
+priv fn publish_one(mut b: Broker, tok: Token, m: arteria.wire.Message, now_ms: u64) -> (arteria.wire.Outcome, Option<Stored>) needs { std.sys.Fs } {
+    let found = b.topic_index.lookup(m.topic)
+    if tok.publish_refusal(m.topic, found.is_some()) is .Some(code) { return (refused_with(code), .None) }
+    let .Some(ti) = found else { return (refused_with(.UnknownTopic), .None) }
     let remember = b.cfg.dedup_window_ms > 0 && b.cfg.dedup_max > 0
-    let key = dedup_key(m.topic, m.id)
-    if remember && b.dedup.get_cloned(key) is .Some(r) { return r.outcome }
+    let key = if remember { dedup_key(m.topic, m.id) } else { "" }
+    if remember && b.dedup.get_cloned(key) is .Some(r) {
+        let seen: Option<Stored> = if r.outcome.code == 0 { .Some(Stored { idx: 0, topic: ti, key, fresh: false }) } else { .None }
+        return (r.outcome, seen)
+    }
     let placed: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[ti].append(now_ms, m)
     let outcome = match placed {
         .Ok(p) => arteria.wire.Outcome { partition: p.partition, offset: p.offset },
-        .Err(e) => return refused_with(store_code(e)),
+        .Err(e) => return (refused_with(store_code(e)), .None),
     }
     let _ = b.dirty.insert(ti)
     b.published[ti] += 1
     if remember {
         b.dedup.insert(key.clone(), Remembered { outcome, at_ms: now_ms })
-        b.dedup_order.push(DedupSlot { key, at_ms: now_ms })
+        b.dedup_order.push(DedupSlot { key: key.clone(), at_ms: now_ms })
     }
-    outcome
+    (outcome, .Some(Stored { idx: 0, topic: ti, key: if remember { key } else { "" }, fresh: true }))
 }
 
 priv fn on_publish(mut b: Broker, conn: u64, corr: u32, tok: Token, messages: [arteria.wire.Message], now_ms: u64) needs { std.sys.Fs } {
     forget_old(mut b, now_ms)
-    let outcomes: Vec<arteria.wire.Outcome> = []
+    let outcomes: Vec<arteria.wire.Outcome> = Vec.with_capacity(messages.len())
+    let stored: Vec<Stored> = Vec.with_capacity(messages.len())
     for m in messages {
-        outcomes.push(publish_one(mut b, tok, m, now_ms))
+        let (o, st) = publish_one(mut b, tok, m, now_ms)
+        if st is .Some(x) { stored.push(Stored { idx: outcomes.len(), ..x }) }
+        outcomes.push(o)
     }
-    b.pending.push(Pending { conn, corr, outcomes })
+    b.pending.push(Pending { conn, corr, outcomes, stored })
 }
 
 // ---- consume ----
 
-priv fn on_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, credit: u32) {
+/// `credit` capped at `max_credit`.
+priv fn capped(b: Broker, credit: u32) -> u32 {
+    std.num.min(credit, b.cfg.max_credit)
+}
+
+priv fn on_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, asked: u32) {
+    let credit = capped(b, asked)
     if !tok.can_consume(name) { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not consume $name") }
     let .Some(i) = b.sub_index.lookup(name) else { return deny(mut b, conn, corr, .UnknownSubscription, "no subscription $name") }
     if !b.subs[i].sub.set_credit(conn, credit) { b.subs[i].sub.attach(conn, credit) }
     accept(mut b, conn, corr)
 }
 
-priv fn on_set_credit(mut b: Broker, conn: u64, corr: u32, name: str, credit: u32) {
+priv fn on_set_credit(mut b: Broker, conn: u64, corr: u32, name: str, asked: u32) {
+    let credit = capped(b, asked)
     let .Some(i) = b.sub_index.lookup(name) else { return deny(mut b, conn, corr, .UnknownSubscription, "no subscription $name") }
     if !b.subs[i].sub.set_credit(conn, credit) { return deny(mut b, conn, corr, .UnknownSubscription, "not subscribed to $name") }
     accept(mut b, conn, corr)
@@ -557,7 +653,8 @@ priv fn peer_link_ok(mut b: Broker, conn: u64, corr: u32, tok: Token) -> bool {
     true
 }
 
-priv fn on_peer_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32, name: str, credit: u32) {
+priv fn on_peer_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32, name: str, asked: u32) {
+    let credit = capped(b, asked)
     if !peer_link_ok(mut b, conn, corr, tok) { return }
     let .Some(i) = b.sub_index.lookup(name) else { return deny(mut b, conn, corr, .UnknownSubscription, "no subscription $name") }
     let id = peer_consumer(conn, cid)
@@ -567,7 +664,8 @@ priv fn on_peer_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: 
     accept(mut b, conn, corr)
 }
 
-priv fn on_peer_credit(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32, credit: u32) {
+priv fn on_peer_credit(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32, asked: u32) {
+    let credit = capped(b, asked)
     if !peer_link_ok(mut b, conn, corr, tok) { return }
     let id = peer_consumer(conn, cid)
     let .Some(i) = sub_of_consumer(b, id) else { return deny(mut b, conn, corr, .UnknownSubscription, "no consumer $cid on this link") }
@@ -589,7 +687,7 @@ priv fn on_peer_unsubscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid
 /// of the next `settle`.
 pub fn Broker.handle(mut b: Broker, conn: u64, token: u64, f: arteria.wire.Frame, now_ms: u64) needs { std.sys.Fs } {
     let corr = f.corr
-    let .Some(tok) = token_of(b, token) else { return deny(mut b, conn, corr, .Unauthorized, "unknown token") }
+    let .Some(tok) = b.cfg.token(token) else { return deny(mut b, conn, corr, .Unauthorized, "unknown token") }
     match f.body {
         .DeclareTopic { name, partitions, max_bytes, max_age_ms } => on_declare_topic(mut b, conn, corr, tok, name, partitions, max_bytes, max_age_ms),
         .DeclareSubscription { name, topics, mode, retry } => on_declare_subscription(mut b, conn, corr, tok, name, topics, mode, retry),
@@ -638,19 +736,45 @@ pub fn Broker.client_ready(mut b: Broker, conn: u64, name: str, token: str) {
 
 /// Updates the protocol phase and unconfirmed count of an open connection.
 pub fn Broker.client_status(mut b: Broker, conn: u64, state: str, unconfirmed: u64) {
+    if b.clients.get_view(conn) is .Some(e) && e.state == state && e.unconfirmed == unconfirmed { return }
     let .Some(e) = b.clients.remove(conn) else { return }
     e.state = state.clone()
     e.unconfirmed = unconfirmed
     b.clients.insert(conn, e)
 }
 
-/// Appends one log entry to the bounded admin history.
+/// Appends one log entry to the bounded admin history, trimmed to half when full or over
+/// `LOG_HISTORY_BYTES`.
 pub fn Broker.push_log(mut b: Broker, now_ms: u64, e: LogEvent, line: str) {
     b.log_seq += 1
-    b.logs.push(LogEntry { seq: b.log_seq, ts_ms: now_ms, level: e.level.clone(), msg: e.msg.clone(), line: line.clone() })
+    if e.level == "debug" { b.log_emitted_debug += 1 } else if e.level == "info" { b.log_emitted_info += 1 } else if e.level == "warn" { b.log_emitted_warn += 1 } else if e.level == "error" { b.log_emitted_error += 1 }
+    let entry = LogEntry {
+        seq: b.log_seq,
+        ts_ms: now_ms,
+        level: e.level.clone(),
+        msg: e.msg.clone(),
+        line: truncate_utf8(line, LOG_MAX_LINE),
+        event: e.event.clone(),
+        severity_number: severity_number(e.level),
+        fields: bounded_fields(e.fields.clone()),
+        trace_id: truncate_utf8(e.trace_id, 32),
+        span_id: truncate_utf8(e.span_id, 16),
+        trace_flags: e.trace_flags,
+    }
+    b.log_bytes += log_entry_bytes(entry)
+    b.logs.push(entry)
     if b.logs.len() > LOG_HISTORY {
         let keep = LOG_HISTORY / 2
         b.logs = b.logs.slice(b.logs.len() - keep, b.logs.len())
+        b.log_bytes = 0
+        for kept in b.logs {
+            b.log_bytes += log_entry_bytes(kept)
+        }
+    }
+    while b.logs.len() > 1 && b.log_bytes > LOG_HISTORY_BYTES {
+        let dropped = b.logs[0].clone()
+        b.logs = b.logs.slice(1, b.logs.len())
+        b.log_bytes -= std.num.min(b.log_bytes, log_entry_bytes(dropped))
     }
 }
 
@@ -664,52 +788,91 @@ priv fn sync_dirty(mut b: Broker) -> Vec<u64> needs { std.sys.Fs, std.tasks.Task
     for k in 0..which.len() {
         if results[k] is .Some(e) {
             failed.push(which[k])
-            b.events.push(LogEvent { level: "error", msg: "fsync failed", fields: [("topic", b.topic_specs[which[k]].name.clone()), ("error", std.text.show(e))] })
+            b.events.push(LogEvent.error(EVENT_STORAGE_FSYNC_FAILED, "fsync failed", [("arteria.topic.name", b.topic_specs[which[k]].name.clone()), ("error.message", std.text.show(e))]))
         }
     }
     failed
 }
 
-/// Answers the batch's publishes: under `sync = "group"` after fsyncing the topics they went
-/// to, under `"interval"` at once, leaving the fsync to `sync_due`.
-priv fn commit(mut b: Broker) needs { std.sys.Fs, std.tasks.Tasks } {
-    let failed = false
-    match b.cfg.sync {
-        .Group => {
-            failed = !sync_dirty(mut b).is_empty()
-            b.dirty.clear()
-        },
-        .Interval => {},
-        .Off => b.dirty.clear(),
-    }
-    for p in std.mem.take(mut b.pending) {
-        let released = p.outcomes.len()
-        if failed {
-            b.out.push(Out { conn: p.conn, frame: .Some(arteria.wire.Frame { corr: p.corr, body: .Error { code: .Internal, text: "fsync failed" } }), released })
-        } else if p.corr != 0 {
-            b.out.push(Out { conn: p.conn, frame: .Some(arteria.wire.Frame { corr: p.corr, body: .Confirm(p.outcomes) }), released })
-        } else {
-            let first_bad = p.outcomes.filter { o => o.code != 0 }
-            if first_bad.is_empty() {
-                b.out.push(Out { conn: p.conn, frame: .None, released })
-            } else {
-                let code = arteria.wire.Code.from_u16(first_bad[0].code) ?? arteria.wire.Code.Internal
-                b.out.push(Out { conn: p.conn, frame: .Some(arteria.wire.Frame { corr: 0, body: .Error { code, text: "publish refused" } }), released })
-            }
+/// After a failed group fsync: drops the records of the topics in `failed` that are not durable,
+/// so no consumer sees them and a resend writes them again. A topic whose rollback fails stays
+/// dirty; its records past the last good fsync stay hidden from subscriptions (`settle`).
+priv fn roll_back(mut b: Broker, failed: [u64]) needs { std.sys.Fs } {
+    for ti in failed {
+        let r: Result<(), arteria.store.Error> = try b.topics[ti].rollback()
+        if r is .Err(e) {
+            let _ = b.dirty.insert(ti)
+            b.events.push(LogEvent.error(EVENT_STORAGE_ROLLBACK_FAILED, "rollback failed", [("arteria.topic.name", b.topic_specs[ti].name.clone()), ("error.message", std.text.show(e))]))
         }
     }
 }
 
-priv fn delivery(b: Broker, si: u64, a: arteria.subs.Assign) -> Option<arteria.wire.Delivery> needs { std.sys.Fs } {
-    let ti = b.topic_index.lookup(a.topic) ?? return .None
+/// Whether a stored message is past its topic's last good fsync.
+priv fn lost_in_sync(b: Broker, failed: Set<u64>, msg: Stored, outcome: arteria.wire.Outcome) -> bool {
+    failed.contains(msg.topic) && outcome.offset >= b.topics[msg.topic].synced_next(outcome.partition)
+}
+
+/// Answers the batch's publishes: under `sync = "group"` after fsyncing the topics they went
+/// to, under `"interval"` at once, leaving the fsync to `sync_due`. When a topic's fsync fails,
+/// only its messages are refused (`Internal`), and they are forgotten by deduplication.
+priv fn commit(mut b: Broker) needs { std.sys.Fs, std.tasks.Tasks } {
+    let failed: Vec<u64> = []
+    match b.cfg.sync {
+        .Group => {
+            failed = sync_dirty(mut b)
+            b.dirty.clear()
+            roll_back(mut b, failed)
+        },
+        .Interval => {},
+        .Off => b.dirty.clear(),
+    }
+    let failed_set: Set<u64> = []
+    for ti in failed {
+        let _ = failed_set.insert(ti)
+    }
+    for taken in std.mem.take(mut b.pending) {
+        let publish = taken
+        let released = publish.outcomes.len()
+        if !failed.is_empty() {
+            for msg in publish.stored {
+                let outcome = publish.outcomes[msg.idx]
+                if !lost_in_sync(b, failed_set, msg, outcome) { continue }
+                publish.outcomes[msg.idx] = refused_with(.Internal)
+                if msg.fresh { b.published[msg.topic] -= std.num.min(b.published[msg.topic], 1) }
+                if !msg.key.is_empty() && b.dedup.get_cloned(msg.key) is .Some(seen) && seen.outcome == outcome { let _ = b.dedup.remove(msg.key) }
+            }
+        }
+        b.out.push(publish_reply(publish.conn, publish.corr, publish.outcomes, released))
+    }
+}
+
+priv fn first_refusal(outcomes: [arteria.wire.Outcome]) -> Option<u16> {
+    for o in outcomes {
+        if o.code != 0 { return .Some(o.code) }
+    }
+    .None
+}
+
+/// The answer to a `PUBLISH` from `conn` once every message has an outcome: `CONFIRM` with
+/// them; for `corr` 0 nothing when all were stored, else one `ERROR` with the first refusal.
+/// The broker and the cluster router both answer through it, moving `outcomes` into `CONFIRM`.
+pub fn publish_reply(conn: u64, corr: u32, move outcomes: Vec<arteria.wire.Outcome>, released: u64) -> Out {
+    if corr != 0 { return Out { conn, frame: .Some(arteria.wire.Frame { corr, body: .Confirm(outcomes) }), released } }
+    let .Some(first) = first_refusal(outcomes) else { return Out { conn, frame: .None, released } }
+    let code = arteria.wire.Code.from_u16(first) ?? arteria.wire.Code.Internal
+    Out { conn, frame: .Some(arteria.wire.Frame { corr: 0, body: .Error { code, text: "publish refused" } }), released }
+}
+
+priv fn delivery(b: Broker, si: u64, move a: arteria.subs.Assign) -> Option<arteria.wire.Delivery> needs { std.sys.Fs } {
+    let ti = b.subs[si].stream_topics[a.stream]
     let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(a.partition, a.offset, 1, 0)
     let .Ok(records) = got else { return .None }
-    let .Some(r) = records.get_cloned(0) else { return .None }
+    let .Some(r) = records.try_pop() else { return .None }
     if r.offset != a.offset { return .None }
     .Some(arteria.wire.Delivery {
         tag: a.tag,
         subscription: b.subs[si].spec.name.clone(),
-        topic: a.topic.clone(),
+        topic: a.topic,
         partition: a.partition,
         offset: a.offset,
         attempt: a.attempt,
@@ -721,8 +884,15 @@ priv fn delivery(b: Broker, si: u64, a: arteria.subs.Assign) -> Option<arteria.w
     })
 }
 
+/// The broker is stopping: from now on `settle` confirms and journals but delivers nothing, so
+/// no message goes out that the stop would hand back at once.
+pub fn Broker.stop_delivering(mut b: Broker) {
+    b.draining = true
+}
+
 /// Hands out what consumers have credit for.
 priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
+    if b.draining { return }
     for si in 0..b.subs.len() {
         b.subs[si].sub.tick(now_ms)
         let counter = (si << TAG_BITS) | b.next_tag
@@ -730,19 +900,21 @@ priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
         let assigned = b.subs[si].sub.pump(now_ms, mut counter)
         b.next_tag = (b.next_tag + (counter - start)) & ((1 << TAG_BITS) - 1)
         if b.next_tag == 0 { b.next_tag = 1 }
-        for a in assigned {
-            match delivery(b, si, a) {
+        for a in move assigned {
+            let tag = a.tag
+            let consumer = a.consumer
+            match delivery(b, si, move a) {
                 .Some(d) => {
                     b.subs[si].delivered += 1
-                    let body: arteria.wire.Body = match peer_cid(a.consumer) {
+                    let body: arteria.wire.Body = match peer_cid(consumer) {
                         .Some(cid) => .PeerDeliver { consumer: cid, delivery: d },
                         .None => .Deliver(d),
                     }
-                    b.out.push(Out { conn: consumer_conn(a.consumer), frame: .Some(arteria.wire.Frame { corr: 0, body }) })
+                    b.out.push(Out { conn: consumer_conn(consumer), frame: .Some(arteria.wire.Frame { corr: 0, body }) })
                 },
                 // Deleted by retention since the subscription saw it: nothing to deliver.
                 .None => {
-                    let _ = b.subs[si].sub.ack(a.tag, a.consumer)
+                    let _ = b.subs[si].sub.ack(tag, consumer)
                 },
             }
         }
@@ -753,7 +925,7 @@ priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
 /// for it (`PEER_BLOCKED`), so its entry node can move credit there.
 priv fn report_blocked(mut b: Broker) {
     for si in 0..b.subs.len() {
-        for c in b.subs[si].sub.consumer_ids() {
+        for c in b.subs[si].sub.consumer_ids_view() {
             let .Some(cid) = peer_cid(c) else { continue }
             if b.blocked.contains(c) || !b.subs[si].sub.starved(c) { continue }
             let _ = b.blocked.insert(c)
@@ -779,33 +951,44 @@ priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
         let dead = b.subs[si].sub.take_dead()
         if dead.is_empty() { continue }
         let dlq = b.topic_index.lookup(dlq_name(b.subs[si].spec.name)) ?? continue
-        let written: Vec<arteria.subs.Dead> = []
-        for d in move dead {
-            let ti = b.topic_index.lookup(d.topic) ?? continue
-            let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(d.partition, d.offset, 1, 0)
+        let written: Vec<(arteria.subs.Dead, TraceContext)> = []
+        for letter in move dead {
+            let ti = b.topic_index.lookup(letter.topic) ?? continue
+            let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(letter.partition, letter.offset, 1, 0)
             let records: Vec<arteria.store.Record> = match move got {
-                .Ok(rs) => rs,
+                .Ok(found) => found,
                 .Err(_) => [],
             }
-            let .Some(r) = records.get_cloned(0) else {
+            let .Some(record) = records.try_pop() else {
                 // Gone already: nothing to keep.
-                written.push(d)
+                written.push((letter, TraceContext {}))
                 continue
             }
-            let m = arteria.wire.Message { topic: dlq_name(b.subs[si].spec.name), key: r.key.clone(), id: r.id, headers: dead_headers(d, r, now_ms), body: r.body.clone() }
-            let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[dlq].append(now_ms, m)
+            let trace = trace_of_headers(record.headers)
+            let headers = dead_headers(letter, record, now_ms)
+            let copy = arteria.wire.Message { topic: dlq_name(b.subs[si].spec.name), key: record.key, id: record.id, headers, body: record.body }
+            let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[dlq].append(now_ms, copy)
             // A full dead letter topic keeps the message in its subscription; it is retried next time.
-            if put.is_ok() { written.push(d) } else { b.subs[si].sub.restore_dead(d) }
+            if put.is_ok() { written.push((letter, trace)) } else { b.subs[si].sub.restore_dead(letter) }
         }
         let synced: Result<(), arteria.store.Error> = try b.topics[dlq].sync()
-        for d in move written {
+        if synced is .Err(err) {
+            // Cut what this round appended, so the retry next time does not copy it twice.
+            let undone: Result<(), arteria.store.Error> = try b.topics[dlq].rollback()
+            let rolled = if undone is .Err(undo_err) { std.text.show(undo_err) } else { "" }
+            b.events.push(LogEvent.error(EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED, "dead letter write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err)), ("arteria.rollback_error", rolled)]))
+        }
+        for item in move written {
+            let letter = item.0
+            let trace = item.1
             if synced.is_ok() {
-                b.subs[si].sub.dead_written(d.stream, d.offset)
+                b.subs[si].sub.dead_written(letter.stream, letter.offset)
                 b.subs[si].dead += 1
-                let fields: Vec<(str, str)> = [("subscription", b.subs[si].spec.name.clone()), ("topic", d.topic.clone()), ("partition", "${d.partition}"), ("offset", "${d.offset}"), ("attempts", "${d.attempts}"), ("reason", d.reason.clone())]
-                b.events.push(LogEvent { level: "warn", msg: "dead-lettered", fields })
+                let fields: Vec<(str, str)> = [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("arteria.topic.name", letter.topic.clone()), ("arteria.partition.index", "${letter.partition}"), ("arteria.offset", "${letter.offset}"), ("arteria.attempts", "${letter.attempts}"), ("arteria.reason", letter.reason.clone())]
+                let event = LogEvent.warn(EVENT_MESSAGE_DEAD_LETTERED, "dead-lettered", fields)
+                b.events.push(LogEvent { trace_id: trace.trace_id, span_id: trace.span_id, trace_flags: trace.trace_flags, ..event })
             } else {
-                b.subs[si].sub.restore_dead(d)
+                b.subs[si].sub.restore_dead(letter)
             }
         }
     }
@@ -814,13 +997,17 @@ priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
 /// Journals each subscription's changes; syncs the journals at most every 200 ms, since a lost
 /// ack only means a redelivery, all at once like `commit`.
 priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
-    let due = now_ms - std.num.min(now_ms, b.last_state_sync_ms) >= 200
+    let due = now_ms - std.num.min(now_ms, b.last_state_sync_ms) >= JOURNAL_SYNC_MS
     let problems: Vec<LogEvent> = []
     let appended: Vec<bool> = []
     for e in mut b.subs {
         let changes = e.sub.take_changes()
         let put: Result<(), arteria.subs.StateError> = try e.state.append(changes)
-        if put is .Err(err) { problems.push(LogEvent { level: "error", msg: "state write failed", fields: [("subscription", e.spec.name.clone()), ("error", std.text.show(err))] }) }
+        if put is .Err(err) {
+            // Kept for the next batch: a lost change would bring back a finished message.
+            e.sub.untake_changes(changes)
+            problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", e.spec.name.clone()), ("error.message", std.text.show(err))]))
+        }
         appended.push(put.is_ok())
     }
     if due && b.cfg.sync != .Off {
@@ -837,7 +1024,7 @@ priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks 
             let i = owners[k]
             match results[k] {
                 .None => b.subs[i].state.mark_synced(),
-                .Some(err) => problems.push(LogEvent { level: "error", msg: "state write failed", fields: [("subscription", b.subs[i].spec.name.clone()), ("error", std.text.show(err))] }),
+                .Some(err) => problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[i].spec.name.clone()), ("error.message", std.text.show(err))])),
             }
         }
     }
@@ -845,7 +1032,7 @@ priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks 
         if !appended[i] || !b.subs[i].state.should_checkpoint() { continue }
         let snap = b.subs[i].sub.snapshot()
         let put: Result<(), arteria.subs.StateError> = try b.subs[i].state.checkpoint(snap)
-        if put is .Err(err) { problems.push(LogEvent { level: "error", msg: "state write failed", fields: [("subscription", b.subs[i].spec.name.clone()), ("error", std.text.show(err))] }) }
+        if put is .Err(err) { problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[i].spec.name.clone()), ("error.message", std.text.show(err))])) }
     }
     for p in move problems {
         b.events.push(p)
@@ -855,14 +1042,14 @@ priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks 
 
 /// The dead letter floor when `topic` is a subscription's `$dlq` topic.
 priv fn dlq_floor_of(b: Broker, topic: str) -> Option<u64> {
-    if !topic.starts_with("$$dlq.") { return .None }
-    let .Some(si) = b.sub_index.lookup(topic[5..]) else { return .None }
+    let .Some(sub) = dlq_subscription(topic) else { return .None }
+    let .Some(si) = b.sub_index.lookup(sub) else { return .None }
     .Some(b.subs[si].dlq_floor)
 }
 
 /// Every 10 s: deletes segments every subscription is past, and segments past their age.
 priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
-    if now_ms - std.num.min(now_ms, b.last_retention_ms) < 10_000 { return }
+    if now_ms - std.num.min(now_ms, b.last_retention_ms) < RETENTION_EVERY_MS { return }
     b.last_retention_ms = now_ms
     for ti in 0..b.topics.len() {
         let name = b.topic_specs[ti].name.clone()
@@ -880,7 +1067,7 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
             // A dead letter topic is kept down to its floor: what was redriven or purged.
             let kept: Option<u64> = if floor.is_some() { floor } else { dlq_floor_of(b, name) }
             if kept is .Some(f) {
-                try { let _ = b.topics[ti].release_before(p, f)? } catch { err => b.events.push(LogEvent { level: "error", msg: "retention failed", fields: [("topic", name.clone()), ("error", std.text.show(err))] }) }
+                try { let _ = b.topics[ti].release_before(p, f)? } catch { err => b.events.push(LogEvent.error(EVENT_STORAGE_RETENTION_FAILED, "retention failed", [("arteria.topic.name", name.clone()), ("error.message", std.text.show(err))])) }
             }
         }
         let age = b.topic_specs[ti].max_age_ms
@@ -889,9 +1076,9 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
                 let n = b.topics[ti].expire_before(now_ms - age)?
                 if n > 0 {
                     b.expired[ti] += n
-                    b.events.push(LogEvent { level: "warn", msg: "expired by max_age", fields: [("topic", name.clone()), ("records", "$n")] })
+                    b.events.push(LogEvent.warn(EVENT_MESSAGE_EXPIRED, "expired by max_age", [("arteria.topic.name", name.clone()), ("arteria.records", "$n")]))
                 }
-            } catch { err => b.events.push(LogEvent { level: "error", msg: "expiry failed", fields: [("topic", name.clone()), ("error", std.text.show(err))] }) }
+            } catch { err => b.events.push(LogEvent.error(EVENT_STORAGE_EXPIRY_FAILED, "expiry failed", [("arteria.topic.name", name.clone()), ("error.message", std.text.show(err))])) }
         }
     }
     for e in mut b.subs {
@@ -906,10 +1093,13 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
 /// deliveries, dead letters, journals and retention. Returns the frames to send.
 pub fn Broker.settle(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, std.tasks.Tasks } {
     commit(mut b)
+    // Under group commit subscriptions only see records an fsync made durable.
+    let durable = b.cfg.sync == .Group
     for e in mut b.subs {
         for i in 0..e.sub.stream_count() {
-            let ti = b.topic_index.lookup(e.sub.topic(i)) ?? continue
-            e.sub.set_end(i, b.topics[ti].next_offset(e.sub.partition(i)))
+            let ti = e.stream_topics[i]
+            let p = e.sub.partition(i)
+            e.sub.set_end(i, if durable { b.topics[ti].synced_next(p) } else { b.topics[ti].next_offset(p) })
         }
     }
     deliver(mut b, now_ms)
@@ -946,10 +1136,6 @@ pub fn Broker.take_events(mut b: Broker) -> Vec<LogEvent> {
     std.mem.take(mut b.events)
 }
 
-pub fn Broker.topic_names(b: Broker) -> Vec<str> {
-    [s.name.clone() for s in b.topic_specs]
-}
-
 /// Messages stored but not done, summed over the subscription's partitions.
 pub fn Broker.lag(b: Broker, subscription: str) -> u64 {
     let .Some(i) = b.sub_index.lookup(subscription) else { return 0 }
@@ -980,6 +1166,7 @@ pub fn Broker.lease_ms(b: Broker, name: str) -> u64 {
     b.subs[i].spec.lease_ms.to_u64()
 }
 
+/// Whether subscription `name` exists.
 pub fn Broker.has_subscription(b: Broker, name: str) -> bool {
     b.sub_index.contains(name)
 }

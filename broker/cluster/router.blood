@@ -127,6 +127,7 @@ priv struct Sent {
     sent_ms: u64,
 }
 
+/// One node's cluster router: placement, forwarded publishes, peer consumers and their credit.
 pub struct Router {
     priv cfg: arteria.Config,
     /// This node's index in `cfg.cluster.nodes`.
@@ -153,10 +154,19 @@ pub struct Router {
     priv forwarded: Vec<u64>,
     priv fallbacks: Vec<u64>,
     priv conflicts: u64,
+    /// Per node: when its link last went up or down (when the router started, if never).
+    priv changed_ms: Vec<u64>,
+    /// Per node: publishes it confirmed, counted by how long the confirm took, in the buckets of
+    /// `arteria.FORWARD_BOUNDS_MS` plus one past the last; and the sum of those times.
+    priv forward_ms: Vec<Vec<u64>>,
+    priv forward_sum_ms: Vec<u64>,
+    /// `placement` by `"<topic>\n<partition>"`: the node list is fixed for a router's life.
+    priv orders: Map<str, Vec<u64>>,
 }
 
-/// A router for `cfg`, a clustered config. Only this node's own link is up at first.
-pub fn Router.new(cfg: arteria.Config) -> Router {
+/// A router for `cfg`, a clustered config, started at `now_ms`. Only this node's own link is up
+/// at first.
+pub fn Router.new(cfg: arteria.Config, now_ms: u64) -> Router {
     let n = cfg.cluster.nodes.len()
     let me = loop (i: u64 = 0) {
         if i >= n || cfg.cluster.nodes[i].id == cfg.cluster.node { break i }
@@ -181,10 +191,14 @@ pub fn Router.new(cfg: arteria.Config) -> Router {
         links: [],
         closes: [],
         events: [],
-        now_ms: 0,
+        now_ms,
         forwarded: zeros.clone(),
-        fallbacks: zeros,
+        fallbacks: zeros.clone(),
         conflicts: 0,
+        changed_ms: [now_ms for _ in 0..n],
+        forward_ms: [[0 for _ in 0..arteria.FORWARD_BOUNDS_MS.len() + 1] for _ in 0..n],
+        forward_sum_ms: zeros,
+        orders: Map.new(),
     }
 }
 
@@ -205,32 +219,38 @@ pub fn Router.take_closes(mut r: Router) -> Vec<u64> {
     std.mem.take(mut r.closes)
 }
 
+/// Log events since the last call: links, timeouts and refused merges.
 pub fn Router.take_events(mut r: Router) -> Vec<arteria.LogEvent> {
     std.mem.take(mut r.events)
 }
 
-priv fn link_is_up(r: Router, node: u64) -> bool {
-    r.up.get_cloned(node) ?? false
+/// Requests sent to `node` and not answered yet.
+priv fn in_flight(r: Router, node: u64) -> u64 {
+    loop (k: u64 = 0, acc: u64 = 0) {
+        let keys = r.calls.keys_view()
+        if k == keys.len() { break acc }
+        continue(k + 1, acc + (if keys[k] >> 32 == node { 1 } else { 0 }))
+    }
 }
 
-priv fn count_forwarded(r: Router, node: u64) -> u64 {
-    r.forwarded.get_cloned(node) ?? 0
-}
-
-priv fn count_fallbacks(r: Router, node: u64) -> u64 {
-    r.fallbacks.get_cloned(node) ?? 0
-}
-
-priv fn count_conflicts(r: Router) -> u64 {
-    r.conflicts
-}
-
-/// This node's view of the cluster, for the admin API and metrics.
-pub fn Router.info(r: Router) -> arteria.ClusterInfo {
+/// This node's view of the cluster at `now_ms`, for the admin API and metrics.
+pub fn Router.info(r: Router, now_ms: u64) -> arteria.ClusterInfo {
     let nodes: Vec<arteria.PeerInfo> = []
     for i in 0..r.cfg.cluster.nodes.len() {
         let n = r.cfg.cluster.nodes[i]
-        nodes.push(arteria.PeerInfo { node: n.id.clone(), addr: "${n.addr}:${n.port}", me: i == r.me, up: r.up[i], drain: n.drain, forwarded: r.forwarded[i], fallbacks: r.fallbacks[i] })
+        nodes.push(arteria.PeerInfo {
+            node: n.id.clone(),
+            addr: "${n.addr}:${n.port}",
+            me: i == r.me,
+            up: r.up[i],
+            drain: n.drain,
+            forwarded: r.forwarded[i],
+            fallbacks: r.fallbacks[i],
+            state_ms: now_ms - std.num.min(now_ms, r.changed_ms[i]),
+            in_flight: in_flight(r, i),
+            forward_ms: r.forward_ms[i].clone(),
+            forward_sum_ms: r.forward_sum_ms[i],
+        })
     }
     arteria.ClusterInfo { node: r.cfg.cluster.node.clone(), nodes, conflicts: r.conflicts, consumers: r.consumers.len() }
 }
@@ -239,8 +259,8 @@ priv fn node_name(r: Router, node: u64) -> str {
     r.cfg.cluster.nodes[node].id.clone()
 }
 
-priv fn log(mut r: Router, level: str, msg: str, fields: Vec<(str, str)>) {
-    r.events.push(arteria.LogEvent { level: level.clone(), msg: msg.clone(), fields: fields.clone() })
+priv fn log(mut r: Router, move e: arteria.LogEvent) {
+    r.events.push(e)
 }
 
 priv fn to_client(mut r: Router, conn: u64, corr: u32, move body: arteria.wire.Body) {
@@ -272,7 +292,15 @@ priv fn send(mut r: Router, node: u64, move body: arteria.wire.Body, move call: 
 /// The node a message for `topic`/`partition` goes to: the first reachable one in its order,
 /// else this node.
 priv fn route(mut r: Router, topic: str, partition: u64) -> u64 {
-    let order = placement(r.cfg.cluster.nodes, topic, partition)
+    let key = "$topic\n$partition"
+    let order = match r.orders.lookup(key) {
+        .Some(o) => o,
+        .None => {
+            let o = placement(r.cfg.cluster.nodes, topic, partition)
+            r.orders.insert(key, o.clone())
+            o
+        },
+    }
     for k in 0..order.len() {
         let n = order[k]
         if r.up[n] {
@@ -320,18 +348,7 @@ priv fn dispatch(mut r: Router, b: arteria.Broker, job: u64, idx: [u64]) {
 
 /// Answers a finished publish the way the broker does (`arteria.Broker.settle`).
 priv fn finish_publish(mut r: Router, move j: PubJob) {
-    let released = j.messages.len()
-    if j.corr != 0 {
-        r.out.push(arteria.Out { conn: j.conn, frame: .Some(arteria.wire.Frame { corr: j.corr, body: .Confirm(j.outcomes) }), released })
-        return
-    }
-    let bad = j.outcomes.filter { o => o.code != 0 }
-    if bad.is_empty() {
-        r.out.push(arteria.Out { conn: j.conn, frame: .None, released })
-    } else {
-        let code = arteria.wire.Code.from_u16(bad[0].code) ?? arteria.wire.Code.Internal
-        r.out.push(arteria.Out { conn: j.conn, frame: .Some(arteria.wire.Frame { corr: 0, body: .Error { code, text: "publish refused" } }), released })
-    }
+    r.out.push(arteria.publish_reply(j.conn, j.corr, j.outcomes, j.messages.len()))
 }
 
 priv fn on_publish(mut r: Router, b: arteria.Broker, conn: u64, corr: u32, tok: arteria.Token, messages: [arteria.wire.Message]) {
@@ -340,7 +357,7 @@ priv fn on_publish(mut r: Router, b: arteria.Broker, conn: u64, corr: u32, tok: 
     let routed: Vec<u64> = []
     for i in 0..n {
         let m = messages[i]
-        let refused: Option<arteria.wire.Code> = if !tok.can_publish(m.topic) { .Some(.Denied) } else if b.partitions_of(m.topic).is_none() { .Some(.UnknownTopic) } else { .None }
+        let refused = tok.publish_refusal(m.topic, b.partitions_of(m.topic).is_some())
         if refused is .Some(c) {
             j.outcomes[i] = arteria.wire.Outcome { code: c.to_u16() }
             j.left -= 1
@@ -470,14 +487,26 @@ priv fn has_blocked(r: Router, c: Consumer) -> bool {
 ///    it back.
 priv fn rebalance(mut r: Router, cid: u32) {
     let .Some(c) = r.consumers.remove(cid) else { return }
-    let n = c.wins.len()
+    cut_to_credit(mut r, cid, mut c)
+    grant_free(mut r, cid, mut c)
+    if has_blocked(r, c) {
+        for i in 0..c.wins.len() {
+            let w = c.wins[i]
+            if idle(r, w) { lower(mut r, cid, mut c, i, w.held) }
+        }
+    }
+    r.consumers.insert(cid, c)
+}
+
+/// Step 1 of `rebalance`: lowers windows until the planned ones fit the client's credit.
+priv fn cut_to_credit(mut r: Router, cid: u32, mut c: Consumer) {
     let planned = loop (i: u64 = 0, acc: u64 = 0) {
-        if i == n { break acc }
+        if i == c.wins.len() { break acc }
         let w = c.wins[i]
         continue(i + 1, acc + (if w.lowering { w.target } else { w.window }).to_u64())
     }
     let over = planned - std.num.min(planned, c.credit.to_u64())
-    for i in 0..n {
+    for i in 0..c.wins.len() {
         if over == 0 { break }
         let w = c.wins[i]
         if w.lowering || w.window == 0 { continue }
@@ -485,6 +514,13 @@ priv fn rebalance(mut r: Router, cid: u32) {
         lower(mut r, cid, mut c, i, (w.window.to_u64() - cut).to_u32())
         over -= cut
     }
+}
+
+/// Step 2 of `rebalance`: credit no node may use goes to blocked nodes. Each gets at most a fair
+/// share at once, so the first to ask does not take everything; one that still has more asks
+/// again once it used its share.
+priv fn grant_free(mut r: Router, cid: u32, mut c: Consumer) {
+    let n = c.wins.len()
     let used = loop (i: u64 = 0, acc: u64 = c.lost.to_u64()) {
         if i == n { break acc }
         continue(i + 1, acc + reserved(c.wins[i]).to_u64())
@@ -494,8 +530,6 @@ priv fn rebalance(mut r: Router, cid: u32) {
     for i in 0..n {
         if c.wins[i].blocked && usable(r, c.wins[i], i) { wants.push(i) }
     }
-    // Each blocked node gets at most a fair share at once, so the first to ask does not take
-    // everything; one that still has more asks again once it used its share.
     let live = loop (i: u64 = 0, acc: u64 = 0) {
         if i == n { break acc }
         continue(i + 1, acc + (if c.wins[i].subscribed && r.up[i] { 1 } else { 0 }))
@@ -507,13 +541,6 @@ priv fn rebalance(mut r: Router, cid: u32) {
         grant(mut r, cid, mut c, i, g.to_u32())
         free -= g
     }
-    if has_blocked(r, c) {
-        for i in 0..n {
-            let w = c.wins[i]
-            if idle(r, w) { lower(mut r, cid, mut c, i, w.held) }
-        }
-    }
-    r.consumers.insert(cid, c)
 }
 
 /// After the client finished a delivery from `node`: if another node waits with no window at
@@ -551,7 +578,8 @@ priv fn drop_consumer(mut r: Router, cid: u32) {
     }
 }
 
-priv fn on_subscribe(mut r: Router, b: arteria.Broker, conn: u64, corr: u32, tok: arteria.Token, sub: str, credit: u32) {
+priv fn on_subscribe(mut r: Router, b: arteria.Broker, conn: u64, corr: u32, tok: arteria.Token, sub: str, asked: u32) {
+    let credit = std.num.min(asked, r.cfg.max_credit)
     if !tok.can_consume(sub) { return deny_client(mut r, conn, corr, .Denied, "token ${tok.name} may not consume $sub") }
     if !b.has_subscription(sub) { return deny_client(mut r, conn, corr, .UnknownSubscription, "no subscription $sub") }
     let key = consumer_key(conn, sub)
@@ -576,7 +604,8 @@ priv fn set_credit(mut r: Router, cid: u32, credit: u32) {
     rebalance(mut r, cid)
 }
 
-priv fn on_credit(mut r: Router, conn: u64, corr: u32, sub: str, credit: u32) {
+priv fn on_credit(mut r: Router, conn: u64, corr: u32, sub: str, asked: u32) {
+    let credit = std.num.min(asked, r.cfg.max_credit)
     let .Some(cid) = r.by_name.lookup(consumer_key(conn, sub)) else { return deny_client(mut r, conn, corr, .UnknownSubscription, "not subscribed to $sub") }
     set_credit(mut r, cid, credit)
     ok_client(mut r, conn, corr)
@@ -634,10 +663,15 @@ priv fn on_ack(mut r: Router, conn: u64, corr: u32, tags: [u64]) {
     for node in groups.keys_view().to_vec() {
         send(mut r, node, .Ack(groups.lookup(node) ?? []), .Reply(job))
     }
+    // Credit moves once per consumer, after every tag of the ack is accounted for.
+    let moved: Set<u32> = []
     for tr in touched {
         release_held(mut r, tr)
         rotate(mut r, tr.cid, tr.node)
-        rebalance(mut r, tr.cid)
+        let _ = moved.insert(tr.cid)
+    }
+    for cid in moved.items_view().to_vec() {
+        rebalance(mut r, cid)
     }
 }
 
@@ -691,7 +725,7 @@ priv fn expire_oldest(mut r: Router, cid: u32, node: u64) {
 pub fn Router.handle(mut r: Router, b: arteria.Broker, conn: u64, token: u64, f: arteria.wire.Frame, now_ms: u64) {
     r.now_ms = now_ms
     let corr = f.corr
-    let .Some(tok) = r.cfg.tokens.get_cloned(token) else { return deny_client(mut r, conn, corr, .Unauthorized, "unknown token") }
+    let .Some(tok) = r.cfg.token(token) else { return deny_client(mut r, conn, corr, .Unauthorized, "unknown token") }
     match f.body {
         .Publish(messages) => on_publish(mut r, b, conn, corr, tok, messages),
         .DeclareTopic { .. } | .DeclareSubscription { .. } => on_declare(mut r, conn, corr, tok, f.body),
@@ -769,20 +803,30 @@ priv fn on_reply(mut r: Router, node: u64, call: Call, body: arteria.wire.Body) 
                     c.wins[node] = Win {}
                     let sub = c.sub.clone()
                     r.consumers.insert(cid, c)
-                    log(mut r, "warn", "peer subscribe failed", [("node", name), ("subscription", sub), ("error", text)])
+                    log(mut r, arteria.LogEvent.warn(arteria.EVENT_CLUSTER_PEER_SUBSCRIBE_FAILED, "peer subscribe failed", [("arteria.node.id", name), ("arteria.subscription.name", sub), ("error.message", text)]))
                 }
             }
         },
         .Merge => {
             if code is .Some(c) {
                 if c == .Conflict { r.conflicts += 1 }
-                log(mut r, "warn", "topology merge refused", [("node", name), ("error", text)])
+                log(mut r, arteria.LogEvent.warn(arteria.EVENT_CLUSTER_TOPOLOGY_MERGE_REFUSED, "topology merge refused", [("arteria.node.id", name), ("error.message", text)]))
             }
         },
         .Plain => {
-            if code.is_some() { log(mut r, "warn", "peer request failed", [("node", name), ("error", text)]) }
+            if code.is_some() { log(mut r, arteria.LogEvent.warn(arteria.EVENT_CLUSTER_PEER_REQUEST_FAILED, "peer request failed", [("arteria.node.id", name), ("error.message", text)])) }
         },
     }
+}
+
+/// Counts a publish part that `node` confirmed `ms` after it was sent.
+priv fn time_forward(mut r: Router, node: u64, ms: u64) {
+    let bucket = loop (k: u64 = 0) {
+        if k == arteria.FORWARD_BOUNDS_MS.len() || ms <= arteria.FORWARD_BOUNDS_MS[k] { break k }
+        continue(k + 1)
+    }
+    r.forward_ms[node][bucket] += 1
+    r.forward_sum_ms[node] += ms
 }
 
 /// A frame from node `node` on its link (from the local broker when `node` is `me`).
@@ -798,10 +842,11 @@ pub fn Router.on_link(mut r: Router, node: u64, f: arteria.wire.Frame, now_ms: u
     let .Some(s) = r.calls.remove(call_key(node, f.corr)) else {
         if f.body is .Error { text, .. } {
             let name = node_name(r, node)
-            log(mut r, "warn", "peer error", [("node", name), ("error", text.clone())])
+            log(mut r, arteria.LogEvent.warn(arteria.EVENT_CLUSTER_PEER_ERROR, "peer error", [("arteria.node.id", name), ("error.message", text.clone())]))
         }
         return
     }
+    if node != r.me && s.call is .Part { .. } { time_forward(mut r, node, now_ms - std.num.min(now_ms, s.sent_ms)) }
     on_reply(mut r, node, s.call, f.body)
 }
 
@@ -811,8 +856,9 @@ pub fn Router.link_up(mut r: Router, node: u64, declares: [arteria.wire.Body], n
     r.now_ms = now_ms
     if node >= r.up.len() || node == r.me || r.up[node] { return }
     r.up[node] = true
+    r.changed_ms[node] = now_ms
     let name = node_name(r, node)
-    log(mut r, "info", "peer link up", [("node", name)])
+    log(mut r, arteria.LogEvent.info(arteria.EVENT_CLUSTER_PEER_UP, "peer link up", [("arteria.node.id", name)]))
     for d in declares {
         send(mut r, node, d.clone(), .Merge)
     }
@@ -827,6 +873,18 @@ pub fn Router.link_down(mut r: Router, b: arteria.Broker, node: u64, now_ms: u64
     r.now_ms = now_ms
     if node >= r.up.len() || node == r.me || !r.up[node] { return }
     r.up[node] = false
+    r.changed_ms[node] = now_ms
+    let parts = drop_calls(mut r, node)
+    mark_lost_tags(mut r, node)
+    reset_windows(mut r, node)
+    for p in parts {
+        dispatch(mut r, b, p.0, p.1)
+    }
+}
+
+/// Forgets every request waiting on `node`: replies count it as answered (declares) or
+/// unreachable, and the publish parts it held are returned to be sent elsewhere.
+priv fn drop_calls(mut r: Router, node: u64) -> Vec<(u64, Vec<u64>)> {
     let name = node_name(r, node)
     let parts: Vec<(u64, Vec<u64>)> = []
     for k in r.calls.keys_view().to_vec() {
@@ -845,6 +903,12 @@ pub fn Router.link_down(mut r: Router, b: arteria.Broker, node: u64, now_ms: u64
             _ => {},
         }
     }
+    parts
+}
+
+/// Tags from `node` stay counted against their consumer's credit until the client finishes
+/// them, but finishing them does nothing: the node let them go.
+priv fn mark_lost_tags(mut r: Router, node: u64) {
     for t in r.tags.keys_view().to_vec() {
         let .Some(tr) = r.tags.lookup(t) else { continue }
         if tr.node != node || tr.lost { continue }
@@ -854,6 +918,10 @@ pub fn Router.link_down(mut r: Router, b: arteria.Broker, node: u64, now_ms: u64
             r.consumers.insert(tr.cid, c)
         }
     }
+}
+
+/// Every consumer's window on `node` is gone; its credit moves to the other nodes.
+priv fn reset_windows(mut r: Router, node: u64) {
     for cid in r.consumers.keys_view().to_vec() {
         if r.consumers.remove(cid) is .Some(c) {
             c.wins[node] = Win {}
@@ -861,27 +929,48 @@ pub fn Router.link_down(mut r: Router, b: arteria.Broker, node: u64, now_ms: u64
             rebalance(mut r, cid)
         }
     }
-    for p in parts {
-        dispatch(mut r, b, p.0, p.1)
-    }
 }
 
 /// Applies the forward timeout: a peer that has not answered a request in time has its link
 /// closed (`take_closes`) and is treated as down.
 pub fn Router.tick(mut r: Router, b: arteria.Broker, now_ms: u64) {
     r.now_ms = now_ms
+    let late = late_nodes(r)
+    expire_tags(mut r)
+    // A node waiting for credit while another sat on a grant it never used.
+    for cid in r.consumers.keys_view().to_vec() {
+        let waiting = if r.consumers.get_view(cid) is .Some(c) { has_blocked(r, c) } else { false }
+        if waiting { rebalance(mut r, cid) }
+    }
+    let limit = r.cfg.cluster.forward_timeout_ms
+    for node in late {
+        let name = node_name(r, node)
+        log(mut r, arteria.LogEvent.warn(arteria.EVENT_CLUSTER_PEER_TIMEOUT, "peer did not answer in time", [("arteria.node.id", name), ("arteria.timeout_ms", "$limit")]))
+        r.closes.push(node)
+        r.link_down(b, node, now_ms)
+    }
+}
+
+/// Peers with a request older than `forward_timeout_ms`.
+priv fn late_nodes(r: Router) -> Vec<u64> {
     let limit = r.cfg.cluster.forward_timeout_ms.to_u64()
     let late: Set<u64> = []
     for k in r.calls.keys_view() {
         let node = k >> 32
         if node == r.me { continue }
-        if r.calls.get_view(k) is .Some(s) && now_ms - std.num.min(now_ms, s.sent_ms) >= limit { let _ = late.insert(node) }
+        if r.calls.get_view(k) is .Some(s) && r.now_ms - std.num.min(r.now_ms, s.sent_ms) >= limit { let _ = late.insert(node) }
     }
-    // Leases that ran out on their node, with the forward timeout as margin for the clocks.
+    late.items_view().to_vec()
+}
+
+/// Forgets tags whose lease ran out on their node, with the forward timeout as margin for the
+/// clocks, and gives their credit back.
+priv fn expire_tags(mut r: Router) {
+    let limit = r.cfg.cluster.forward_timeout_ms.to_u64()
     let gone: Vec<TagRef> = []
     for t in r.tags.keys_view().to_vec() {
         let .Some(tr) = r.tags.lookup(t) else { continue }
-        if tr.deadline_ms + limit <= now_ms {
+        if tr.deadline_ms + limit <= r.now_ms {
             let _ = r.tags.remove(t)
             gone.push(tr)
         }
@@ -890,22 +979,11 @@ pub fn Router.tick(mut r: Router, b: arteria.Broker, now_ms: u64) {
         release_held(mut r, tr)
         rebalance(mut r, tr.cid)
     }
-    // A node waiting for credit while another sat on a grant it never used.
-    for cid in r.consumers.keys_view().to_vec() {
-        let waiting = if r.consumers.get_view(cid) is .Some(c) { has_blocked(r, c) } else { false }
-        if waiting { rebalance(mut r, cid) }
-    }
-    for node in late.items_view().to_vec() {
-        let name = node_name(r, node)
-        log(mut r, "warn", "peer did not answer in time", [("node", name), ("timeout_ms", "$limit")])
-        r.closes.push(node)
-        r.link_down(b, node, now_ms)
-    }
 }
 
-// ---- self-check ----
+// ---- test hooks ----
 
-/// What breaks the credit rule, or `""`: for every client consumer, the windows and what the
+/// Test hook: what breaks the credit rule, or `""`: for every client consumer, the windows and what the
 /// client holds stay within its credit. Tests run it after every step.
 priv fn router_audit(r: Router) -> str {
     for cid in r.consumers.keys_view() {

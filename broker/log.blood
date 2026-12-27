@@ -1,5 +1,183 @@
 /// Structured log lines on stderr in logfmt: `ts=... level=info msg="..." key=value ...`.
+/// Every event also has a stable `arteria.*` name and canonical attribute keys, for the JSON
+/// and OTLP outputs and for `/api/logs`.
 namespace arteria
+
+/// Stable event names. Keep these unique; tests and docs/logging refer to them.
+pub const EVENT_CLIENT_CONNECTED: str = "arteria.client.connected"
+pub const EVENT_CLIENT_CLOSED: str = "arteria.client.closed"
+pub const EVENT_CLIENT_REFUSED: str = "arteria.client.refused"
+pub const EVENT_TOPIC_DECLARED: str = "arteria.topic.declared"
+pub const EVENT_SUBSCRIPTION_DECLARED: str = "arteria.subscription.declared"
+pub const EVENT_MESSAGE_DEAD_LETTERED: str = "arteria.message.dead_lettered"
+pub const EVENT_MESSAGE_EXPIRED: str = "arteria.message.expired"
+pub const EVENT_DEAD_LETTERS_REDRIVEN: str = "arteria.dead_letters.redriven"
+pub const EVENT_DEAD_LETTERS_PARTLY_REDRIVEN: str = "arteria.dead_letters.partly_redriven"
+pub const EVENT_DEAD_LETTERS_PURGED: str = "arteria.dead_letters.purged"
+pub const EVENT_SNAPSHOT_WRITTEN: str = "arteria.snapshot.written"
+pub const EVENT_ADMIN_REFUSED: str = "arteria.admin.refused"
+pub const EVENT_SERVE_LISTENING: str = "arteria.serve.listening"
+pub const EVENT_SERVE_STOPPED: str = "arteria.serve.stopped"
+pub const EVENT_STORAGE_FSYNC_FAILED: str = "arteria.storage.fsync_failed"
+pub const EVENT_STORAGE_ROLLBACK_FAILED: str = "arteria.storage.rollback_failed"
+pub const EVENT_STORAGE_STATE_WRITE_FAILED: str = "arteria.storage.state_write_failed"
+pub const EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED: str = "arteria.storage.dead_letter_write_failed"
+pub const EVENT_STORAGE_RETENTION_FAILED: str = "arteria.storage.retention_failed"
+pub const EVENT_STORAGE_EXPIRY_FAILED: str = "arteria.storage.expiry_failed"
+pub const EVENT_STORAGE_FINAL_SYNC_FAILED: str = "arteria.storage.final_sync_failed"
+pub const EVENT_CLUSTER_PEER_UP: str = "arteria.cluster.peer_up"
+pub const EVENT_CLUSTER_PEER_LINK_CLOSED: str = "arteria.cluster.peer_link_closed"
+pub const EVENT_CLUSTER_PEER_SUBSCRIBE_FAILED: str = "arteria.cluster.peer_subscribe_failed"
+pub const EVENT_CLUSTER_PEER_REQUEST_FAILED: str = "arteria.cluster.peer_request_failed"
+pub const EVENT_CLUSTER_PEER_ERROR: str = "arteria.cluster.peer_error"
+pub const EVENT_CLUSTER_PEER_TIMEOUT: str = "arteria.cluster.peer_timeout"
+pub const EVENT_CLUSTER_TOPOLOGY_MERGE_REFUSED: str = "arteria.cluster.topology_merge_refused"
+
+/// The complete event catalog; tests check it has no duplicates.
+pub const LOG_EVENTS: [str; 28] = [
+    EVENT_CLIENT_CONNECTED,
+    EVENT_CLIENT_CLOSED,
+    EVENT_CLIENT_REFUSED,
+    EVENT_TOPIC_DECLARED,
+    EVENT_SUBSCRIPTION_DECLARED,
+    EVENT_MESSAGE_DEAD_LETTERED,
+    EVENT_MESSAGE_EXPIRED,
+    EVENT_DEAD_LETTERS_REDRIVEN,
+    EVENT_DEAD_LETTERS_PARTLY_REDRIVEN,
+    EVENT_DEAD_LETTERS_PURGED,
+    EVENT_SNAPSHOT_WRITTEN,
+    EVENT_ADMIN_REFUSED,
+    EVENT_SERVE_LISTENING,
+    EVENT_SERVE_STOPPED,
+    EVENT_STORAGE_FSYNC_FAILED,
+    EVENT_STORAGE_ROLLBACK_FAILED,
+    EVENT_STORAGE_STATE_WRITE_FAILED,
+    EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED,
+    EVENT_STORAGE_RETENTION_FAILED,
+    EVENT_STORAGE_EXPIRY_FAILED,
+    EVENT_STORAGE_FINAL_SYNC_FAILED,
+    EVENT_CLUSTER_PEER_UP,
+    EVENT_CLUSTER_PEER_LINK_CLOSED,
+    EVENT_CLUSTER_PEER_SUBSCRIBE_FAILED,
+    EVENT_CLUSTER_PEER_REQUEST_FAILED,
+    EVENT_CLUSTER_PEER_ERROR,
+    EVENT_CLUSTER_PEER_TIMEOUT,
+    EVENT_CLUSTER_TOPOLOGY_MERGE_REFUSED,
+]
+
+/// Per-record attribute, line and history bounds for the admin log ring.
+pub const LOG_MAX_FIELDS: u64 = 32
+pub const LOG_MAX_KEY: u64 = 64
+pub const LOG_MAX_VALUE: u64 = 1024
+pub const LOG_MAX_LINE: u64 = 4096
+pub const LOG_HISTORY_BYTES: u64 = 4_194_304
+
+/// Service version reported in JSON and OTLP resource metadata.
+pub const SERVICE_VERSION: str = "0.1.0"
+
+/// Runtime log settings assembled from `[log]` and the environment.
+@derive(Eq, Show)
+pub struct LogSettings {
+    pub format: str = "logfmt",
+    pub level: str = "info",
+    pub service_name: str = "arteria",
+    pub environment: str = "",
+    pub instance_id: str = "",
+    pub otlp_endpoint: str = "",
+    pub otlp_protocol: str = "http/json",
+    pub otlp_timeout_ms: u64 = 5_000,
+    pub otlp_batch: u64 = 256,
+    pub otlp_flush_ms: u64 = 1_000,
+    pub otlp_queue: u64 = 2_048,
+    pub otlp_shutdown_ms: u64 = 2_000,
+    pub otlp_gzip: bool = false,
+    pub otlp_headers: Vec<ExportHeader> = [],
+}
+
+/// Parsed W3C trace context from a `traceparent` header.
+@derive(Eq, Show)
+pub struct TraceContext {
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub trace_flags: u8 = 0,
+}
+
+/// The rank used for level filtering.
+pub fn level_rank(level: str) -> u8 {
+    if level == "debug" { 1 } else if level == "info" { 2 } else if level == "warn" { 3 } else if level == "error" { 4 } else { 2 }
+}
+
+/// Whether an event at `level` is at or above the `min` level.
+pub fn level_enabled(min: str, level: str) -> bool {
+    level_rank(level) >= level_rank(min)
+}
+
+/// OpenTelemetry severity text (upper case) for a level.
+pub fn severity_text(level: str) -> str {
+    if level == "debug" { "DEBUG" } else if level == "info" { "INFO" } else if level == "warn" { "WARN" } else if level == "error" { "ERROR" } else { "INFO" }
+}
+
+priv fn trim_ows(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() && (s.byte(start) == 32 || s.byte(start) == 9) { start += 1 }
+    let end: u64 = s.len()
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9) { end -= 1 }
+    s[start..end].clone()
+}
+
+priv fn lower_hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None }
+}
+
+/// Parses a W3C `traceparent` value (`00-<trace-id>-<span-id>-<flags>`). Returns `.None`
+/// for malformed values, all-zero ids, uppercase hex or version `ff`.
+pub fn parse_traceparent(header: str) -> Option<TraceContext> {
+    let s = trim_ows(header)
+    if s.len() < 55 { return .None }
+    if s.byte(2) != '-' || s.byte(35) != '-' || s.byte(52) != '-' { return .None }
+    let v0 = lower_hex_value(s.byte(0)) ?? return .None
+    let v1 = lower_hex_value(s.byte(1)) ?? return .None
+    let version = v0 * 16 + v1
+    if version == 255 { return .None }
+    if version == 0 && s.len() != 55 { return .None }
+    if version != 0 && s.len() > 55 && s.byte(55) != '-' { return .None }
+    for i in 3..35 {
+        if lower_hex_value(s.byte(i)).is_none() { return .None }
+    }
+    for i in 36..52 {
+        if lower_hex_value(s.byte(i)).is_none() { return .None }
+    }
+    let f0 = lower_hex_value(s.byte(53)) ?? return .None
+    let f1 = lower_hex_value(s.byte(54)) ?? return .None
+    let trace_id = s[3..35].clone()
+    let span_id = s[36..52].clone()
+    let zero_trace = loop (i: u64 = 0) {
+        if i == trace_id.len() { break true }
+        if trace_id.byte(i) != '0' { break false }
+        continue(i + 1)
+    }
+    let zero_span = loop (i: u64 = 0) {
+        if i == span_id.len() { break true }
+        if span_id.byte(i) != '0' { break false }
+        continue(i + 1)
+    }
+    if zero_trace || zero_span { return .None }
+    .Some(TraceContext { trace_id, span_id, trace_flags: f0 * 16 + f1 })
+}
+
+/// The single valid `traceparent` header among message `headers`, else an empty context.
+pub fn trace_of_headers(headers: [arteria.wire.Header]) -> TraceContext {
+    let seen: u64 = 0
+    let raw = ""
+    for h in headers {
+        if std.text.ascii_lower_str(h.key) == "traceparent" {
+            seen += 1
+            if seen == 1 { raw = h.value.clone() }
+        }
+    }
+    if seen != 1 { return TraceContext {} }
+    parse_traceparent(raw) ?? TraceContext {}
+}
 
 priv fn needs_quotes(v: str) -> bool {
     if v.is_empty() { return true }
@@ -28,6 +206,67 @@ pub struct LogEntry {
     pub level: str,
     pub msg: str,
     pub line: str,
+    pub event: str = "",
+    pub severity_number: u8 = 0,
+    pub fields: Vec<LogField> = [],
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub trace_flags: u8 = 0,
+}
+
+/// One canonical attribute of a kept log entry.
+@derive(std.Json, Eq, Show)
+pub struct LogField {
+    pub key: str,
+    pub value: str,
+}
+
+/// Filters for `GET /api/logs`; empty strings and zero count mean no filter/default.
+@derive(Eq, Show)
+pub struct LogFilter {
+    pub count: u64 = 200,
+    pub level: str = "",
+    pub grep: str = "",
+    pub event: str = "",
+    pub trace_id: str = "",
+}
+
+/// The OpenTelemetry severity number for a level: DEBUG 5, INFO 9, WARN 13, ERROR 17.
+pub fn severity_number(level: str) -> u8 {
+    if level == "debug" { 5 } else if level == "info" { 9 } else if level == "warn" { 13 } else if level == "error" { 17 } else { 9 }
+}
+
+/// `s` cut to at most `max` bytes on a UTF-8 boundary.
+pub fn truncate_utf8(s: str, max: u64) -> str {
+    if s.len() <= max { return s.clone() }
+    s[0..s.floor_char_boundary(max)].clone()
+}
+
+/// `fields` cut to the per-record bounds, with a `truncated=true` marker when anything was cut.
+pub fn bounded_fields(fields: [(str, str)]) -> Vec<LogField> {
+    let out: Vec<LogField> = []
+    let truncated = false
+    for f in fields {
+        if out.len() >= LOG_MAX_FIELDS { truncated = true; break }
+        let key = truncate_utf8(f.0, LOG_MAX_KEY)
+        let value = truncate_utf8(f.1, LOG_MAX_VALUE)
+        if key.len() != f.0.len() || value.len() != f.1.len() { truncated = true }
+        out.push(LogField { key, value })
+    }
+    if truncated {
+        if out.len() >= LOG_MAX_FIELDS { out = out.slice(0, LOG_MAX_FIELDS - 1) }
+        out.push(LogField { key: "truncated", value: "true" })
+    }
+    out
+}
+
+/// Approximate bytes `e` keeps in the history.
+pub fn log_entry_bytes(e: LogEntry) -> u64 {
+    let n = e.line.len() + e.event.len() + e.msg.len() + e.level.len() + e.trace_id.len() + e.span_id.len()
+    for f in e.fields {
+        n += f.key.len() + f.value.len()
+    }
+    n
 }
 
 /// One logfmt line, without the newline.
@@ -40,17 +279,150 @@ pub fn logfmt(ts: str, e: LogEvent) -> str {
         out.push("=")
         push_value(mut out, f.1)
     }
+    if !e.trace_id.is_empty() {
+        out.push(" trace_id=")
+        push_value(mut out, e.trace_id)
+    }
+    if !e.span_id.is_empty() {
+        out.push(" span_id=")
+        push_value(mut out, e.span_id)
+    }
     out
 }
 
+priv fn push_json_string(mut out: str, v: str) {
+    out.push(std.json.encode(v))
+}
+
+/// One OTel-shaped JSON log line, without the newline.
+pub fn log_json(ts: str, e: LogEvent, s: LogSettings) -> str {
+    let out = "{\"timestamp\":"
+    push_json_string(mut out, ts)
+    out.push(",\"observedTimestamp\":")
+    push_json_string(mut out, ts)
+    out.push(",\"severityText\":")
+    push_json_string(mut out, severity_text(e.level))
+    out.push(",\"severityNumber\":${severity_number(e.level)}")
+    out.push(",\"body\":")
+    push_json_string(mut out, e.msg)
+    out.push(",\"attributes\":{\"event.name\":")
+    push_json_string(mut out, e.event)
+    for f in e.fields {
+        out.push(",")
+        push_json_string(mut out, f.0)
+        out.push(":")
+        push_json_string(mut out, f.1)
+    }
+    out.push("},\"resource\":{\"service.name\":")
+    push_json_string(mut out, s.service_name)
+    out.push(",\"service.version\":")
+    push_json_string(mut out, SERVICE_VERSION)
+    if !s.instance_id.is_empty() {
+        out.push(",\"service.instance.id\":")
+        push_json_string(mut out, s.instance_id)
+    }
+    if !s.environment.is_empty() {
+        out.push(",\"deployment.environment.name\":")
+        push_json_string(mut out, s.environment)
+    }
+    out.push("},\"scope\":{\"name\":\"arteria\",\"version\":")
+    push_json_string(mut out, SERVICE_VERSION)
+    out.push("}")
+    if !e.trace_id.is_empty() {
+        out.push(",\"traceId\":")
+        push_json_string(mut out, e.trace_id)
+        out.push(",\"spanId\":")
+        push_json_string(mut out, e.span_id)
+        out.push(",\"traceFlags\":${e.trace_flags}")
+    }
+    out.push("}")
+    out
+}
+
+/// `e` as one logfmt line stamped with the wall clock.
 pub fn log_line(e: LogEvent) -> str needs { std.sys.Clock } {
     logfmt(std.time.format_rfc3339(std.sys.Clock.wall()), e)
 }
 
+/// `e` in `settings.format` (logfmt or JSON), stamped with the wall clock.
+pub fn log_line_with(settings: LogSettings, e: LogEvent) -> str needs { std.sys.Clock } {
+    let ts = std.time.format_rfc3339(std.sys.Clock.wall())
+    if settings.format == "json" { log_json(ts, e, settings) } else { logfmt(ts, e) }
+}
+
+/// Runtime settings from `[log]` and the cluster/node instance id.
+pub fn log_settings(cfg: LogConfig, instance_id: str) -> LogSettings {
+    LogSettings {
+        format: cfg.format.clone(),
+        level: cfg.level.clone(),
+        service_name: cfg.service_name.clone(),
+        environment: cfg.environment.clone(),
+        instance_id: instance_id.clone(),
+        otlp_endpoint: cfg.otlp_endpoint.clone(),
+        otlp_protocol: cfg.otlp_protocol.clone(),
+        otlp_timeout_ms: cfg.otlp_timeout_ms,
+        otlp_batch: cfg.otlp_batch,
+        otlp_flush_ms: cfg.otlp_flush_ms,
+        otlp_queue: cfg.otlp_queue,
+        otlp_shutdown_ms: cfg.otlp_shutdown_ms,
+    }
+}
+
+/// Applies `OTEL_RESOURCE_ATTRIBUTES` then `OTEL_SERVICE_NAME` overrides; the service name env wins.
+pub fn log_settings_with_env(s: LogSettings, service_env: Option<str>, resource_env: Option<str>) -> LogSettings {
+    let out = s.clone()
+    if resource_env is .Some(raw) {
+        for item in raw.split(",") {
+            let eq = (try item.find("=")).ok()
+            if eq is .Some(pos) {
+                let key = item[0..pos].trim()
+                let value = item[pos + 1..].trim()
+                if key == "service.name" && !value.is_empty() {
+                    out.service_name = value.clone()
+                } else if key == "deployment.environment.name" {
+                    out.environment = value.clone()
+                }
+            }
+        }
+    }
+    if service_env is .Some(v) && !v.trim().is_empty() { out.service_name = v.trim().clone() }
+    out
+}
+
+/// Applies the OTLP environment overrides; `OTEL_EXPORTER_OTLP_LOGS_ENDPOINT` wins over the
+/// generic endpoint and `OTEL_EXPORTER_OTLP_HEADERS` / `..._COMPRESSION` are read from the env.
+pub fn otlp_settings_with_env(s: LogSettings, logs_endpoint: Option<str>, endpoint: Option<str>, headers: Option<str>, compression: Option<str>) -> LogSettings {
+    let out = s.clone()
+    if logs_endpoint is .Some(v) && !v.trim().is_empty() {
+        out.otlp_endpoint = v.trim().clone()
+    } else if endpoint is .Some(v) && !v.trim().is_empty() {
+        out.otlp_endpoint = v.trim().clone()
+    }
+    if headers is .Some(v) { out.otlp_headers = parse_export_headers(v) }
+    if compression is .Some(v) {
+        if v.trim() == "gzip" { out.otlp_gzip = true } else if v.trim() == "none" { out.otlp_gzip = false }
+    }
+    out
+}
+
+/// Runtime settings with the standard `OTEL_*` environment overrides applied.
+pub fn resolve_log_settings(cfg: LogConfig, instance_id: str) -> LogSettings needs { std.sys.Env } {
+    let base = log_settings_with_env(log_settings(cfg, instance_id), std.sys.Env.var("OTEL_SERVICE_NAME"), std.sys.Env.var("OTEL_RESOURCE_ATTRIBUTES"))
+    otlp_settings_with_env(base, std.sys.Env.var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"), std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT"), std.sys.Env.var("OTEL_EXPORTER_OTLP_HEADERS"), std.sys.Env.var("OTEL_EXPORTER_OTLP_COMPRESSION"))
+}
+
+/// Writes `e` to stderr in logfmt.
 pub fn log_event(e: LogEvent) needs { std.sys.Stdio, std.sys.Clock } {
     std.sys.Stdio.eprintln(log_line(e))
 }
 
-pub fn log_info(msg: str, fields: Vec<(str, str)>) needs { std.sys.Stdio, std.sys.Clock } {
-    log_event(LogEvent { level: "info", msg: msg.clone(), fields: fields.clone() })
+/// Writes `e` to stderr in the configured format unless it is below the configured level.
+pub fn log_event_with(settings: LogSettings, e: LogEvent) needs { std.sys.Stdio, std.sys.Clock } {
+    if !level_enabled(settings.level, e.level) { return }
+    std.sys.Stdio.eprintln(log_line_with(settings, e))
+}
+
+/// Writes an `info` event to stderr in logfmt.
+pub fn log_info(event: str, msg: str, fields: Vec<(str, str)>) needs { std.sys.Stdio, std.sys.Clock } {
+    log_event(LogEvent.info(event, msg, fields.clone()))
 }

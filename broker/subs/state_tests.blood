@@ -262,3 +262,42 @@ test "crashes keep every synced outcome and invent none" {
     }
     assert crashes > 20
 }
+
+/// Acks half, checkpoints while the `k`th disk operation fails, then acks the rest with the
+/// disk healthy and reopens. Returns whether the checkpoint failed.
+priv fn checkpoint_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs } fails { StateError } {
+    let o = State.open("/data/subs/app")?
+    let Opened { state, .. } = move o
+    let sub = two_streams()
+    let tag: u64 = 1
+    sub.attach(1, 40)
+    let got = sub.pump(0, mut tag)
+    for i in 0..20 {
+        assert sub.ack(got[i].tag, 1)
+    }
+    persist(mut state, mut sub)?
+    state.sync()?
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: k, space: 0 })
+    let cp: Result<(), StateError> = try state.checkpoint(sub.snapshot())
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    for i in 20..got.len() {
+        assert sub.ack(got[i].tag, 1)
+    }
+    persist(mut state, mut sub)?
+    state.sync()?
+    state.close()
+    // Every ack is back, whether or not the checkpoint got through.
+    let back = reloaded("/data/subs/app")?
+    assert back.snapshot() == sub.snapshot()
+    cp.is_err()
+}
+
+test "a checkpoint that fails partway leaves the journal appendable" {
+    let failed: u64 = 0
+    for k in 1..60 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            if checkpoint_run(k)? { failed += 1 }
+        }
+    }
+    assert failed > 0
+}

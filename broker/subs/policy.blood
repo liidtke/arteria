@@ -1,11 +1,16 @@
 /// A subscription's retry policy, with the broker defaults filled in.
 namespace arteria.subs
 
+/// Deliveries a message gets by default before it is dead-lettered.
 pub const DEFAULT_MAX_ATTEMPTS: u16 = 5
+/// The default first retry delay.
 pub const DEFAULT_MIN_MS: u32 = 1_000
+/// The default longest retry delay.
 pub const DEFAULT_MAX_MS: u32 = 300_000
+/// How long a consumer holds a delivery by default.
 pub const DEFAULT_LEASE_MS: u32 = 30_000
 
+/// Retries, backoff and lease of one subscription.
 @derive(Copy, Eq, Show)
 pub struct Policy {
     /// Deliveries a message gets before it is dead-lettered.

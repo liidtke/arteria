@@ -1,0 +1,144 @@
+/// `arteria tui`: a full-screen terminal admin dashboard over the admin HTTP API.
+///
+/// It is a client, like `arteria ctl`: run it over SSH on the broker host, or point it at a
+/// published container admin port with `--admin ADDR:PORT --token TOKEN` (`$ARTERIA_ADMIN`,
+/// `$ARTERIA_ADMIN_TOKEN`). Tabs are Overview (throughput graphs), Topics (messages/s per topic),
+/// Queues (deliveries/s per subscription), Clients (open sessions), Logs, and a virtual command
+/// line that runs `ctl` commands without leaving the screen.
+namespace arteria.dashboard
+
+priv const TUI_USAGE: str = "usage: arteria tui [--admin ADDR:PORT] [--token TOKEN]"
+
+@derive(Eq, Show)
+priv struct TuiError {
+    pub text: str,
+}
+
+/// One parsed `arteria tui` command line.
+@derive(Eq, Show)
+priv struct TuiArgs {
+    pub admin: str,
+    pub token: str,
+}
+
+priv fn parse_tui_args(args: [str], env_admin: Option<str>, env_token: Option<str>) -> TuiArgs fails { TuiError } {
+    let admin: str = (env_admin ?? "127.0.0.1:5681").clone()
+    let token: str = (env_token ?? "").clone()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--admin" || a == "--token" {
+            if i + 1 >= args.len() { fail TuiError { text: "$a needs a value\n$TUI_USAGE" } }
+            let v = args[i + 1].clone()
+            if a == "--admin" { admin = v } else { token = v }
+            i += 2
+        } else if a == "--help" || a == "-h" {
+            fail TuiError { text: TUI_USAGE }
+        } else {
+            fail TuiError { text: "unknown argument $a\n$TUI_USAGE" }
+        }
+    }
+    TuiArgs { admin, token }
+}
+
+// ---- terminal loop ----
+
+priv fn render_tui(mut rt: tui.Runtime<u64>, u: App, now_ns: u64) -> u64 {
+    rt.render_with_canvas(now_ns, |mut v| {
+        v.col(.fill()) { v =>
+            v.canvas("arteria-admin")
+        }
+    }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+        terminal.clear(mut g)
+        paint(mut g, u)
+    })
+}
+
+struct TuiSession {
+    rt: tui.Runtime<u64>,
+    app: App,
+    dirty: bool,
+    next_refresh: u64,
+}
+
+priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs { std.sys.Net } {
+    for i in 0..events.len() {
+        let ev = events[i]
+        let _ = s.rt.route_event(ev)
+        if s.rt.is_dirty() { s.dirty = true }
+        if ev is terminal.Event.Resize { .. } {
+            s.app.width = s.rt.cols.to_u64()
+            s.app.height = s.rt.rows.to_u64()
+            clamp_all(mut s.app)
+            s.dirty = true
+            continue
+        }
+        match ev {
+            terminal.Event.Key { .. } | terminal.Event.Mouse { .. } | terminal.Event.Background { .. } => s.dirty = true,
+            _ => (),
+        }
+        if s.app.on_event(ev) { return true }
+    }
+    false
+}
+
+priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let cfg = tui.RunConfig { alt_screen: true, mouse: false, kitty: false, probes: true, title: "arteria admin" }
+    let host: terminal.Host = tui.open_host(cfg)
+    if !host.is_tty() {
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("arteria tui: needs a terminal (use ssh -t, or run it from a pty)")
+        return 2
+    }
+    let ws = host.size()
+    let caps = terminal.caps_from_env()
+    let rt = tui.Runtime.new<u64>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
+    rt.note_host_size(ws)
+    let app = App { admin: admin.clone(), token: token.clone(), width: rt.cols.to_u64(), height: rt.rows.to_u64() }
+    append_console_text(mut app, "Arteria admin console. Type help, or any ctl command (status, clients, logs, peek, dlq, redrive, purge, snapshot).", .Info)
+    app.refresh()
+    let s = TuiSession { rt, app, dirty: true, next_refresh: std.u64.saturating_add(host.now(), REFRESH_NS) }
+    let buf: [u8; 256] = [0; 256]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32)
+    loop {
+        if !host.is_tty() { break }
+        if s.rt.modes.want != 0u8 {
+            if !host.apply(mut s.rt.modes) { break }
+        }
+        if s.dirty {
+            let _ = render_tui(mut s.rt, s.app, host.now())
+            if !s.rt.flush(mut host) { break }
+            s.dirty = false
+        }
+        let now: u64 = host.now()
+        if now >= s.next_refresh {
+            s.app.refresh()
+            s.next_refresh = std.u64.saturating_add(host.now(), REFRESH_NS)
+            s.dirty = true
+            continue
+        }
+        let kd: u64 = s.rt.keys.deadline
+        let wait: u64 = if kd != 0 && kd < s.next_refresh { kd } else { s.next_refresh }
+        host.sync_input_deadline(kd)
+        let got: i64 = host.read(wait, mut buf)
+        if got < 0 { break }
+        let is_report: bool = got > 0 && host.last_read_was_report()
+        let slice: [u8] = if got > 0 { buf[0..got.to_u64()] } else { [] }
+        events.clear()
+        s.rt.step_host_bytes(slice, is_report, host.now(), mut events)
+        if step_events(mut s, events.view_of()) { break }
+    }
+    terminal.Host.close(move host).to_u8()
+}
+
+/// `arteria tui` entry point: parses the admin address and token, then runs the dashboard.
+pub fn tui(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+    let parsed: Result<TuiArgs, TuiError> = try { parse_tui_args(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))? }
+    match parsed {
+        .Ok(a) => run_tui(a.admin, a.token),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria tui: ${e.text}")
+            2
+        },
+    }
+}

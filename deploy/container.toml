@@ -37,6 +37,28 @@ max_bytes = 0                # per partition; 0 is no limit
 max_age_ms = 604800000       # 7 days; older sealed segments are deleted even if unacked
 segment_bytes = 67108864
 
+# Structured logs on stderr and in the admin log history.
+# format is "logfmt" (default) or "json" (one OTel-shaped JSON object per line).
+# level is the minimum written and kept: debug, info, warn or error.
+# service_name and environment are resource metadata for JSON output; OTEL_SERVICE_NAME and
+# OTEL_RESOURCE_ATTRIBUTES override them.
+[log]
+format = "logfmt"
+level = "info"
+service_name = "arteria"
+environment = ""
+# OTLP/HTTP JSON log export (off when otlp_endpoint is empty). Use a local collector/agent;
+# only http:// with an IP or localhost is accepted here (no TLS in this build). Standard
+# OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS,
+# OTEL_EXPORTER_OTLP_COMPRESSION, OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES override these.
+otlp_endpoint = ""
+otlp_protocol = "http/json"
+otlp_timeout_ms = 5000
+otlp_batch = 256
+otlp_flush_ms = 1000
+otlp_queue = 2048
+otlp_shutdown_ms = 2000
+
 # One [[token]] per client. sha256 comes from `arteria hash-token <token>`.
 # publish and consume are lists of globs (`*` matches any run of characters).
 # declare lets the client create topics and subscriptions.

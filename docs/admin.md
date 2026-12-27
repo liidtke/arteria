@@ -1,6 +1,6 @@
 # Administration: HTTP API, `ctl` and `tui`
 
-Arteria exposes one loopback-bound admin HTTP listener (`admin_listen`, default `127.0.0.1:5681`, empty turns it off) plus two clients in the same binary: the scriptable `arteria ctl` and the interactive dashboard `arteria tui`. Both are clients of the same HTTP API, so either can run over SSH on the broker host or directly against a container's published admin port.
+Arteria exposes one loopback-bound admin HTTP listener (`admin_listen`, default `127.0.0.1:5681`, empty turns it off) plus two clients in the same binary: the scriptable `arteria ctl` and the interactive dashboard `arteria tui`. Both are clients of the same HTTP API, so either can run over SSH on the broker host or directly against a container's published admin port. Log formats, configuration and OTLP export recipes are in [`logging.md`](logging.md).
 
 ## Admin HTTP API
 
@@ -14,14 +14,14 @@ The server is a small GET/POST-only HTTP/1.1 handler in `broker/admin.blood`; it
 | `GET /api/topics` | admin | `TopicInfo[]`: name, partitions, stored messages, bytes, limits, `published`, `expired` |
 | `GET /api/subscriptions` | admin | `SubscriptionInfo[]`: topics, mode, lag, in-flight, retrying, consumers, delivered, dead-lettered, pending dead letters |
 | `GET /api/clients` | admin | `ClientInfo[]`: open sessions with id, name, token, state, connected time, unconfirmed count and subscriptions |
-| `GET /api/cluster` | admin | `ClusterInfo`: this node's id, every node with its address, link state, drain flag, messages forwarded there and fallbacks past it, plus topology conflicts and client consumers; `node` is empty outside a cluster |
-| `GET /api/logs` | admin | `LogEntry[]` (oldest first), bounded recent broker log history. Query: `count` (default 200, max 1000), `level` (`info`, `warn`, `error`), `grep` substring |
-| `GET /api/peek` | admin | `RecordInfo[]`. Query: `topic`, optional `partition`, `from`, `count` (max 1000) |
+| `GET /api/cluster` | admin | `ClusterInfo`: this node's id, every node with its address, link state and how long it has held it (`state_ms`), drain flag, requests in flight there, messages forwarded there with how long their confirms took (`forward_ms` counts per bucket of `arteria_cluster_forward_seconds`, `forward_sum_ms`), and fallbacks past it, plus topology conflicts and client consumers; `node` is empty outside a cluster |
+| `GET /api/logs` | admin | `LogEntry[]` (oldest first), bounded recent broker log history. Each entry has `line` (configured format), the stable `event`, `severity_number` (OTel), canonical `fields` (`key`/`value`) and optional `trace_id`/`span_id`. Query: `count` (default 200, max 1000), `level` (`info`, `warn`, `error`), `grep` substring, `event` exact event name, `trace_id` (or `trace`) exact trace id |
+| `GET /api/peek` | admin | `RecordInfo[]`. Query: `topic`, optional `partition`, `from`, `count` (max 1000); it stops after the record whose body takes the total past 4 MiB |
 | `POST /api/redrive` | admin | Copy pending dead letters (or one with `offset`) to the subscription's `$redrive` topic; returns `{ "count": N }` |
 | `POST /api/purge` | admin | Drop pending dead letters of `subscription`; returns `{ "count": N }` |
 | `POST /api/snapshot` | admin | Sync and copy `data_dir` to `backup_dir/arteria-<ms>`; returns `{ "path": "..." }` |
 
-Admin refusals are recorded in the same structured log as connection and broker events. The log history is in memory only, holds at most 2,000 lines, and is trimmed to its newest half when full, so `/api/logs` never grows without bound and resets on broker restart.
+Admin refusals are recorded in the same structured log as connection and broker events. The log history is in memory only, holds at most 2,000 lines, and is trimmed to its newest half when full, so `/api/logs` never grows without bound and resets on broker restart. `/metrics` also exposes `arteria_logs_emitted_total{level}` and, when `[log] otlp_endpoint` is set, `arteria_log_export_sent_total`, `arteria_log_export_failed_total`, `arteria_log_export_dropped_total`, `arteria_log_export_queue` and `arteria_log_export_last_success_timestamp_seconds`.
 
 `GET /api/clients` also shows connections that have not completed `HELLO` yet (`state = "greeting"`) and connections closing after a refusal (`state = "closing"`). A connection's `subscriptions` are derived from the delivery state's active consumers.
 
@@ -43,7 +43,7 @@ arteria ctl topics
 arteria ctl subscriptions
 arteria ctl clients
 arteria ctl cluster
-arteria ctl logs [--count N] [--level LEVEL] [--grep TEXT]
+arteria ctl logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID]
 arteria ctl peek TOPIC [--partition N] [--from N] [--count N]
 arteria ctl dlq SUBSCRIPTION [--count N]
 arteria ctl redrive SUBSCRIPTION [--offset N]
@@ -51,7 +51,17 @@ arteria ctl purge SUBSCRIPTION
 arteria ctl snapshot
 ```
 
-`--admin ADDR:PORT` and `--token TOKEN` override `ARTERIA_ADMIN` and `ARTERIA_ADMIN_TOKEN`. `status` is the human table; `topics`, `subscriptions` and `clients` return JSON; `logs` prints the raw logfmt lines.
+`--admin ADDR:PORT` and `--token TOKEN` override `ARTERIA_ADMIN` and `ARTERIA_ADMIN_TOKEN`. `status` is the human table; `topics`, `subscriptions` and `clients` return JSON; `logs` prints the raw lines in the configured format (`--event` and `--trace` filter by stable event name and W3C trace id); `cluster` prints this node's view of every node: link state and for how long, requests in flight, messages forwarded, the mean time their confirms took, and fallbacks.
+
+In a cluster, give every node's admin address, separated by commas (`--admin 10.0.0.1:5681,10.0.0.2:5681,10.0.0.3:5681`, or the same in `ARTERIA_ADMIN`), and every command runs on each node with the same token:
+
+- `status` adds a `NODE` column, with a row per topic or subscription and node, sorted by name;
+- `logs` merges every node's lines by time, each after its node;
+- `cluster` prints each node's view in turn;
+- the JSON commands (`topics`, `subscriptions`, `clients`, `peek`, `dlq`) print an array with one `{"node", "admin", "result"}` entry per node;
+- `redrive`, `purge` and `snapshot` run on every node, which matters because a node's dead letters and data are its own.
+
+A node is named by its cluster id, or by its admin address outside a cluster. A node that cannot be reached or refuses the command is reported on stderr after the output of the others, and `ctl` exits with status 1.
 
 ## `arteria tui`
 

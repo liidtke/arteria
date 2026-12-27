@@ -91,7 +91,7 @@ data/
 ```
 
 - Record: `len u32 | crc32c u32 | offset u64 | timestamp u64 | id [16] | key | headers | body` (layout in `broker/store/record.blood`). Segments roll at 64 MiB. Each file starts with a magic and a format version.
-- Index: a sparse offset-to-position index per segment (one mark per 4 KiB), kept in memory and rebuilt by scanning the segments at open. A persisted index file comes only if the restart target in 3.8 needs it.
+- Index: a sparse offset-to-position index per segment (one mark per `Options.index_every`, 1 KiB by default), kept in memory and rebuilt by scanning the segments at open. A persisted index file comes only if the restart target in 3.8 needs it.
 - **Sync policy** per broker (overridable per topic):
   - `group`: batch fsyncs, one per poll batch or every 5 ms, then send the confirms for that batch.
   - `interval` (default): fsync every N ms; confirms go out on write. A power loss can drop the last N ms.
@@ -255,7 +255,7 @@ Status: done. `broker/core.blood` joins the store and the subscription state beh
 - Tokens: `[[token]]` with `publish` and `consume` glob lists and a `declare` flag for creating topics and subscriptions. Declares, publishes and subscribes outside them get `Denied`.
 - Deduplication: message ids per topic for `dedup_window_ms` (10 min) and at most `dedup_max` (100,000), in a `SecureMap` with a random key. It is in memory only, so a restart forgets it.
 - Backpressure: a connection with `max_inflight` unconfirmed messages is not read until its confirms go out.
-- Shutdown: SIGTERM or SIGINT settles the last batch, sends `CLOSE(ShuttingDown)`, syncs and closes every file, and exits 0 (checked by hand).
+- Shutdown: SIGTERM or SIGINT stops accepting connections and handing out deliveries, runs the loop until every publish is confirmed and every reply written (at most 5 s), sends `CLOSE(ShuttingDown)` and waits up to 1 s for it to go out, then syncs and closes every file (a failed sync is logged) and exits 0 (checked by hand).
 - A broker failure that does not stop it (a journal write, a retention pass) is printed to stderr; structured logs come in 6.6.
 
 Not done, moved to later phases:
@@ -272,6 +272,8 @@ Added after phase 6: the files a batch wrote are fsynced at the same time on poo
 - `arteria.client`: connection, publish with confirms and local in-flight window, consumer loop with credit, ack/nack, reconnect with backoff.
 - In `works/blood/core/events`: add a `works.events.Arteria(cfg)` layer for the existing `Bus` service and an Arteria-backed `listen`. Slice code keeps calling `works.events.publish`; only the app's `provide` changes.
 - Done when the `live:` event round-trip tests in `works/blood` pass against Arteria (env var `WORKS_ARTERIA_TEST`).
+
+Status: started. `client/blood` is the `arteria.client` package: `Conn` (handshake, request/reply correlation, heartbeats, timed delivery wait with buffered deliveries, and pipelined `PUBLISH` batches bounded by `max_inflight`) and a linear `Client` (replayed declares and consumers, single and explicit-batch confirmed publishes, subscribe/credit/ack/nack/extend, reconnect with exponential backoff across `Config.nodes`). Unit tests cover address parsing; 8 live tests pass against a running broker (declare/publish/consume/ack, split/pipelined batch publish, nack retry, refused token, node-list failover, `corr = 0` error capture, fanout to two subscriptions, credit bounding unacked deliveries). Remaining: collecting concurrent `publish` calls into shared frames, the `works.events.Arteria` layer and the `works/blood` integration (the client needs a `.Git` package source for the separate works workspace).
 
 ### 6.5 F# client and Works integration
 

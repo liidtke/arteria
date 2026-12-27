@@ -2,6 +2,7 @@
 /// reconnect backoff. The server owns the socket and moves bytes; the router gets the frames.
 namespace arteria.cluster
 
+/// Where an outbound peer link is in its life.
 @derive(Copy, Eq, Show)
 pub enum LinkPhase {
     /// No socket; the next attempt is at `retry_ns`.
@@ -14,12 +15,14 @@ pub enum LinkPhase {
     Up
 }
 
-/// The first and the largest wait between connection attempts.
+/// The first wait between connection attempts; each failure doubles it.
 pub const LINK_BACKOFF_MIN_MS: u64 = 100
+/// The largest wait between connection attempts.
 pub const LINK_BACKOFF_MAX_MS: u64 = 5_000
 
+/// One outbound link to node `node`: its socket, buffers and timers.
 pub struct Link {
-    pub node: u64,
+    priv node: u64,
     pub phase: LinkPhase = LinkPhase.Down,
     /// The socket while not `Down`, else `-1`.
     pub fd: i32 = -1,
@@ -27,14 +30,14 @@ pub struct Link {
     pub outbox: std.bytes.Bytes,
     /// When the next connection attempt may start, in clock nanoseconds.
     pub retry_ns: u64 = 0,
-    pub backoff_ms: u64 = LINK_BACKOFF_MIN_MS,
+    priv backoff_ms: u64 = LINK_BACKOFF_MIN_MS,
     /// When the current attempt started, and when the peer last sent anything.
-    pub since_ns: u64 = 0,
-    pub heard_ns: u64 = 0,
+    priv since_ns: u64 = 0,
+    priv heard_ns: u64 = 0,
     /// When this side last sent `PING` without an answer, or `0`.
-    pub pinged_ns: u64 = 0,
-    /// Why a frame could not be queued, or empty; `tick` then fails the link.
-    pub broken: str = "",
+    priv pinged_ns: u64 = 0,
+    /// Why a frame could not be queued; `tick` then fails the link.
+    priv broken: Option<str> = .None,
 }
 
 /// What `receive` found in the inbox.
@@ -43,22 +46,20 @@ pub struct LinkInput {
     pub frames: Vec<arteria.wire.Frame>,
     /// The link just became `Up`.
     pub opened: bool = false,
-    /// Why the link must close now, or empty.
-    pub failure: str = "",
+    /// Why the link must close now.
+    pub failure: Option<str> = .None,
 }
 
+/// A link to node `node`, down and due for a first attempt.
 pub fn Link.new(node: u64) -> Link {
     Link { node, inbox: std.bytes.Bytes.with_capacity(4096), outbox: std.bytes.Bytes.with_capacity(4096) }
 }
 
-priv fn ms(n: u64) -> u64 {
-    n * 1_000_000
-}
-
+/// Encodes `f` into the outbox; a frame that cannot be encoded fails the link at the next `tick`.
 pub fn Link.send(mut l: Link, f: arteria.wire.Frame) {
     // Router frames are built from bounded values; a failure is a bug, so the link closes.
     let queued: Result<(), arteria.wire.Error> = try arteria.wire.encode(f, mut l.outbox)
-    if queued is .Err(e) { l.broken = "cannot encode a frame: ${e.text}" }
+    if queued is .Err(e) { l.broken = .Some("cannot encode a frame: ${e.text}") }
 }
 
 /// The socket `fd` is connecting (`connected` false) or connected: on connect, sends `HELLO`
@@ -88,8 +89,8 @@ pub fn Link.reset(mut l: Link, now_ns: u64) {
     l.inbox.clear()
     l.outbox.clear()
     l.pinged_ns = 0
-    l.broken = ""
-    l.retry_ns = now_ns + ms(l.backoff_ms)
+    l.broken = .None
+    l.retry_ns = now_ns + arteria.ms_to_ns(l.backoff_ms)
     l.backoff_ms = std.num.min(l.backoff_ms * 2, LINK_BACKOFF_MAX_MS)
 }
 
@@ -106,21 +107,21 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
             .Ok(.Some(n)) => n,
             .Ok(.None) => break,
             .Err(e) => {
-                input.failure = e.text.clone()
+                input.failure = .Some(e.text.clone())
                 break
             },
         }
         let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(l.inbox.view_of()[..n])
         l.inbox.consume(n)
         let .Ok(f) = decoded else {
-            input.failure = "undecodable frame"
+            input.failure = .Some("undecodable frame")
             break
         }
         if l.phase != .Up {
             match f.body {
                 .Welcome { features, .. } => {
                     if features & arteria.wire.FEATURE_PEER == 0 {
-                        input.failure = "the node did not accept a peer link"
+                        input.failure = .Some("the node did not accept a peer link")
                         break
                     }
                     l.phase = .Up
@@ -128,11 +129,11 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
                     input.opened = true
                 },
                 .Error { text, .. } => {
-                    input.failure = "handshake refused: $text"
+                    input.failure = .Some("handshake refused: $text")
                     break
                 },
                 _ => {
-                    input.failure = "expected WELCOME"
+                    input.failure = .Some("expected WELCOME")
                     break
                 },
             }
@@ -142,7 +143,7 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
             .Ping => l.send(arteria.wire.Frame { corr: f.corr, body: .Pong }),
             .Pong => {},
             .Close { text, .. } => {
-                input.failure = "closed by the node: $text"
+                input.failure = .Some("closed by the node: $text")
                 break
             },
             _ => input.frames.push(f.clone()),
@@ -154,19 +155,19 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
 
 /// Applies the timers: a handshake that takes longer than `timeout_ms` or a link silent for
 /// three heartbeats fails (the reason is returned); an idle link gets a `PING`.
-pub fn Link.tick(mut l: Link, heartbeat_ms: u64, timeout_ms: u64, now_ns: u64) -> str {
-    if !l.broken.is_empty() && l.phase != .Down { return l.broken.clone() }
+pub fn Link.tick(mut l: Link, heartbeat_ms: u64, timeout_ms: u64, now_ns: u64) -> Option<str> {
+    if l.phase != .Down && l.broken is .Some(why) { return .Some(why.clone()) }
     match l.phase {
-        .Down => "",
-        .Connecting | .Greeting => if now_ns - std.num.min(now_ns, l.since_ns) >= ms(timeout_ms) { "no handshake in time" } else { "" },
+        .Down => .None,
+        .Connecting | .Greeting => if now_ns - std.num.min(now_ns, l.since_ns) >= arteria.ms_to_ns(timeout_ms) { .Some("no handshake in time") } else { .None },
         .Up => {
             let idle = now_ns - std.num.min(now_ns, l.heard_ns)
-            if idle >= 3 * ms(heartbeat_ms) { return "heartbeat timeout" }
-            if idle >= ms(heartbeat_ms) && l.pinged_ns == 0 {
+            if idle >= 3 * arteria.ms_to_ns(heartbeat_ms) { return .Some("heartbeat timeout") }
+            if idle >= arteria.ms_to_ns(heartbeat_ms) && l.pinged_ns == 0 {
                 l.send(arteria.wire.Frame { corr: 0, body: .Ping })
                 l.pinged_ns = now_ns
             }
-            ""
+            .None
         },
     }
 }

@@ -3,6 +3,7 @@
 /// `CLOSE` itself and hands every other request to the broker.
 namespace arteria
 
+/// Where a client connection is in its handshake.
 @derive(Copy, Eq, Show)
 pub enum Phase {
     /// Waiting for `HELLO`.
@@ -13,30 +14,40 @@ pub enum Phase {
     Closing
 }
 
+/// One client connection's protocol state.
 pub struct Session {
     /// Unique for the broker's lifetime; descriptors are reused, these are not.
-    pub id: u64,
-    pub phase: Phase = Phase.Greeting,
+    priv id: u64,
+    priv phase: Phase = Phase.Greeting,
     /// The client's name from `HELLO`.
-    pub name: str = "",
+    priv name: str = "",
     /// Index of its token in `Config.tokens`, set by `HELLO`.
-    pub token: u64 = 0,
+    priv token: u64 = 0,
     /// A peer link from another cluster node (`HELLO` with `FEATURE_PEER` and a peer token).
-    pub peer: bool = false,
+    priv peer: bool = false,
     /// Published messages not confirmed yet. At `max_inflight` the session stops decoding.
-    pub unconfirmed: u64 = 0,
+    priv unconfirmed: u64 = 0,
     /// Received bytes not yet decoded.
-    pub inbox: std.bytes.Bytes,
+    priv inbox: std.bytes.Bytes,
     /// Encoded frames not yet written.
-    pub outbox: std.bytes.Bytes,
+    priv outbox: std.bytes.Bytes,
     /// When the connection opened, in clock nanoseconds.
-    pub opened_ns: u64,
+    priv opened_ns: u64,
     /// When the client last sent anything.
-    pub heard_ns: u64,
+    priv heard_ns: u64,
     /// When the broker sent its last `PING`, or `0` when none is outstanding.
-    pub pinged_ns: u64 = 0,
+    priv pinged_ns: u64 = 0,
+    /// Since when the inbox has held the start of a frame that has not all arrived.
+    priv partial_since: Option<u64> = .None,
+    /// The server watches the socket for writes (outbox not empty) instead of reads.
+    priv writing: bool = false,
 }
 
+/// How long a frame may take to arrive once it started: a client that trickles bytes cannot
+/// hold a connection forever by keeping its heartbeat alive with them.
+pub const FRAME_TIMEOUT_MS: u32 = 30_000
+
+/// A new connection `id` opened at `now_ns`, waiting for `HELLO`.
 pub fn Session.new(id: u64, now_ns: u64) -> Session {
     Session {
         id,
@@ -48,7 +59,7 @@ pub fn Session.new(id: u64, now_ns: u64) -> Session {
 }
 
 priv fn ms(n: u32) -> u64 {
-    n.to_u64() * 1_000_000
+    ms_to_ns(n.to_u64())
 }
 
 /// Encodes `f` into the outbox.
@@ -158,7 +169,10 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.
         let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(s.inbox, limit)
         let n = match measured {
             .Ok(.Some(n)) => n,
-            .Ok(.None) => break,
+            .Ok(.None) => {
+                if s.inbox.is_empty() { s.partial_since = .None } else if s.partial_since.is_none() { s.partial_since = .Some(now_ns) }
+                break
+            },
             .Err(e) => {
                 refuse(mut s, 0, e)
                 break
@@ -166,6 +180,7 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.
         }
         let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(s.inbox.view_of()[..n])
         s.inbox.consume(n)
+        s.partial_since = .None
         match move decoded {
             .Ok(f) => {
                 if s.phase == .Greeting {
@@ -187,12 +202,16 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.
 pub fn Session.tick(mut s: Session, cfg: Config, now_ns: u64) {
     match s.phase {
         .Greeting => {
-            if now_ns - s.opened_ns >= ms(cfg.hello_timeout_ms) {
+            if now_ns - std.num.min(now_ns, s.opened_ns) >= ms(cfg.hello_timeout_ms) {
                 refuse(mut s, 0, arteria.wire.Error.new(.Unauthorized, "no HELLO in time"))
             }
         },
         .Ready => {
-            let idle = now_ns - s.heard_ns
+            if s.partial_since is .Some(since) && now_ns - std.num.min(now_ns, since) >= ms(FRAME_TIMEOUT_MS) {
+                refuse(mut s, 0, arteria.wire.Error.new(.Protocol, "frame not completed in time"))
+                return
+            }
+            let idle = now_ns - std.num.min(now_ns, s.heard_ns)
             let beat = heartbeat_ms(s, cfg)
             if idle >= 3 * ms(beat) {
                 reply(mut s, 0, .Close { code: arteria.wire.Code.Protocol.to_u16(), text: "heartbeat timeout" })

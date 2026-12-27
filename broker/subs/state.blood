@@ -28,6 +28,7 @@ priv const KIND_FAILED: u8 = 2
 /// A checkpoint is due once the journal holds this many bytes.
 pub const CHECKPOINT_BYTES: u64 = 4_194_304
 
+/// Why a subscription state file could not be read or written.
 @derive(Eq, Show)
 pub enum StateError {
     Io(str)
@@ -39,6 +40,7 @@ priv fn io(e: std.sys.IoError) -> StateError {
     .Io("${std.text.show(e.kind)} ${e.path}")
 }
 
+/// A subscription's durable delivery state: `state.snap` plus the `state.log` journal.
 pub struct State {
     priv dir: str,
     priv journal: str,
@@ -54,6 +56,8 @@ pub struct State {
 }
 
 // ---- raw descriptor helpers ----
+//
+// `arteria.fsio` with its `std.sys.IoError` mapped to `StateError`.
 
 priv fn write_at(raw: i32, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { StateError } {
     try { arteria.fsio.write_all_at(raw, at, bytes)? } catch { e => fail io(e) }
@@ -65,10 +69,6 @@ priv fn sync_fd(raw: i32) needs { std.sys.Fs } fails { StateError } {
 
 priv fn truncate_fd(raw: i32, len: u64) needs { std.sys.Fs } fails { StateError } {
     try { arteria.fsio.truncate(raw, len)? } catch { e => fail io(e) }
-}
-
-priv fn close_fd(raw: i32) needs { std.sys.Fs } {
-    arteria.fsio.close(raw)
 }
 
 priv fn sync_dir(dir: str) needs { std.sys.Fs } fails { StateError } {
@@ -261,15 +261,16 @@ pub fn State.open(dir: str) -> Opened needs { std.sys.Fs } fails { StateError } 
         }
     }
     if ready is .Err(e) {
-        close_fd(fd)
+        arteria.fsio.close(fd)
         fail e
     }
     let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, scratch: std.bytes.Bytes.with_capacity(4096), names: [] }
     Opened { state, streams: finished(move all) }
 }
 
+/// Closes the journal. Unsynced changes may be lost; `sync` first to keep them.
 pub fn State.close(move st: State) needs { std.sys.Fs } {
-    close_fd(st.fd)
+    arteria.fsio.close(st.fd)
 }
 
 /// Loads `streams` into `sub`; streams the subscription no longer reads are ignored.
@@ -288,7 +289,8 @@ pub fn State.set_streams(mut st: State, move names: Vec<(str, u16)>) {
     st.names = names
 }
 
-/// Names a subscription's streams from the subscription itself (tests).
+/// Test hook: names a subscription's streams from the subscription itself. Only tests call it;
+/// the broker uses `set_streams`.
 priv fn name_streams(mut st: State, sub: Sub) {
     let names: Vec<(str, u16)> = []
     for i in 0..sub.stream_count() {
@@ -309,17 +311,17 @@ pub fn State.append(mut st: State, changes: [Change]) needs { std.sys.Fs } fails
         st.scratch.push_u64_be(st.seq)
         match c {
             .Done { stream, offset } => {
-                let (topic, partition) = st.names.get_cloned(stream) ?? fail .Corrupt("change for unnamed stream $stream")
+                let entry = st.names.get_view(stream) ?? fail .Corrupt("change for unnamed stream $stream")
                 st.scratch.push_byte(KIND_DONE)
-                put_str(mut st.scratch, topic)
-                st.scratch.push_u16_be(partition)
+                put_str(mut st.scratch, entry.0)
+                st.scratch.push_u16_be(entry.1)
                 st.scratch.push_u64_be(offset)
             },
             .Failed { stream, offset, attempts, due_ms, dead } => {
-                let (topic, partition) = st.names.get_cloned(stream) ?? fail .Corrupt("change for unnamed stream $stream")
+                let entry = st.names.get_view(stream) ?? fail .Corrupt("change for unnamed stream $stream")
                 st.scratch.push_byte(KIND_FAILED)
-                put_str(mut st.scratch, topic)
-                st.scratch.push_u16_be(partition)
+                put_str(mut st.scratch, entry.0)
+                st.scratch.push_u16_be(entry.1)
                 st.scratch.push_u64_be(offset)
                 st.scratch.push_u16_be(attempts)
                 st.scratch.push_u64_be(due_ms)
@@ -340,6 +342,7 @@ pub fn State.append(mut st: State, changes: [Change]) needs { std.sys.Fs } fails
     st.dirty = true
 }
 
+/// Makes every appended change durable.
 pub fn State.sync(mut st: State) needs { std.sys.Fs } fails { StateError } {
     let .Some(fd) = st.unsynced() else { return }
     sync_fd(fd)?
@@ -396,12 +399,15 @@ pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.F
         write_at(fd, 0, out)?
         sync_fd(fd)?
     }
-    close_fd(fd)
+    arteria.fsio.close(fd)
     if wrote is .Err(e) { fail e }
     try { std.sys.Fs.rename(tmp, snap)? } catch { e => fail io(e) }
     sync_dir(st.dir)?
     truncate_fd(st.fd, JOURNAL_HEADER_LEN)?
-    sync_fd(st.fd)?
+    // From here the journal is empty, whether or not its sync below lands: the next append
+    // goes right after the header, never past a hole the replay would stop at.
     st.size = JOURNAL_HEADER_LEN
+    st.dirty = true
+    sync_fd(st.fd)?
     st.dirty = false
 }

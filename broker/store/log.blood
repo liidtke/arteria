@@ -16,7 +16,7 @@ pub struct Options {
     /// The most bytes the partition may hold; `0` is no limit. Past it `append` fails `Full`.
     pub max_bytes: u64 = 0,
     /// One index mark per this many bytes of segment.
-    pub index_every: u64 = 4096,
+    pub index_every: u64 = 1024,
 }
 
 /// Where a record starts inside its segment file.
@@ -39,6 +39,7 @@ priv struct Segment {
     marks: Vec<Mark>,
 }
 
+/// One partition: its segment files, open, with what is appended and what is synced.
 pub struct Log {
     priv dir: str,
     priv opts: Options,
@@ -48,10 +49,15 @@ pub struct Log {
     priv bytes: u64,
     /// Appended since the last `sync`.
     priv dirty: bool,
+    /// The next offset and the last segment's size at the last `sync`: what is durable.
+    priv synced_next: u64,
+    priv synced_size: u64,
     priv scratch: std.bytes.Bytes,
 }
 
 // ---- file helpers over raw descriptors ----
+//
+// `arteria.fsio` with its `std.sys.IoError` mapped to this module's `Error`.
 
 priv fn io(e: std.sys.IoError) -> Error {
     Error.of_io(e)
@@ -71,10 +77,6 @@ priv fn sync_fd(raw: i32) needs { std.sys.Fs } fails { Error } {
 
 priv fn truncate_fd(raw: i32, len: u64) needs { std.sys.Fs } fails { Error } {
     try { arteria.fsio.truncate(raw, len)? } catch { e => fail io(e) }
-}
-
-priv fn close_fd(raw: i32) needs { std.sys.Fs } {
-    arteria.fsio.close(raw)
 }
 
 priv fn open_fd(path: str, how: std.sys.OpenHow) -> i32 needs { std.sys.Fs } fails { Error } {
@@ -123,7 +125,7 @@ priv fn create_segment(dir: str, base: u64) -> Segment needs { std.sys.Fs } fail
         sync_dir(dir)?
     }
     if made is .Err(e) {
-        close_fd(fd)
+        arteria.fsio.close(fd)
         fail e
     }
     Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }
@@ -146,7 +148,7 @@ priv fn load_segment(dir: str, base: u64, last: bool, index_every: u64) -> Segme
             sync_fd(fd)?
         }
         if fixed is .Err(e) {
-            close_fd(fd)
+            arteria.fsio.close(fd)
             fail e
         }
         return Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }
@@ -177,7 +179,7 @@ priv fn load_segment(dir: str, base: u64, last: bool, index_every: u64) -> Segme
             sync_fd(fd)?
         }
         if cut is .Err(e) {
-            close_fd(fd)
+            arteria.fsio.close(fd)
             fail e
         }
     }
@@ -186,7 +188,7 @@ priv fn load_segment(dir: str, base: u64, last: bool, index_every: u64) -> Segme
 
 priv fn close_segments(move segments: Vec<Segment>) needs { std.sys.Fs } {
     for s in move segments {
-        close_fd(s.fd)
+        arteria.fsio.close(s.fd)
     }
 }
 
@@ -206,7 +208,7 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
             let gap = segments.len() > 0 && segments[segments.len() - 1].next != s.base
             if gap {
                 let want = segments[segments.len() - 1].next
-                close_fd(s.fd)
+                arteria.fsio.close(s.fd)
                 fail .Corrupt("${segment_name(bases[i])}: starts at ${bases[i]}, the previous segment ends at $want")
             }
             segments.push(move s)
@@ -223,7 +225,10 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
         if i == segments.len() { break acc }
         continue(i + 1, acc + segments[i].size - SEGMENT_HEADER_LEN)
     }
-    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, scratch: std.bytes.Bytes.with_capacity(65536) }
+    let last = segments.len() - 1
+    let synced_next = segments[last].next
+    let synced_size = segments[last].size
+    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, scratch: std.bytes.Bytes.with_capacity(65536) }
 }
 
 /// Closes every segment file. Unsynced records may be lost; call `sync` first to keep them.
@@ -249,7 +254,7 @@ pub fn Log.bytes(log: Log) -> u64 {
     log.bytes
 }
 
-/// Segment files in the partition (tests).
+/// Test hook: segment files in the partition. Only tests call it.
 priv fn segment_count(log: Log) -> u64 {
     log.segments.len()
 }
@@ -261,7 +266,10 @@ priv fn roll(mut log: Log) needs { std.sys.Fs } fails { Error } {
     let last = log.segments.len() - 1
     sync_fd(log.segments[last].fd)?
     log.dirty = false
+    log.synced_next = log.segments[last].next
+    log.synced_size = log.segments[last].size
     let fresh = create_segment(log.dir, log.segments[last].next)?
+    log.synced_size = fresh.size
     log.segments.push(move fresh)
 }
 
@@ -312,6 +320,29 @@ pub fn Log.unsynced(log: Log) -> Option<i32> {
 /// Records that the descriptor from `unsynced` was flushed.
 pub fn Log.mark_synced(mut log: Log) {
     log.dirty = false
+    let last = log.segments.len() - 1
+    log.synced_next = log.segments[last].next
+    log.synced_size = log.segments[last].size
+}
+
+/// The offset past the last record the last `sync` made durable.
+pub fn Log.synced_next(log: Log) -> u64 {
+    log.synced_next
+}
+
+/// Drops every record appended since the last `sync`, after that sync failed: once an fsync
+/// fails, the kernel may have dropped those pages, so they are cut off instead of trusted to a
+/// retry. Earlier segments were synced when they rolled, so only the last one is cut.
+pub fn Log.rollback(mut log: Log) needs { std.sys.Fs } fails { Error } {
+    if !log.dirty { return }
+    let last = log.segments.len() - 1
+    truncate_fd(log.segments[last].fd, log.synced_size)?
+    log.bytes -= log.segments[last].size - log.synced_size
+    log.segments[last].size = log.synced_size
+    log.segments[last].next = log.synced_next
+    let keep = log.synced_size
+    log.segments[last].marks = log.segments[last].marks.filter { m => m.pos < keep }
+    log.dirty = false
 }
 
 // ---- reads ----
@@ -339,9 +370,11 @@ priv fn mark_for(s: Segment, offset: u64) -> u64 {
 /// collected (`0`: no byte limit; at least one record is always returned when one exists).
 /// Offsets outside `start()..next_offset()` return nothing.
 pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
-    let out: Vec<Record> = []
+    let out: Vec<Record> = Vec.with_capacity(std.num.min(max_records, 64))
     if from < log.start() || from >= log.next_offset() || max_records == 0 { return out }
-    let buf = std.bytes.Bytes.with_capacity(65536)
+    // A single-record delivery reads only a small chunk around its mark instead of 64 KiB.
+    let read_size = if max_records == 1 { 8192 } else { 65536 }
+    let buf = std.bytes.Bytes.with_capacity(read_size)
     let body_bytes: u64 = 0
     let want = from
     let si = segment_for(log, from)
@@ -361,7 +394,7 @@ pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> V
                 buf.consume(at)
                 file_at += at
                 at = 0
-                let _ = read_at(s.fd, file_at + buf.len(), std.num.max(65536, RECORD_HEADER_LEN), mut buf)?
+                let _ = read_at(s.fd, file_at + buf.len(), read_size, mut buf)?
             }
             let len = std.bytes.load_u32_be(buf, at).to_u64()
             if buf.len() - at < RECORD_HEADER_LEN + len {
@@ -369,7 +402,7 @@ pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> V
                 file_at += at
                 at = 0
                 let need = RECORD_HEADER_LEN + len - buf.len()
-                let _ = read_at(s.fd, file_at + buf.len(), std.num.max(65536, need), mut buf)?
+                let _ = read_at(s.fd, file_at + buf.len(), std.num.max(read_size, need), mut buf)?
                 if buf.len() < RECORD_HEADER_LEN + len { fail .Corrupt("${s.path}: record past the end of the file") }
             }
             let .Valid { offset, size, .. } = scan(buf, at) else { fail .Corrupt("${s.path}: bad record at byte ${file_at + at}") }
@@ -391,7 +424,7 @@ pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> V
 
 priv fn drop_first(mut log: Log) -> u64 needs { std.sys.Fs } fails { Error } {
     let s = log.segments.remove(0) ?? fail .Corrupt("no segment to drop")
-    close_fd(s.fd)
+    arteria.fsio.close(s.fd)
     try { std.sys.Fs.remove(s.path)? } catch { e => fail io(e) }
     log.bytes -= s.size - SEGMENT_HEADER_LEN
     s.next - s.base

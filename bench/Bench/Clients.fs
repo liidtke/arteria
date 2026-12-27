@@ -41,7 +41,7 @@ let arteriaMaxBatch (size: int) =
   | "" -> max 1 (min 256 (1_000_000 / (size + 128)))
   | v -> int v
 
-let private arteriaClient (name: string) (maxBatch: int) =
+let private arteriaClient (name: string) (maxBatch: int) (port: int) =
   task {
     let c =
       new ArteriaClient(
@@ -50,7 +50,7 @@ let private arteriaClient (name: string) (maxBatch: int) =
             connection =
               { ConnectionOptions.Default with
                   host = "127.0.0.1"
-                  port = ArteriaPort
+                  port = port
                   name = name
                   token = Token } }
       )
@@ -61,15 +61,16 @@ let private arteriaClient (name: string) (maxBatch: int) =
 
 let private arteriaDeclare (names: Names) =
   task {
-    let! c = arteriaClient "bench-admin" 256
+    let! c = arteriaClient "bench-admin" 256 ArteriaPort
     do! c.DeclareTopicAsync names.topic
     do! c.DeclareSubscriptionAsync(names.subscription, [ names.topic ])
     do! c.DisposeAsync()
   }
 
-let private arteriaPublisher (names: Names) (size: int) (i: int) =
+/// Publisher `i` connects to `port`; on a cluster, publisher i to node i, round the nodes.
+let private arteriaPublisher (names: Names) (size: int) (i: int) (port: int) =
   task {
-    let! c = arteriaClient $"bench-pub-{i}" (arteriaMaxBatch size)
+    let! c = arteriaClient $"bench-pub-{i}" (arteriaMaxBatch size) port
 
     return
       { new IPublisher with
@@ -87,9 +88,9 @@ let private arteriaPublisher (names: Names) (size: int) (i: int) =
           member _.DisposeAsync() = c.DisposeAsync() }
   }
 
-let private arteriaConsumer (names: Names) (i: int) =
+let private arteriaConsumer (names: Names) (i: int) (port: int) =
   task {
-    let! c = arteriaClient $"bench-con-{i}" 256
+    let! c = arteriaClient $"bench-con-{i}" 256 port
 
     return
       { new IConsumer with
@@ -200,10 +201,9 @@ let private rabbitConsumer (names: Names) (i: int) =
 /// subscriptions, on RabbitMQ a fanout exchange per topic and a queue per subscription.
 let declareTopology (kind: Kind) (topics: string list) (subscriptions: (string * string list) list) : Task =
   match kind with
-  | Arteria
-  | ArteriaInterval ->
+  | k when k.IsArteriaBroker ->
     task {
-      let! c = arteriaClient "bench-admin" 256
+      let! c = arteriaClient "bench-admin" 256 ArteriaPort
 
       for t in topics do
         do! c.DeclareTopicAsync t
@@ -213,7 +213,7 @@ let declareTopology (kind: Kind) (topics: string list) (subscriptions: (string *
 
       do! c.DisposeAsync()
     }
-  | RabbitClassic ->
+  | _ ->
     task {
       use! conn = factory().CreateConnectionAsync("bench-admin")
       use! ch = conn.CreateChannelAsync()
@@ -235,18 +235,16 @@ let declareTopology (kind: Kind) (topics: string list) (subscriptions: (string *
 
 let declare (kind: Kind) (names: Names) : Task =
   match kind with
-  | Arteria
-  | ArteriaInterval -> arteriaDeclare names
+  | k when k.IsArteriaBroker -> arteriaDeclare names
   | _ -> rabbitDeclare names
 
 let publisher (kind: Kind) (names: Names) (size: int) (i: int) : Task<IPublisher> =
   match kind with
-  | Arteria
-  | ArteriaInterval -> arteriaPublisher names size i
+  | k when k.IsArteriaBroker -> arteriaPublisher names size i (clientPort kind i)
   | _ -> rabbitPublisher names i
 
 let consumer (kind: Kind) (names: Names) (i: int) : Task<IConsumer> =
   match kind with
-  | Arteria
-  | ArteriaInterval -> arteriaConsumer names i
+  // Consumer i sits one node after publisher i, so deliveries cross a link too.
+  | k when k.IsArteriaBroker -> arteriaConsumer names i (clientPort kind (i + 1))
   | _ -> rabbitConsumer names i

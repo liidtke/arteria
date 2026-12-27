@@ -1,0 +1,598 @@
+/// A reconnecting Arteria client: remembers declarations and consumers, replays them on every
+/// connection, batches publishes explicitly and delivers with credit.
+namespace arteria.client
+
+@derive(Eq, Show)
+priv enum Declaration {
+    Topic { name: str, partitions: u16, max_bytes: u64, max_age_ms: u64 }
+    Subscription { name: str, topics: Vec<str>, mode: arteria.wire.Mode, retry: arteria.wire.Retry }
+}
+
+@derive(Eq, Show)
+priv struct Consumer {
+    subscription: str,
+    credit: u32,
+}
+
+priv fn body_of(d: Declaration) -> arteria.wire.Body {
+    match d {
+        .Topic { name, partitions, max_bytes, max_age_ms } => .DeclareTopic {
+            name: name.clone(),
+            partitions,
+            max_bytes,
+            max_age_ms,
+        },
+        .Subscription { name, topics, mode, retry } => .DeclareSubscription {
+            name: name.clone(),
+            topics: topics.clone(),
+            mode,
+            retry,
+        },
+    }
+}
+
+/// A connection that follows `cfg.nodes` in order, replays its declares and consumers after a
+/// reconnect and waits with exponential backoff. Close it with `Client.close`.
+pub linear struct Client {
+    priv cfg: Config,
+    priv conn: Option<Conn>,
+    priv declares: Vec<Declaration>,
+    priv consumers: Vec<Consumer>,
+    /// The node index to try first next time.
+    priv node: u64,
+    /// Monotonic time before which this client does not dial again.
+    priv retry_at_ns: u64,
+    priv backoff_ms: u64,
+}
+
+pub fn Client.new(cfg: Config) -> Client {
+    let held = cfg.clone()
+    let backoff = std.num.min(cfg.reconnect_min_ms, cfg.reconnect_max_ms)
+    Client {
+        cfg: held,
+        conn: .None,
+        declares: [],
+        consumers: [],
+        node: 0,
+        retry_at_ns: 0,
+        backoff_ms: backoff,
+    }
+}
+
+pub fn Client.is_connected(c: Client) -> bool {
+    c.conn.is_some()
+}
+
+priv fn is_fatal(e: Error) -> bool {
+    match e {
+        .Broker(_, _) => false,
+        _ => true,
+    }
+}
+
+priv fn retryable(e: Error) -> bool {
+    match e {
+        .Io(_) => true,
+        .Closed(_, _) => true,
+        .Broker(code, _) => match code {
+            .ShuttingDown => true,
+            .Internal => true,
+            _ => false,
+        },
+        .Config(_) | .Protocol(_) => false,
+    }
+}
+
+priv fn note_failure(mut c: Client) needs { std.sys.Clock } {
+    let max_ms = std.num.max(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
+    let min_ms = std.num.min(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
+    let wait_ms = std.num.max(min_ms, c.backoff_ms)
+    c.retry_at_ns = std.sys.Clock.now() + wait_ms * 1_000_000
+    c.backoff_ms = if wait_ms >= max_ms / 2 { max_ms } else { wait_ms * 2 }
+}
+
+/// Closes the current connection if there is one and forgets it.
+priv fn drop_conn(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Option<Conn>>(mut c.conn, .None)
+    match move old {
+        .Some(conn) => conn.close(),
+        .None => {},
+    }
+}
+
+/// Stores `live` as the current connection, closing any previous one.
+priv fn put_conn(mut c: Client, move live: Conn) needs { std.sys.Net, std.sys.Poll } {
+    let old = std.mem.replace<Option<Conn>>(mut c.conn, .Some(move live))
+    match move old {
+        .Some(conn) => conn.close(),
+        .None => {},
+    }
+}
+
+priv fn replay(mut conn: Conn, declares: [Declaration], consumers: [Consumer])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    for d in declares {
+        let reply = conn.request(body_of(d))?
+        if reply != .Ok { fail Error.Protocol("declare was answered with a frame other than OK") }
+    }
+    for consumer in consumers {
+        let reply = conn.request(.Subscribe { subscription: consumer.subscription.clone(), credit: consumer.credit })?
+        if reply != .Ok { fail Error.Protocol("subscribe was answered with a frame other than OK") }
+    }
+}
+
+/// Dials the next reachable node and replays declarations and consumers. On failure sets the
+/// reconnect deadline and returns the last error.
+priv fn open_once(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let nodes = c.cfg.addresses()
+    let n = nodes.len()
+    let start = c.node % n
+    let failures: Vec<str> = []
+    for offset in 0..n {
+        let i = (start + offset) % n
+        let addr = nodes[i].clone()
+        let opened: Result<Conn, Error> = try Conn.open(addr, c.cfg)
+        match opened {
+            .Ok(conn) => {
+                let live = conn
+                let setup: Result<(), Error> = try replay(mut live, c.declares, c.consumers)
+                match setup {
+                    .Ok(_) => {
+                        put_conn(mut c, move live)
+                        c.node = i
+                        c.retry_at_ns = 0
+                        c.backoff_ms = std.num.min(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
+                        return
+                    },
+                    .Err(e) => {
+                        live.close()
+                        failures.push(std.text.show(e))
+                        if !retryable(e) {
+                            c.node = (i + 1) % n
+                            fail e.clone()
+                        }
+                    },
+                }
+            },
+            .Err(e) => {
+                failures.push(std.text.show(e))
+                if !retryable(e) {
+                    c.node = (i + 1) % n
+                    fail e.clone()
+                }
+            },
+        }
+    }
+    c.node = (start + 1) % n
+    note_failure(mut c)
+    fail Error.Io("no broker node reachable: ${std.text.join(failures, "; ")}")
+}
+
+/// Connects now unless already connected. During the reconnect backoff it fails at once.
+priv fn ensure_fast(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    if c.conn.is_some() { return }
+    let now = std.sys.Clock.now()
+    if now < c.retry_at_ns {
+        let wait_ms = (c.retry_at_ns - now + 999_999) / 1_000_000
+        fail Error.Io("broker unreachable; retrying in $wait_ms ms")
+    }
+    open_once(mut c)?
+}
+
+/// Sends one request on the current connection, taking it out of `c` so the borrow checker sees
+/// a plain local. Fatal errors close the connection and schedule a reconnect.
+priv fn request_on(mut c: Client, move body: arteria.wire.Body) -> arteria.wire.Body
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    ensure_fast(mut c)?
+    let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
+    let .Some(conn) = move held else { fail Error.Io("not connected") }
+    let live = conn
+    let result: Result<arteria.wire.Body, Error> = try live.request(move body)
+    match result {
+        .Ok(reply) => {
+            put_conn(mut c, move live)
+            reply
+        },
+        .Err(e) => {
+            if is_fatal(e) || live.is_broken() {
+                live.close()
+                note_failure(mut c)
+            } else {
+                put_conn(mut c, move live)
+            }
+            fail e.clone()
+        },
+    }
+}
+
+/// Sends one corr-0 frame on the current connection, taking it out of `c` like `request_on`.
+priv fn send_on(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    ensure_fast(mut c)?
+    let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
+    let .Some(conn) = move held else { fail Error.Io("not connected") }
+    let live = conn
+    let result: Result<(), Error> = try live.send(move body)
+    match result {
+        .Ok(_) => put_conn(mut c, move live),
+        .Err(e) => {
+            if is_fatal(e) || live.is_broken() {
+                live.close()
+                note_failure(mut c)
+            } else {
+                put_conn(mut c, move live)
+            }
+            fail e.clone()
+        },
+    }
+}
+
+priv fn consumer_index(c: Client, subscription: str) -> Option<u64> {
+    for i in 0..c.consumers.len() {
+        if c.consumers[i].subscription == subscription { return .Some(i) }
+    }
+    .None
+}
+
+/// Declares topic `name` (`0` partitions takes the broker default) and sends it now. The
+/// declaration is remembered and replayed on reconnect.
+pub fn Client.declare_topic(mut c: Client, name: str, partitions: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let d = Declaration.Topic {
+        name: name.clone(),
+        partitions,
+        max_bytes: 0,
+        max_age_ms: 0,
+    }
+    declare(mut c, d)?
+}
+
+/// Declares a subscription bound to `topics` and sends it now; remembered for reconnects.
+pub fn Client.declare_subscription_with(
+    mut c: Client,
+    name: str,
+    topics: [str],
+    mode: arteria.wire.Mode,
+    retry: arteria.wire.Retry,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let sorted: Vec<str> = []
+    for t in topics { sorted.push(t.clone()) }
+    sorted.sort()
+    let d = Declaration.Subscription {
+        name: name.clone(),
+        topics: sorted,
+        mode,
+        retry,
+    }
+    declare(mut c, d)?
+}
+
+/// Declares a `shared` subscription with the broker's default retry policy.
+pub fn Client.declare_subscription(mut c: Client, name: str, topics: [str]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    c.declare_subscription_with(name, topics, .Shared, arteria.wire.Retry {})?
+}
+
+priv fn declare(mut c: Client, d: Declaration) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    ensure_fast(mut c)?
+    let existed = c.declares.contains(d)
+    if !existed { c.declares.push(d.clone()) }
+    let sent: Result<arteria.wire.Body, Error> = try request_on(mut c, body_of(d))
+    match sent {
+        .Ok(.Ok) => {},
+        .Ok(other) => {
+            if !existed { let _ = c.declares.try_pop() }
+            fail Error.Protocol("declare was answered with frame kind ${other.kind()}")
+        },
+        .Err(e) => {
+            // A refusal from the broker (Conflict, Denied, ...) did not create it: forget it.
+            // A transport failure keeps it so the next reconnect replays it.
+            if !is_fatal(e) {
+                if !existed {
+                    let _ = c.declares.try_pop()
+                } else {
+                    // Already existed; keep the earlier declaration.
+                }
+            }
+            fail e.clone()
+        },
+    }
+}
+
+/// Queues messages in batches of one `PUBLISH` frame and returns the broker's `CONFIRM`
+/// outcomes in the same order. A non-zero `code` refuses that message only; callers that need
+/// an all-or-error call use `publish` or inspect the outcomes.
+pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Message>) -> Vec<arteria.wire.Outcome>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    if messages.is_empty() { return [] }
+    ensure_fast(mut c)?
+    let batch = c.cfg.max_batch
+    let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
+    let .Some(conn) = move held else { fail Error.Io("not connected") }
+    let live = conn
+    let result: Result<Vec<arteria.wire.Outcome>, Error> = try live.publish_window(move messages, batch)
+    match result {
+        .Ok(outcomes) => {
+            put_conn(mut c, move live)
+            outcomes
+        },
+        .Err(e) => {
+            if is_fatal(e) || live.is_broken() {
+                live.close()
+                note_failure(mut c)
+            } else {
+                put_conn(mut c, move live)
+            }
+            fail e.clone()
+        },
+    }
+}
+
+/// Publishes one message and returns its outcome once the broker stored it; a refused message
+/// fails with `Error.Broker`.
+pub fn Client.publish(mut c: Client, move message: arteria.wire.Message) -> arteria.wire.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let topic = message.topic.clone()
+    let outcomes = c.publish_batch([message])?
+    if outcomes.len() != 1 { fail Error.Protocol("CONFIRM carried ${outcomes.len()} outcomes for one message") }
+    let outcome = outcomes[0]
+    if outcome.code != 0 {
+        let code = arteria.wire.Code.from_u16(outcome.code) ?? .Internal
+        fail Error.Broker(code, "publish to $topic refused")
+    }
+    outcome
+}
+
+/// Publishes a message with a fresh v7 id from (`topic`, `body`).
+pub fn Client.send(
+    mut c: Client,
+    topic: str,
+    move body: Vec<u8>,
+    key: str,
+    move headers: Vec<arteria.wire.Header>,
+) -> arteria.wire.Outcome
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    fails { Error }
+{
+    let id = match (try std.Uuid.v7()) {
+        .Ok(u) => arteria.wire.Id { hi: u.hi, lo: u.lo },
+        .Err(e) => fail Error.Io("cannot generate message id: ${std.text.show(e)}"),
+    }
+    c.publish(arteria.wire.Message {
+        topic: topic.clone(),
+        key: key.clone(),
+        id,
+        headers,
+        body,
+    })?
+}
+
+/// Subscribes to `subscription` with `credit` unacked deliveries; remembered for reconnects.
+pub fn Client.subscribe(mut c: Client, subscription: str, credit: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    ensure_fast(mut c)?
+    let before = consumer_index(c, subscription)
+    let previous_credit: u32 = match before {
+        .Some(i) => {
+            let old = c.consumers[i].credit
+            c.consumers[i].credit = credit
+            old
+        },
+        .None => {
+            c.consumers.push(Consumer { subscription: subscription.clone(), credit })
+            0
+        },
+    }
+    let sent: Result<arteria.wire.Body, Error> = try request_on(mut c, .Subscribe {
+        subscription: subscription.clone(),
+        credit,
+    })
+    match sent {
+        .Ok(.Ok) => {},
+        .Ok(other) => {
+            restore_consumer(mut c, subscription, before, previous_credit)
+            let kind = other.kind()
+            fail Error.Protocol("SUBSCRIBE was answered with frame kind $kind")
+        },
+        .Err(e) => {
+            if !is_fatal(e) { restore_consumer(mut c, subscription, before, previous_credit) }
+            fail e.clone()
+        },
+    }
+}
+
+priv fn restore_consumer(mut c: Client, subscription: str, before: Option<u64>, previous_credit: u32) {
+    match before {
+        .Some(i) => if i < c.consumers.len() { c.consumers[i].credit = previous_credit },
+        .None => {
+            match consumer_index(c, subscription) {
+                .Some(i) => { let _ = c.consumers.try_remove(i) },
+                .None => {},
+            }
+        },
+    }
+}
+
+/// Replaces the credit window of a subscribed consumer.
+pub fn Client.credit(mut c: Client, subscription: str, credit: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let idx = consumer_index(c, subscription) ?? fail Error.Config("not consuming $subscription")
+    let old = c.consumers[idx].credit
+    c.consumers[idx].credit = credit
+    let sent: Result<arteria.wire.Body, Error> = try request_on(mut c, .Credit {
+        subscription: subscription.clone(),
+        credit,
+    })
+    match sent {
+        .Ok(.Ok) => {},
+        .Ok(other) => {
+            c.consumers[idx].credit = old
+            let kind = other.kind()
+            fail Error.Protocol("CREDIT was answered with frame kind $kind")
+        },
+        .Err(e) => {
+            if !is_fatal(e) { c.consumers[idx].credit = old }
+            fail e.clone()
+        },
+    }
+}
+
+/// Stops consuming `subscription`; its queued deliveries become available to other consumers.
+pub fn Client.unsubscribe(mut c: Client, subscription: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let idx = consumer_index(c, subscription) ?? return
+    let _ = c.consumers.try_remove(idx)
+    if c.conn.is_none() { return }
+    let sent: Result<arteria.wire.Body, Error> = try request_on(mut c, .Unsubscribe(subscription.clone()))
+    match sent {
+        .Ok(.Ok) => {},
+        .Ok(other) => {
+            let kind = other.kind()
+            fail Error.Protocol("UNSUBSCRIBE was answered with frame kind $kind")
+        },
+        .Err(e) => fail e.clone(),
+    }
+}
+
+/// Waits for the next delivery, reconnecting with exponential backoff when the connection is lost.
+/// Returns `None` when `timeout_ms` passes (`None` waits forever).
+pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<arteria.wire.Delivery>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let deadline: Option<u64> = match timeout_ms {
+        .Some(ms) => .Some(std.sys.Clock.now() + ms * 1_000_000),
+        .None => .None,
+    }
+    loop {
+        if c.conn.is_none() {
+            let now = std.sys.Clock.now()
+            if now < c.retry_at_ns {
+                let retry_in = c.retry_at_ns - now
+                let sleep_ns = match deadline {
+                    .Some(d) => {
+                        if now >= d { return .None }
+                        std.num.min(retry_in, d - now)
+                    },
+                    .None => retry_in,
+                }
+                std.sys.Clock.sleep(std.time.nanos(sleep_ns))
+                match deadline {
+                    .Some(d) => if std.sys.Clock.now() >= d { return .None } else {},
+                    .None => {},
+                }
+                continue
+            }
+            let attempt: Result<(), Error> = try open_once(mut c)
+            match attempt {
+                .Ok(_) => {},
+                .Err(e) => {
+                    if !retryable(e) { fail e.clone() }
+                    match deadline {
+                        .Some(d) => if std.sys.Clock.now() >= d { return .None } else {},
+                        .None => {},
+                    }
+                    continue
+                },
+            }
+        }
+        let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
+        let .Some(conn) = move held else { continue }
+        let live = conn
+        let remaining: Option<u64> = match deadline {
+            .Some(d) => {
+                let now = std.sys.Clock.now()
+                if now >= d { .Some(0) } else { .Some((d - now + 999_999) / 1_000_000) }
+            },
+            .None => .None,
+        }
+        let received: Result<Option<arteria.wire.Delivery>, Error> = try live.next_delivery(remaining)
+        match received {
+            .Ok(.Some(d)) => {
+                put_conn(mut c, move live)
+                return .Some(d)
+            },
+            .Ok(.None) => {
+                put_conn(mut c, move live)
+                return .None
+            },
+            .Err(e) => {
+                live.close()
+                note_failure(mut c)
+                if !retryable(e) { fail e.clone() }
+                match deadline {
+                    .Some(d) => if std.sys.Clock.now() >= d { return .None } else {},
+                    .None => {},
+                }
+                continue
+            },
+        }
+    }
+}
+
+pub fn Client.ack(mut c: Client, tag: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    send_on(mut c, .Ack([tag]))?
+}
+
+pub fn Client.ack_many(mut c: Client, move tags: Vec<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    send_on(mut c, .Ack(move tags))?
+}
+
+/// Nacks `tag`: `dead = true` dead-letters it, otherwise retries after `delay_ms` (0 uses the
+/// subscription's backoff).
+pub fn Client.nack(mut c: Client, tag: u64, dead: bool, reason: str, delay_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let action: arteria.wire.Action = if dead { .Dead } else { .Retry }
+    send_on(mut c, .Nack {
+        tag,
+        action,
+        delay_ms,
+        reason: reason.clone(),
+    })?
+}
+
+pub fn Client.extend(mut c: Client, tag: u64, lease_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    send_on(mut c, .Extend { tag, lease_ms })?
+}
+
+pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let reply = request_on(mut c, .Ping)?
+    if reply != .Pong { fail Error.Protocol("expected PONG") }
+}
+
+/// The oldest broker `corr = 0` error on the current connection, such as a refused `ACK`.
+pub fn Client.take_error(mut c: Client) -> Option<arteria.wire.Error>
+    needs { std.sys.Net, std.sys.Poll }
+{
+    let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
+    match move held {
+        .Some(conn) => {
+            let live = conn
+            let e = live.take_error()
+            put_conn(mut c, move live)
+            e
+        },
+        .None => .None,
+    }
+}
+
+/// Sends `CLOSE` if connected and releases the connection.
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+    drop_conn(mut c)
+    let Client { conn, .. } = move c
+    match move conn {
+        .Some(live) => live.close(),
+        .None => {},
+    }
+}

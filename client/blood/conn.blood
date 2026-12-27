@@ -1,0 +1,501 @@
+/// One TCP connection to an Arteria broker: handshake, request/reply correlation, heartbeats and
+/// a single-threaded frame pump that buffers `DELIVER` frames while a request waits.
+namespace arteria.client
+
+/// What the broker announced in `WELCOME`.
+@derive(Copy, Eq, Show)
+pub struct Session {
+    pub max_frame: u32 = arteria.wire.MAX_PREAUTH_FRAME
+    pub max_inflight: u32 = 0
+    pub heartbeat_ms: u32 = 0
+}
+
+priv const READ_CHUNK: u64 = 65_536
+
+/// Poll token for the socket; the connection watches one descriptor.
+priv const READ_TOKEN: u64 = 1
+
+/// An open connection. Close it with `Conn.close`.
+pub linear struct Conn {
+    priv fd: std.os.Fd,
+    priv poll: std.sys.Poller,
+    priv rx: std.bytes.Bytes,
+    priv events: Vec<std.sys.PollEvent>,
+    priv pending: std.VecDeque<arteria.wire.Delivery>,
+    /// `ERROR` frames the broker sent with `corr = 0` (for example a refused `ACK`).
+    priv errors: std.VecDeque<arteria.wire.Error>,
+    priv next_corr: u32,
+    priv session: Session,
+    priv broken: bool,
+}
+
+priv fn timespec(ms: u64) -> Option<std.os.Timespec> {
+    if ms == 0 {
+        .None
+    } else {
+        .Some(std.os.Timespec {
+            sec: (ms / 1000).to_i64(),
+            nsec: ((ms % 1000) * 1_000_000).to_i64(),
+        })
+    }
+}
+
+priv fn socket_addrs(node: Address) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { Error } {
+    let literal: Option<std.sys.SocketAddr> = match (try std.sys.SocketAddr.parse(Address.text(node))) {
+        .Ok(addr) => .Some(addr),
+        .Err(_) => .None,
+    }
+    if literal is .Some(addr) { return [addr] }
+    let hosts: Vec<str> = try { std.sys.Dns.resolve(node.host)? } catch {
+        e => fail Error.Io("cannot resolve ${node.host}: ${std.text.show(e)}"),
+    }
+    match (try std.sys.SocketAddr.from_dns(hosts, node.port)) {
+        .Ok(addrs) => if addrs.is_empty() { fail Error.Config("no addresses for ${node.host}") } else { addrs },
+        .Err(_) => fail Error.Config("resolver returned an invalid address for ${node.host}"),
+    }
+}
+
+priv fn connect_fd(node: Address, cfg: Config) -> std.os.Fd needs { std.sys.Net, std.sys.Dns } fails { Error } {
+    let addrs = socket_addrs(node)?
+    let timeout = timespec(cfg.connect_timeout_ms)
+    let last = "no addresses"
+    for addr in addrs {
+        let dialed: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, timeout)
+        match move dialed {
+            .Ok(fd) => return fd,
+            .Err(e) => last = std.text.show(e),
+        }
+    }
+    fail Error.Io("cannot connect to ${Address.text(node)}: $last")
+}
+
+/// Connects to `node`, sends `HELLO` and waits for `WELCOME`.
+pub fn Conn.open(node: Address, cfg: Config) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+    fails { Error }
+{
+    let fd = connect_fd(node, cfg)?
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poll = match opened {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move fd)
+            fail Error.Io(std.text.show(e))
+        },
+    }
+    let token = std.sys.Token { raw: READ_TOKEN }
+    let registered: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))
+    if registered.is_err() {
+        let e = registered.err() ?? std.sys.io(std.sys.IoKind.Invalid, "poll")
+        std.sys.Poll.close(mut poll) ?? ()
+        std.sys.Net.close_quiet(move fd)
+        fail Error.Io(std.text.show(e))
+    }
+    let conn = Conn {
+        fd,
+        poll,
+        rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
+        events: Vec.with_capacity(std.sys.POLL_BATCH),
+        pending: std.VecDeque.new<arteria.wire.Delivery>(),
+        errors: std.VecDeque.new<arteria.wire.Error>(),
+        next_corr: 0,
+        session: Session {},
+        broken: false,
+    }
+    let hello: Result<(), Error> = try handshake(mut conn, cfg)
+    match hello {
+        .Ok(_) => conn,
+        .Err(e) => {
+            conn.broken = true
+            conn.close()
+            fail e
+        },
+    }
+}
+
+pub fn Conn.session(conn: Conn) -> Session {
+    conn.session
+}
+
+pub fn Conn.is_broken(conn: Conn) -> bool {
+    conn.broken
+}
+
+/// An `ERROR` frame the broker sent with `corr = 0`, oldest first.
+pub fn Conn.take_error(mut conn: Conn) -> Option<arteria.wire.Error> {
+    conn.errors.pop_front()
+}
+
+priv fn next_corr(mut conn: Conn) -> u32 {
+    conn.next_corr = conn.next_corr.wrapping_add(1)
+    if conn.next_corr == 0 { conn.next_corr = 1 }
+    conn.next_corr
+}
+
+priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
+    needs { std.sys.Net } fails { Error }
+{
+    if conn.broken { fail Error.Io("connection is closed") }
+    let out = std.bytes.Bytes.new()
+    let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode(arteria.wire.Frame { corr, body }, mut out)
+    if encoded.is_err() {
+        let e = encoded.err() ?? arteria.wire.Error.new(.Internal, "encode failed")
+        conn.broken = true
+        fail Error.Protocol("cannot encode frame: ${e.text}")
+    }
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(conn.fd, out.view_of())
+    match sent {
+        .Ok(_) => {},
+        .Err(e) => {
+            conn.broken = true
+            fail Error.Io(std.text.show(e))
+        },
+    }
+}
+
+/// Sends `body` with `corr = 0`: the broker replies only on failure (stored in `take_error`).
+pub fn Conn.send(mut conn: Conn, move body: arteria.wire.Body)
+    needs { std.sys.Net } fails { Error }
+{
+    write_frame(mut conn, 0, move body)?
+}
+
+/// Waits until the socket has something to read or `timeout_ns` elapses. `None` waits forever.
+priv fn wait_readable(mut conn: Conn, timeout_ns: Option<u64>) -> bool
+    needs { std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let deadline: Option<u64> = match timeout_ns {
+        .Some(ns) => .Some(std.sys.Clock.now() + ns),
+        .None => .None,
+    }
+    let first = true
+    loop {
+        let wait_ns: Option<u64> = match deadline {
+            .Some(d) => {
+                let now = std.sys.Clock.now()
+                if now >= d {
+                    if first { .Some(0) } else { break false }
+                } else {
+                    .Some(d - now)
+                }
+            },
+            .None => .None,
+        }
+        first = false
+        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut conn.poll, mut conn.events, wait_ns)
+        let n = match waited {
+            .Ok(n) => n,
+            .Err(e) => {
+                conn.broken = true
+                fail Error.Io(std.text.show(e))
+            },
+        }
+        if n > 0 { break true }
+        if conn.poll.was_interrupted() { continue }
+        break false
+    }
+}
+
+/// Reads one frame, waiting at most `timeout_ns`. Returns `None` on timeout.
+priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wire.Frame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    loop {
+        let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(conn.rx.view_of(), conn.session.max_frame)
+        match measured {
+            .Ok(.Some(n)) => {
+                let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(conn.rx.view_of()[..n])
+                let frame = match decoded {
+                    .Ok(f) => f,
+                    .Err(e) => {
+                        conn.broken = true
+                        fail Error.Protocol("cannot decode frame: ${e.text}")
+                    },
+                }
+                conn.rx.consume(n)
+                return .Some(frame)
+            },
+            .Ok(.None) => {},
+            .Err(e) => {
+                conn.broken = true
+                fail Error.Protocol("bad frame header: ${e.text}")
+            },
+        }
+        if !wait_readable(mut conn, timeout_ns)? { return .None }
+        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(conn.fd, mut conn.rx, READ_CHUNK)
+        match got {
+            .Ok(0) => {
+                conn.broken = true
+                fail Error.Closed(0, "broker closed the connection")
+            },
+            .Ok(_) => continue,
+            .Err(e) => {
+                conn.broken = true
+                fail Error.Io(std.text.show(e))
+            },
+        }
+    }
+}
+
+/// Handles a frame with no matching pending request: answers broker `PING`s, buffers
+/// `DELIVER`s, records `corr = 0` broker errors and fails on `CLOSE`.
+priv fn unsolicited(mut conn: Conn, frame: arteria.wire.Frame)
+    needs { std.sys.Net } fails { Error }
+{
+    let corr = frame.corr
+    match frame.body {
+        .Ping => write_frame(mut conn, corr, .Pong)?,
+        .Pong => {},
+        .Deliver(d) => conn.pending.push_back(d.clone()),
+        .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text: text.clone() }),
+        .Close { code, text } => {
+            conn.broken = true
+            fail Error.Closed(code, text.clone())
+        },
+        other => {
+            conn.broken = true
+            fail Error.Protocol("unexpected frame kind ${other.kind()}")
+        },
+    }
+}
+
+/// Sends `body` with a fresh `corr` and returns the matching reply (`ERROR` becomes
+/// `Error.Broker`). Frames that arrive in between are pumped: `PING`s are answered and
+/// `DELIVER`s buffered for `next_delivery`.
+pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wire.Body
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    let corr = next_corr(mut conn)
+    write_frame(mut conn, corr, move body)?
+    loop {
+        let next = read_frame(mut conn, .None)?
+        let .Some(frame) = next else { continue }
+        if frame.corr == corr {
+            match frame.body {
+                .Error { code, text } => fail Error.Broker(code, text.clone()),
+                reply => return reply.clone(),
+            }
+        }
+        unsolicited(mut conn, frame)?
+        continue
+    }
+}
+
+/// Sends `PING` and waits for `PONG`.
+pub fn Conn.ping(mut conn: Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    match conn.request(.Ping)? {
+        .Pong => {},
+        other => {
+            conn.broken = true
+            fail Error.Protocol("expected PONG, got frame kind ${other.kind()}")
+        },
+    }
+}
+
+/// The next `DELIVER`, buffered or waited for up to `timeout_ms` (`None` waits forever). Returns
+/// `None` on timeout. Heartbeats are answered while waiting.
+pub fn Conn.next_delivery(mut conn: Conn, timeout_ms: Option<u64>) -> Option<arteria.wire.Delivery>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    if !conn.pending.is_empty() {
+        return conn.pending.pop_front()
+    }
+    let deadline: Option<u64> = match timeout_ms {
+        .Some(ms) => .Some(std.sys.Clock.now() + ms * 1_000_000),
+        .None => .None,
+    }
+    loop {
+        let remaining: Option<u64> = match deadline {
+            .Some(d) => {
+                let now = std.sys.Clock.now()
+                if now >= d { .Some(0) } else { .Some(d - now) }
+            },
+            .None => .None,
+        }
+        let next = read_frame(mut conn, remaining)?
+        let .Some(frame) = next else { return .None }
+        let corr = frame.corr
+        match frame.body {
+            .Deliver(d) => return .Some(d.clone()),
+            .Ping => write_frame(mut conn, corr, .Pong)?,
+            .Pong => {},
+            .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text: text.clone() }),
+            .Close { code, text } => {
+                conn.broken = true
+                fail Error.Closed(code, text.clone())
+            },
+            other => {
+                conn.broken = true
+                fail Error.Protocol("unexpected frame kind ${other.kind()} while consuming")
+            },
+        }
+        if !conn.pending.is_empty() { return conn.pending.pop_front() }
+        continue
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct BatchSent {
+    corr: u32,
+    count: u64,
+}
+
+/// Publishes `messages` as `PUBLISH` frames of at most `batch_size` messages, keeping up to the
+/// broker's `max_inflight` messages unconfirmed locally and collecting `CONFIRM`s in order.
+/// Frames sent before a confirm share one broker batch, like concurrent publishes in other
+/// clients. Deliveries that arrive while waiting are buffered for `next_delivery`.
+pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Message>, batch_size: u64) -> Vec<arteria.wire.Outcome>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    if messages.is_empty() { return [] }
+    let queue = std.VecDeque.with_capacity<arteria.wire.Message>(messages.len())
+    for m in move messages { queue.push_back(m) }
+    let chunk = std.num.max(1, batch_size)
+    let window = if conn.session.max_inflight == 0 { 1 } else { conn.session.max_inflight.to_u64() }
+    let pending = std.VecDeque.new<BatchSent>()
+    let outcomes: Vec<arteria.wire.Outcome> = []
+    let inflight: u64 = 0
+    loop {
+        if queue.is_empty() && pending.is_empty() { break }
+        while !queue.is_empty() && (pending.is_empty() || inflight + std.num.min(chunk, queue.len()) <= window) {
+            let take = std.num.min(chunk, queue.len())
+            let batch: Vec<arteria.wire.Message> = Vec.with_capacity(take)
+            for _ in 0..take {
+                let .Some(m) = queue.pop_front() else { break }
+                batch.push(move m)
+            }
+            let count = batch.len()
+            let corr = next_corr(mut conn)
+            write_frame(mut conn, corr, .Publish(move batch))?
+            pending.push_back(BatchSent { corr, count })
+            inflight += count
+        }
+        if pending.is_empty() { continue }
+        let next = read_frame(mut conn, .None)?
+        let .Some(frame) = next else { continue }
+        let corr = frame.corr
+        match frame.body {
+            .Confirm(list) => {
+                let .Some(front) = pending.front() else {
+                    conn.broken = true
+                    fail Error.Protocol("CONFIRM with no pending PUBLISH")
+                }
+                if front.corr != corr {
+                    conn.broken = true
+                    fail Error.Protocol("CONFIRM corr $corr does not match pending PUBLISH ${front.corr}")
+                }
+                if list.len() != front.count {
+                    conn.broken = true
+                    fail Error.Protocol("CONFIRM carried ${list.len()} outcomes for ${front.count} messages")
+                }
+                let .Some(done) = pending.pop_front() else { break }
+                inflight -= done.count
+                for o in list { outcomes.push(o) }
+            },
+            .Deliver(d) => conn.pending.push_back(d.clone()),
+            .Ping => write_frame(mut conn, corr, .Pong)?,
+            .Pong => {},
+            .Error { code, text } => {
+                if corr == 0 {
+                    conn.errors.push_back(arteria.wire.Error { code, text: text.clone() })
+                } else {
+                    conn.broken = true
+                    fail Error.Broker(code, text.clone())
+                }
+            },
+            .Close { code, text } => {
+                conn.broken = true
+                fail Error.Closed(code, text.clone())
+            },
+            other => {
+                conn.broken = true
+                fail Error.Protocol("unexpected frame kind ${other.kind()} while waiting for CONFIRM")
+            },
+        }
+        continue
+    }
+    outcomes
+}
+
+/// Sends `CLOSE` when the connection is healthy, then releases the socket and poller.
+pub fn Conn.close(move conn: Conn) needs { std.sys.Net, std.sys.Poll } {
+    if !conn.broken {
+        let closing: Result<(), Error> = try write_frame(mut conn, 0, .Close { code: 0, text: "" })
+        if closing.is_err() { conn.broken = true }
+    }
+    std.sys.Poll.deregister_fd(mut conn.poll, conn.fd.borrow()) ?? ()
+    std.sys.Poll.close(mut conn.poll) ?? ()
+    let Conn { fd, .. } = move conn
+    std.sys.Net.close_quiet(move fd)
+}
+
+priv fn handshake(mut conn: Conn, cfg: Config)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+{
+    write_frame(mut conn, 1, .Hello {
+        version: arteria.wire.VERSION,
+        features: 0,
+        name: cfg.name.clone(),
+        token: cfg.token.clone(),
+    })?
+    let timeout_ns: Option<u64> = match timespec(cfg.connect_timeout_ms) {
+        .Some(_) => .Some(cfg.connect_timeout_ms * 1_000_000),
+        .None => .None,
+    }
+    let next = read_frame(mut conn, timeout_ns)?
+    let .Some(frame) = next else {
+        conn.broken = true
+        fail Error.Io("timed out waiting for WELCOME")
+    }
+    if frame.corr != 1 {
+        conn.broken = true
+        fail Error.Protocol("WELCOME corr ${frame.corr} does not match HELLO")
+    }
+    match frame.body {
+        .Welcome { version, features: _, max_frame, max_inflight, heartbeat_ms } => {
+            if version != arteria.wire.VERSION {
+                conn.broken = true
+                fail Error.Protocol("broker speaks protocol version $version")
+            }
+            conn.session = Session { max_frame, max_inflight, heartbeat_ms }
+        },
+        .Error { code, text } => {
+            conn.broken = true
+            fail Error.Broker(code, text.clone())
+        },
+        other => {
+            conn.broken = true
+            fail Error.Protocol("expected WELCOME, got frame kind ${other.kind()}")
+        },
+    }
+}
+
+test "Address parses host:port and the default port" {
+    let a = Address.parse("127.0.0.1:5680")?
+    assert a.host == "127.0.0.1" && a.port == 5680
+    let b = Address.parse("broker.internal")?
+    assert b.host == "broker.internal" && b.port == 5680
+    let c = Address.parse("[::1]:9999")?
+    assert c.host == "::1" && c.port == 9999
+    assert Address.text(c) == "[::1]:9999"
+}
+
+test "Address rejects malformed addresses" {
+    let a: Option<Address> = match (try Address.parse("host:0")) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+    assert a.is_none()
+    let b: Option<Address> = match (try Address.parse("host:notaport")) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+    assert b.is_none()
+    let c: Option<Address> = match (try Address.parse("")) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+    assert c.is_none()
+}

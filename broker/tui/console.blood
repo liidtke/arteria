@@ -1,0 +1,152 @@
+/// TUI virtual console: wrapping, command parsing, history and execution.
+namespace arteria.dashboard
+
+// ---- console ----
+
+priv fn append_console_line(mut u: App, text: str, tone: Tone) {
+    u.console_output.push(ConsoleLine { text: text.clone(), tone })
+    if u.console_output.len() > CONSOLE_MAX_LINES {
+        let keep = CONSOLE_MAX_LINES / 2
+        u.console_output = u.console_output.slice(u.console_output.len() - keep, u.console_output.len())
+    }
+}
+
+priv fn wrap_text(s: str, width: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let limit = if width < 8 { 8 } else { width }
+    if s.is_empty() {
+        out.push("")
+        return out
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let end: u64 = std.num.min(s.len(), i + limit)
+        if end < s.len() {
+            while end > i && !s.is_char_boundary(end) { end -= 1 }
+            if end == i { end = std.num.min(s.len(), i + 1) }
+        }
+        out.push(s[i..end].clone())
+        i = end
+    }
+    out
+}
+
+priv fn append_console_text(mut u: App, text: str, tone: Tone) {
+    let width = if u.width > 8 { u.width - 8 } else { 72 }
+    for line in text.split("\n") {
+        for part in wrap_text(line, width) {
+            append_console_line(mut u, part, tone)
+        }
+    }
+    u.console_follow = true
+    clamp_all(mut u)
+}
+
+priv fn split_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if quote != 0 {
+            if c == quote {
+                quote = 0
+            } else {
+                cur.push_byte(c)
+            }
+        } else if c == ' ' || c == '\t' {
+            if cur.len() > 0 {
+                out.push(cur.to_str() ?? "")
+                cur.clear()
+            }
+        } else if c == '"' || c == '\'' {
+            quote = c
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    if cur.len() > 0 { out.push(cur.to_str() ?? "") }
+    out
+}
+
+priv fn console_help() -> str {
+    "commands:\n  status                      topics and queues with lag and rates\n  topics | subscriptions      raw JSON\n  clients                     connected sessions\n  logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID]\n  peek TOPIC [--partition N] [--from N] [--count N]\n  dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION\n  snapshot                    copy data_dir to backup_dir\n  clear | refresh | quit\noptions: --admin ADDR:PORT and --token TOKEN are already set for this session"
+}
+
+priv fn execute_console(mut u: App) needs { std.sys.Net } {
+    let input: str = u.console_input.trim().clone()
+    u.console_input = ""
+    u.console_hist_pos = 0
+    u.console_saved = ""
+    if input.is_empty() { return }
+    let dup = if u.console_history.len() > 0 && u.console_history[u.console_history.len() - 1] == input { true } else { false }
+    if !dup { u.console_history.push(input.clone()) }
+    append_console_text(mut u, "› $input", .Input)
+    if input == "clear" || input == "cls" {
+        u.console_output.clear()
+        u.console_scroll = 0
+        u.console_follow = true
+        return
+    }
+    if input == "help" || input == "?" {
+        append_console_text(mut u, console_help(), .Info)
+        return
+    }
+    if input == "refresh" || input == "r" {
+        u.refresh()
+        if u.connected {
+            append_console_text(mut u, "refreshed", .Info)
+        } else {
+            append_console_text(mut u, "refresh failed: ${u.error}", .Error)
+        }
+        return
+    }
+    if input == "quit" || input == "exit" {
+        append_console_text(mut u, "use Ctrl+C (or Esc then q) to leave the dashboard", .Info)
+        return
+    }
+    let words = split_words(input)
+    let result: Result<arteria.cli.CtlReport, arteria.cli.CliError> = try {
+        let args = arteria.cli.parse_ctl(words, .Some(u.admin.clone()), .Some(u.token.clone()))?
+        arteria.cli.run_ctl(args)?
+    }
+    match result {
+        .Ok(report) => {
+            if report.out.is_empty() && report.failed.is_empty() {
+                append_console_text(mut u, "(no output)", .Output)
+            } else if !report.out.is_empty() {
+                let trimmed = report.out.trim_end().clone()
+                append_console_text(mut u, trimmed, .Output)
+            }
+            for f in report.failed {
+                append_console_text(mut u, f, .Error)
+            }
+        },
+        .Err(e) => append_console_text(mut u, e.text, .Error),
+    }
+}
+
+priv fn console_history_prev(mut u: App) {
+    let n = u.console_history.len()
+    if n == 0 { return }
+    if u.console_hist_pos == 0 {
+        u.console_saved = u.console_input.clone()
+        u.console_hist_pos = n
+    }
+    if u.console_hist_pos > 1 {
+        u.console_hist_pos -= 1
+        u.console_input = u.console_history[u.console_hist_pos - 1].clone()
+    }
+}
+
+priv fn console_history_next(mut u: App) {
+    let n = u.console_history.len()
+    if u.console_hist_pos == 0 { return }
+    if u.console_hist_pos < n {
+        u.console_hist_pos += 1
+        u.console_input = u.console_history[u.console_hist_pos - 1].clone()
+    } else {
+        u.console_hist_pos = 0
+        u.console_input = u.console_saved.clone()
+    }
+}

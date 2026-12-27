@@ -1,0 +1,69 @@
+namespace arteria
+
+test "OTLP endpoints parse and reject unsafe forms" {
+    let e = parse_otlp_endpoint("http://127.0.0.1:4318") ?? OtlpEndpoint {}
+    assert e.host == "127.0.0.1" && e.port == 4318 && e.authority == "127.0.0.1:4318"
+    assert e.path == "/v1/logs" && e.dial == "127.0.0.1:4318"
+    let slash = parse_otlp_endpoint("http://127.0.0.1:4318/") ?? OtlpEndpoint {}
+    assert slash.path == "/v1/logs"
+    let base = parse_otlp_endpoint("http://localhost:4319/otlp/") ?? OtlpEndpoint {}
+    assert base.host == "localhost" && base.port == 4319 && base.dial == "127.0.0.1:4319" && base.path == "/otlp/v1/logs"
+    let default_port = parse_otlp_endpoint("http://localhost") ?? OtlpEndpoint {}
+    assert default_port.port == 4318 && default_port.dial == "127.0.0.1:4318"
+    let v6 = parse_otlp_endpoint("http://[::1]:4318") ?? OtlpEndpoint {}
+    assert v6.host == "::1" && v6.dial == "[::1]:4318" && v6.authority == "[::1]:4318"
+    assert otlp_endpoint_ok("")
+    assert !otlp_endpoint_ok("https://127.0.0.1:4318")
+    assert parse_otlp_endpoint("http://user@127.0.0.1:4318") is .None
+    assert parse_otlp_endpoint("http://127.0.0.1:4318?x=1") is .None
+    assert parse_otlp_endpoint("http://127.0.0.1:0") is .None
+    assert parse_otlp_endpoint("http://127.0.0.1:99999") is .None
+    assert parse_otlp_endpoint("http://example.com:4318") is .None
+}
+
+test "OTLP headers parse and stay redacted" {
+    let hs = parse_export_headers("Authorization=Bearer%20abc,X-Api-Key=s%2Fsecret,bad")
+    assert hs.len() == 2
+    assert hs[0].name == "Authorization" && hs[0].value == "Bearer abc"
+    assert hs[1].name == "X-Api-Key" && hs[1].value == "s/secret"
+    assert percent_decode_header("a+b%20c") == "a+b c"
+    assert percent_decode_header("%2") == "%2"
+    let shown = std.text.show(hs[0])
+    assert shown.contains("<REDACTED>") && !shown.contains("abc")
+}
+
+test "OTLP JSON encoding carries resource, severity, attributes and trace context" {
+    let e = LogEvent { event: EVENT_MESSAGE_DEAD_LETTERED, level: "warn", msg: "say \"hi\"", fields: [("arteria.subscription.name", "works-a")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
+    let s = LogSettings { service_name: "arteria-test", environment: "prod", instance_id: "node-a" }
+    let out = encode_otlp_logs([LogExportRecord { ts_ms: 1_766_707_200_000, event: e }], s)
+    assert out.starts_with("{\"resourceLogs\":[{")
+    assert out.contains("\"key\":\"service.name\",\"value\":{\"stringValue\":\"arteria-test\"}")
+    assert out.contains("\"key\":\"service.version\",\"value\":{\"stringValue\":\"0.1.0\"}")
+    assert out.contains("\"key\":\"service.instance.id\",\"value\":{\"stringValue\":\"node-a\"}")
+    assert out.contains("\"key\":\"deployment.environment.name\",\"value\":{\"stringValue\":\"prod\"}")
+    assert out.contains("\"scope\":{\"name\":\"arteria\",\"version\":\"0.1.0\"}")
+    assert out.contains("\"timeUnixNano\":\"1766707200000000000\"")
+    assert out.contains("\"observedTimeUnixNano\":\"1766707200000000000\"")
+    assert out.contains("\"severityNumber\":13,\"severityText\":\"WARN\"")
+    assert out.contains("\"body\":{\"stringValue\":\"say \\\"hi\\\"\"}")
+    assert out.contains("\"key\":\"event.name\",\"value\":{\"stringValue\":\"arteria.message.dead_lettered\"}")
+    assert out.contains("\"key\":\"arteria.subscription.name\",\"value\":{\"stringValue\":\"works-a\"}")
+    assert out.contains("\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"flags\":1")
+    let cursor = std.json.Cursor.new(std.bytes.of_str(out))
+    assert cursor.field("resourceLogs")?.index(0)?.field("scopeLogs")?.index(0)?.field("logRecords")?.index(0)?.field("body")?.field("stringValue")?.as_str()? == "say \"hi\""
+}
+
+test "export queue drops past capacity and counts" {
+    let q = LogExportQueue.new(2)
+    assert !q.is_closed()
+    let h = q.sink()
+    let e = LogEvent.info(EVENT_SERVE_STOPPED, "stopped", [])
+    h.record(1, e)
+    h.record(2, e)
+    h.record(3, e)
+    let m = h.metrics()
+    assert m.enabled && m.queued == 2 && m.dropped == 1 && m.sent == 0 && m.failed == 0
+    h.close()
+    assert q.is_closed()
+    q.close()
+}

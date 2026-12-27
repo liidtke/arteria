@@ -1,4 +1,6 @@
-/// The Arteria broker: `arteria serve` and `arteria ctl` (`namespace arteria`).
+/// The Arteria broker: `arteria serve` (`namespace arteria`, with `arteria.store`, `arteria.subs`,
+/// `arteria.cluster` and `arteria.fsio`), `arteria ctl` (`arteria.cli`) and `arteria tui`
+/// (`arteria.dashboard`).
 Package {
     name: "arteria"
     version: "0.1.0"

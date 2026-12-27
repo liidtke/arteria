@@ -15,6 +15,8 @@ test "the example config parses" {
         assert cfg.tokens[0].can_publish("PaymentConfirmed")
         assert cfg.tokens[0].can_consume("works-app")
         assert !cfg.tokens[0].can_consume("works-accounting")
+        // It documents every key with its default.
+        assert cfg == Config { tokens: cfg.tokens.clone(), topics: cfg.topics.clone(), subscriptions: cfg.subscriptions.clone(), ..Config {} }
     }
 }
 
@@ -73,6 +75,36 @@ test "sync interval is read" {
     assert cfg.sync == .Interval && cfg.sync_interval_ms == 250
     assert Config.parse("sync = \"interval\"")?.sync_interval_ms == 100
     assert Config.parse("")?.sync == .Interval
+}
+
+test "log settings are read, validated and overridden by OTEL environment variables" {
+    let cfg = Config.parse("[log]\nformat = \"json\"\nlevel = \"warn\"\nservice_name = \"arteria-test\"\nenvironment = \"prod\"")?
+    assert cfg.log.format == "json" && cfg.log.level == "warn"
+    assert cfg.log.service_name == "arteria-test" && cfg.log.environment == "prod"
+    assert refusal("[log]\nformat = \"xml\"").contains("format")
+    assert refusal("[log]\nlevel = \"trace\"").contains("level")
+    assert refusal("[log]\nservice_name = \"\"").contains("service_name")
+    let base = log_settings(LogConfig { format: "json", level: "debug", service_name: "file-svc", environment: "" }, "inst-1")
+    assert base.instance_id == "inst-1"
+    let r = log_settings_with_env(base, .Some("env-svc"), .Some("service.name=res-svc,deployment.environment.name=prod"))
+    assert r.format == "json" && r.level == "debug" && r.service_name == "env-svc"
+    assert r.environment == "prod" && r.instance_id == "inst-1"
+    let r2 = log_settings_with_env(base, .None, .Some("service.name=res-svc"))
+    assert r2.service_name == "res-svc"
+    let otlp = Config.parse("[log]\notlp_endpoint = \"http://127.0.0.1:4318\"\notlp_timeout_ms = 2500\notlp_batch = 32\notlp_flush_ms = 250\notlp_queue = 64\notlp_shutdown_ms = 500")?
+    assert otlp.log.otlp_endpoint == "http://127.0.0.1:4318" && otlp.log.otlp_protocol == "http/json"
+    assert otlp.log.otlp_timeout_ms == 2500 && otlp.log.otlp_batch == 32 && otlp.log.otlp_flush_ms == 250
+    assert otlp.log.otlp_queue == 64 && otlp.log.otlp_shutdown_ms == 500
+    assert refusal("[log]\notlp_endpoint = \"https://example.com\"").contains("otlp_endpoint")
+    assert refusal("[log]\notlp_protocol = \"http/protobuf\"").contains("otlp_protocol")
+    assert refusal("[log]\notlp_batch = 0").contains("otlp_batch")
+    let s = LogSettings { service_name: "file-svc" }
+    let o = otlp_settings_with_env(s, .Some("http://127.0.0.1:4319"), .Some("http://127.0.0.1:4320"), .Some("Authorization=Bearer%20tok"), .Some("gzip"))
+    assert o.otlp_endpoint == "http://127.0.0.1:4319" && o.otlp_gzip
+    assert o.otlp_headers.len() == 1 && o.otlp_headers[0].name == "Authorization" && o.otlp_headers[0].value == "Bearer tok"
+    assert !std.text.show(o).contains("Bearer tok")
+    let o2 = otlp_settings_with_env(s, .None, .Some("http://127.0.0.1:4320"), .None, .Some("none"))
+    assert o2.otlp_endpoint == "http://127.0.0.1:4320" && !o2.otlp_gzip
 }
 
 test "globs match any run with a star" {

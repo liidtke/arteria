@@ -1,0 +1,82 @@
+namespace arteria.cli
+
+test "ctl arguments map to admin requests" {
+    let args: Vec<str> = ["--token", "ops", "dlq", "works-a", "--count", "3"]
+    let a = parse_ctl(args, .None, .None)?
+    assert a.admin == "127.0.0.1:5681" && a.token == "ops"
+    assert ctl_request(a)? == ("GET", "/api/peek?topic=%24dlq.works-a&count=3")
+    let r: Vec<str> = ["redrive", "works-a", "--offset", "4"]
+    assert ctl_request(parse_ctl(r, .Some("10.0.0.1:9"), .None)?)? == ("POST", "/api/redrive?subscription=works-a&offset=4")
+    let none: Vec<str> = []
+    let refused = try {
+        let _ = parse_ctl(none, .None, .None)?
+        false
+    } catch {
+        CliError { .. } => true,
+    }
+    assert refused
+    let clients: Vec<str> = ["--token", "ops", "clients"]
+    assert ctl_request(parse_ctl(clients, .None, .None)?)? == ("GET", "/api/clients")
+    let logs: Vec<str> = ["logs", "--count", "20", "--level", "warn", "--grep", "dead", "--event", "arteria.message.dead_lettered", "--trace", "4bf92f3577b34da6a3ce929d0e0e4736"]
+    assert ctl_request(parse_ctl(logs, .None, .None)?)? == ("GET", "/api/logs?count=20&level=warn&grep=dead&event=arteria.message.dead_lettered&trace_id=4bf92f3577b34da6a3ce929d0e0e4736")
+    let table = status_table([arteria.TopicInfo { name: "T", partitions: 2, messages: 5, bytes: 100, max_bytes: 0, max_age_ms: 0, published: 5, expired: 0 }], [])
+    assert table.contains("T") && table.contains("SUBSCRIPTION")
+}
+
+test "ctl takes several admin addresses" {
+    let args: Vec<str> = ["--admin", "10.0.0.1:5681, 10.0.0.2:5681,", "status"]
+    let a = parse_ctl(args, .None, .None)?
+    assert a.admins() == ["10.0.0.1:5681", "10.0.0.2:5681"]
+    let one: Vec<str> = ["status"]
+    assert parse_ctl(one, .Some("127.0.0.1:9"), .None)?.admins() == ["127.0.0.1:9"]
+    assert duration(45_999) == "45s" && duration(192_000) == "3m12s" && duration(7_500_000) == "2h05m" && duration(273_600_000) == "3d04h"
+}
+
+priv fn sub_info(name: str, lag: u64) -> arteria.SubscriptionInfo {
+    arteria.SubscriptionInfo { name: name.clone(), topics: ["T"], mode: "shared", max_attempts: 5, lag, in_flight: 0, retrying: 0, consumers: 1, delivered: 0, dead_lettered: 0, dead_letters: 0 }
+}
+
+priv fn topic_info(name: str, messages: u64) -> arteria.TopicInfo {
+    arteria.TopicInfo { name: name.clone(), partitions: 4, messages, bytes: messages * 10, max_bytes: 0, max_age_ms: 0, published: messages, expired: 0 }
+}
+
+test "ctl merges what every node answered" {
+    let ta: Vec<arteria.TopicInfo> = [topic_info("T", 3), topic_info("$$dlq.s", 0)]
+    let tb: Vec<arteria.TopicInfo> = [topic_info("T", 5)]
+    let sa: Vec<arteria.SubscriptionInfo> = [sub_info("works-s", 2)]
+    let sb: Vec<arteria.SubscriptionInfo> = [sub_info("works-s", 7), sub_info("alpha", 1)]
+    let answers: Vec<NodeAnswer> = [
+        NodeAnswer { node: "b", admin: "10.0.0.2:5681", body: std.json.encode(sb), topics: std.json.encode(tb) },
+        NodeAnswer { node: "a", admin: "10.0.0.1:5681", body: std.json.encode(sa), topics: std.json.encode(ta) },
+    ]
+    let table = cluster_status_table(answers)?
+    let lines = table.lines()
+    assert lines[0].starts_with("TOPIC") && lines[0].contains("NODE")
+    assert lines[1].starts_with("T ") && lines[1].contains(" a ") && lines[1].contains(" 3 ")
+    assert lines[2].contains(" b ") && lines[2].contains(" 5 ")
+    assert !table.contains("dlq")
+    let subs = lines.filter { l => l.starts_with("works-s") || l.starts_with("alpha") }
+    assert subs.len() == 3 && subs[0].starts_with("alpha") && subs[1].contains(" a ") && subs[2].contains(" 7 ")
+    let la: Vec<arteria.LogEntry> = [arteria.LogEntry { seq: 1, ts_ms: 10, level: "info", msg: "x", line: "ts=10 first" }, arteria.LogEntry { seq: 2, ts_ms: 30, level: "info", msg: "x", line: "ts=30 third" }]
+    let lb: Vec<arteria.LogEntry> = [arteria.LogEntry { seq: 1, ts_ms: 20, level: "info", msg: "x", line: "ts=20 second" }]
+    let logs: Vec<NodeAnswer> = [NodeAnswer { node: "a", admin: "x", body: std.json.encode(la) }, NodeAnswer { node: "b", admin: "y", body: std.json.encode(lb) }]
+    let merged = cluster_logs(logs)?.lines()
+    assert merged.len() == 3 && merged[0].ends_with("first") && merged[1].starts_with("b ") && merged[1].ends_with("second") && merged[2].ends_with("third")
+    let json: Vec<NodeAnswer> = [NodeAnswer { node: "a", admin: "10.0.0.1:5681", body: "{\"copied\": 2}\n" }, NodeAnswer { node: "b", admin: "10.0.0.2:5681", body: "" }]
+    let raw = std.bytes.of_str(cluster_json(json))
+    let back = std.json.Cursor.new(raw)
+    assert back.index(0)?.field("node")?.as_str()? == "a"
+    assert back.index(0)?.field("result")?.field("copied")?.as_u64()? == 2
+    assert back.index(1)?.field("admin")?.as_str()? == "10.0.0.2:5681"
+}
+
+test "the admin client checks statuses and decodes answers with one error" {
+    assert expect_ok(200, "[]")? == "[]"
+    let refused = try expect_ok(403, "no\n")
+    assert refused == .Err(CliError { text: "admin server answered 403: no" })
+    let topics = decode_json<Vec<arteria.TopicInfo>>("[]")?
+    assert topics.is_empty()
+    let bad: Result<Vec<arteria.TopicInfo>, CliError> = try decode_json<Vec<arteria.TopicInfo>>("{")
+    assert bad.is_err()
+    assert pad("ab", 4) == "ab  " && pad("abcdef", 4) == "abcdef"
+}
