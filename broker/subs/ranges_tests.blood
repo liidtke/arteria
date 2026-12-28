@@ -1,0 +1,73 @@
+namespace arteria.subs
+
+test "consecutive offsets share one span and gaps keep spans apart" {
+    let s = RangeSet.new()
+    for o in 10..20 {
+        assert s.insert(o)
+    }
+    assert !s.insert(15)
+    assert s.len() == 10 && s.spans_view().len() == 1
+    assert s.insert(25) && s.spans_view().len() == 2 && !s.contains(21) && s.contains(25)
+    assert s.take_from(9) == 9
+    assert s.take_from(10) == 20 && s.len() == 1 && s.spans_view().len() == 1
+}
+
+test "drop_below cuts spans at the start" {
+    let s = RangeSet.of([Span { from: 2, to: 5 }, Span { from: 8, to: 12 }, Span { from: 20, to: 21 }])
+    s.drop_below(10)
+    assert range_offsets(s) == [10, 11, 20] && s.len() == 3
+    s.drop_below(100)
+    assert s.len() == 0 && s.spans_view().is_empty()
+}
+
+/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
+priv fn full_ranges_matrix() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ARTERIA_TEST_FULL") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}
+
+/// Random inserts, front takes and drops against a plain `Set`.
+test "a range set behaves like a set of offsets" {
+    let full = provide { std.sys.Host } { full_ranges_matrix() }
+    let seeds: u64 = if full { 60 } else { 6 }
+    for seed in 1..seeds {
+        let x: u64 = seed * 2_654_435_761 + 1
+        let s = RangeSet.new()
+        let model: Set<u64> = []
+        let floor: u64 = 0
+        for _ in 0..400 {
+            x ^= x << 13
+            x ^= x >> 7
+            x ^= x << 17
+            let o = floor + (x >> 8) % 40
+            match x % 7 {
+                0 => {
+                    let start = floor + (x >> 20) % 10
+                    s.drop_below(start)
+                    for k in floor..start {
+                        let _ = model.remove(k)
+                    }
+                    floor = start
+                },
+                1 => {
+                    let to = s.take_from(floor)
+                    for k in floor..to {
+                        assert model.remove(k)
+                    }
+                    if to > floor { floor = to }
+                },
+                _ => assert s.insert(o) == model.insert(o),
+            }
+            assert s.len() == model.len()
+            let all = model.items_view().to_vec()
+            all.sort()
+            assert range_offsets(s) == all
+            let spans = s.spans_view()
+            for k in 1..spans.len() {
+                assert spans[k - 1].to < spans[k].from
+            }
+        }
+    }
+}

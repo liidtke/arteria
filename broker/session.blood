@@ -41,6 +41,8 @@ pub struct Session {
     priv partial_since: Option<u64> = .None,
     /// The server watches the socket for writes (outbox not empty) instead of reads.
     priv writing: bool = false,
+    /// Outbox reached `max_outbox_bytes`: the server stops reading until it drains below half.
+    priv paused: bool = false,
 }
 
 /// How long a frame may take to arrive once it started: a client that trickles bytes cannot
@@ -60,6 +62,26 @@ pub fn Session.new(id: u64, now_ns: u64) -> Session {
 
 priv fn ms(n: u32) -> u64 {
     ms_to_ns(n.to_u64())
+}
+
+/// Whether the session's outbox is over the high-water mark and reads are paused.
+pub fn Session.outbox_paused(s: Session) -> bool {
+    s.paused
+}
+
+/// Updates the outbox high/low-water state after sending or flushing: pause at
+/// `cfg.max_outbox_bytes`, resume once the outbox drains to half of it.
+pub fn Session.check_outbox(mut s: Session, cfg: Config) {
+    let limit = cfg.max_outbox_bytes
+    if limit == 0 {
+        s.paused = false
+        return
+    }
+    if !s.paused && s.outbox.len() >= limit {
+        s.paused = true
+    } else if s.paused && s.outbox.len() <= limit / 2 {
+        s.paused = false
+    }
 }
 
 /// Encodes `f` into the outbox.

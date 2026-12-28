@@ -116,32 +116,42 @@ pub fn Topic.sync(mut t: Topic) needs { std.sys.Fs } fails { Error } {
     }
 }
 
-/// `sync` on each topic in `which` (indexes into `topics`), with every partition flushed at once
-/// (`arteria.fsio.sync_all`). The results line up with `which`; a topic is durable when its
-/// result is `.None`. A partition that failed stays unsynced, so the next call flushes it again.
-pub fn sync_topics(mut topics: [Topic], which: [u64]) -> Vec<Option<Error>> needs { std.sys.Fs, std.tasks.Tasks } {
-    let fds: Vec<i32> = []
-    // Per descriptor: its position in `which` and its partition.
-    let owners: Vec<(u64, u64)> = []
-    for k in 0..which.len() {
-        let t = which[k]
-        for p in 0..topics[t].logs.len() {
-            if topics[t].logs[p].unsynced() is .Some(fd) {
-                fds.push(fd)
-                owners.push((k, p))
-            }
-        }
+/// `Log.write_pending` on every partition that has records to write. Returns the partitions
+/// whose write failed, with the error; each forgot its unwritten records from its new
+/// `next_offset` on.
+pub fn Topic.write_pending(mut t: Topic) -> Vec<(u16, Error)> needs { std.sys.Fs } {
+    let failed: Vec<(u16, Error)> = []
+    for p in 0..t.logs.len() {
+        if !t.logs[p].has_pending() { continue }
+        let r: Result<(), Error> = try t.logs[p].write_pending()
+        if r is .Err(e) { failed.push((p.to_u16(), e)) }
     }
-    let results = arteria.fsio.sync_all(fds)
-    let errors: Vec<Option<Error>> = [.None for _ in which]
-    for i in 0..results.len() {
-        let (k, p) = owners[i]
-        match results[i] {
-            .None => topics[which[k]].logs[p].mark_synced(),
-            .Some(e) => if errors[k].is_none() { errors[k] = .Some(Error.of_io(e)) },
-        }
+    failed
+}
+
+/// `Log.flush_point` of every partition, with its index; partitions with nothing to flush are
+/// left out.
+pub fn Topic.flush_points(t: Topic) -> Vec<(u16, FlushPoint)> {
+    let out: Vec<(u16, FlushPoint)> = []
+    for p in 0..t.logs.len() {
+        if t.logs[p].flush_point() is .Some(fp) { out.push((p.to_u16(), fp)) }
     }
-    errors
+    out
+}
+
+/// `Log.flushed_to` on one partition.
+pub fn Topic.flushed_to(mut t: Topic, partition: u16, p: FlushPoint) {
+    t.logs[partition.to_u64()].flushed_to(p)
+}
+
+/// `Log.still_last` on one partition.
+pub fn Topic.still_last(t: Topic, partition: u16, p: FlushPoint) -> bool {
+    t.logs[partition.to_u64()].still_last(p)
+}
+
+/// `Log.rollback` on one partition.
+pub fn Topic.rollback_partition(mut t: Topic, partition: u16) needs { std.sys.Fs } fails { Error } {
+    t.logs[partition.to_u64()].rollback()?
 }
 
 /// The offset past partition `partition`'s last durable record.
@@ -164,6 +174,13 @@ pub fn Topic.read_from(t: Topic, partition: u16, from: u64, max_records: u64, ma
     let p = partition.to_u64()
     if p >= t.logs.len() { return [] }
     t.logs[p].read_from(from, max_records, max_bytes)?
+}
+
+/// `Log.recent_ids` on one partition.
+pub fn Topic.recent_ids(t: Topic, partition: u16, cutoff_ms: u64, max: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
+    let p = partition.to_u64()
+    if p >= t.logs.len() { return [] }
+    t.logs[p].recent_ids(cutoff_ms, max)?
 }
 
 /// The oldest offset `partition` still stores.

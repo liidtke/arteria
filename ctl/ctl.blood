@@ -116,7 +116,7 @@ priv fn ctl_request(a: CtlArgs) -> (str, str) fails { CliError } {
         return ("GET", "/api/peek${query(pairs)}")
     }
     if c == "dlq" {
-        let pairs: Vec<(str, Option<str>)> = [("topic", .Some(arteria.dlq_name(arg(a, "subscription")?))), ("count", option(a, "count"))]
+        let pairs: Vec<(str, Option<str>)> = [("topic", .Some(dlq_name(arg(a, "subscription")?))), ("count", option(a, "count"))]
         return ("GET", "/api/peek${query(pairs)}")
     }
     if c == "redrive" {
@@ -136,10 +136,10 @@ priv fn auth_of(a: CtlArgs) -> AdminAuth {
 }
 
 /// The `status` table.
-priv fn status_table(topics: [arteria.TopicInfo], subs: [arteria.SubscriptionInfo]) -> str {
+priv fn status_table(topics: [TopicInfo], subs: [SubscriptionInfo]) -> str {
     let out = "${pad("TOPIC", 40)} ${pad("PARTITIONS", 10)} ${pad("MESSAGES", 10)} BYTES\n"
     for t in topics {
-        if arteria.is_internal_topic(t.name) { continue }
+        if is_internal_topic(t.name) { continue }
         out.push("${pad(t.name, 40)} ${pad("${t.partitions}", 10)} ${pad("${t.messages}", 10)} ${t.bytes}\n")
     }
     out.push("\n${pad("SUBSCRIPTION", 40)} ${pad("MODE", 8)} ${pad("LAG", 8)} ${pad("IN_FLIGHT", 9)} ${pad("RETRYING", 8)} ${pad("CONSUMERS", 9)} DEAD_LETTERS\n")
@@ -150,7 +150,7 @@ priv fn status_table(topics: [arteria.TopicInfo], subs: [arteria.SubscriptionInf
 }
 
 /// The mean time a node took to confirm forwarded publishes, or `-` before the first.
-priv fn forward_mean(n: arteria.PeerInfo) -> str {
+priv fn forward_mean(n: PeerInfo) -> str {
     let count = loop (k: u64 = 0, acc: u64 = 0) {
         if k == n.forward_ms.len() { break acc }
         continue(k + 1, acc + n.forward_ms[k])
@@ -159,7 +159,7 @@ priv fn forward_mean(n: arteria.PeerInfo) -> str {
 }
 
 /// The `cluster` table: every node as the node asked sees it.
-pub fn cluster_table(c: arteria.ClusterInfo) -> str {
+pub fn cluster_table(c: ClusterInfo) -> str {
     if c.nodes.is_empty() { return "not in a cluster\n" }
     let out = "${pad("NODE", 12)} ${pad("ADDR", 22)} ${pad("LINK", 6)} ${pad("FOR", 7)} ${pad("IN_FLIGHT", 9)} ${pad("FORWARDED", 10)} ${pad("FWD_MEAN", 8)} FALLBACKS\n"
     for n in c.nodes {
@@ -210,7 +210,7 @@ priv struct NodeAnswer {
 
 priv fn ask_node(auth: AdminAuth, command: str, method: str, target: str) -> NodeAnswer needs { std.sys.Net } fails { CliError } {
     let (cs, cb) = admin_exchange(auth, "GET", "/api/cluster")?
-    let id = if cs == 200 { (try std.json.decode<arteria.ClusterInfo>(cb)).ok() ?? arteria.ClusterInfo {} } else { arteria.ClusterInfo {} }
+    let id = if cs == 200 { (try std.json.decode<ClusterInfo>(cb)).ok() ?? ClusterInfo {} } else { ClusterInfo {} }
     let node = if id.node.is_empty() { auth.admin.clone() } else { id.node.clone() }
     let body = if command == "cluster" && cs == 200 { cb } else { admin_ok(auth, method, target)? }
     let topics = if command == "status" { admin_ok(auth, "GET", "/api/topics")? } else { "" }
@@ -219,13 +219,13 @@ priv fn ask_node(auth: AdminAuth, command: str, method: str, target: str) -> Nod
 
 /// Every node's topics and subscriptions in one table, sorted by name, then by node.
 priv fn cluster_status_table(answers: [NodeAnswer]) -> str fails { CliError } {
-    let topics: Vec<(str, str, arteria.TopicInfo)> = []
-    let subs: Vec<(str, str, arteria.SubscriptionInfo)> = []
+    let topics: Vec<(str, str, TopicInfo)> = []
+    let subs: Vec<(str, str, SubscriptionInfo)> = []
     for n in answers {
-        let ts = decode_json<Vec<arteria.TopicInfo>>(n.topics)?
-        let ss = decode_json<Vec<arteria.SubscriptionInfo>>(n.body)?
+        let ts = decode_json<Vec<TopicInfo>>(n.topics)?
+        let ss = decode_json<Vec<SubscriptionInfo>>(n.body)?
         for t in move ts {
-            if !arteria.is_internal_topic(t.name) { topics.push((t.name.clone(), n.node.clone(), t)) }
+            if !is_internal_topic(t.name) { topics.push((t.name.clone(), n.node.clone(), t)) }
         }
         for x in move ss {
             subs.push((x.name.clone(), n.node.clone(), x))
@@ -251,7 +251,7 @@ priv fn cluster_logs(answers: [NodeAnswer]) -> str fails { CliError } {
     let lines: Vec<(u64, u64, str)> = []
     for i in 0..answers.len() {
         let n = answers[i]
-        let entries = decode_json<Vec<arteria.LogEntry>>(n.body)?
+        let entries = decode_json<Vec<LogEntry>>(n.body)?
         for e in entries {
             lines.push((e.ts_ms, i, "${pad(n.node, 12)} ${e.line}"))
         }
@@ -282,7 +282,7 @@ priv fn merge_answers(a: CtlArgs, answers: [NodeAnswer]) -> str fails { CliError
     if a.command == "cluster" {
         let out = ""
         for n in answers {
-            let c = decode_json<arteria.ClusterInfo>(n.body)?
+            let c = decode_json<ClusterInfo>(n.body)?
             if !out.is_empty() { out.push("\n") }
             out.push("node ${n.node} (${n.admin})\n${cluster_table(c)}")
         }
@@ -297,16 +297,16 @@ priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net } fails { CliError } {
     let body = admin_ok(auth_of(a), method, target)?
     if a.command == "status" {
         let topics_body = admin_ok(auth_of(a), "GET", "/api/topics")?
-        let subs = decode_json<Vec<arteria.SubscriptionInfo>>(body)?
-        let topics = decode_json<Vec<arteria.TopicInfo>>(topics_body)?
+        let subs = decode_json<Vec<SubscriptionInfo>>(body)?
+        let topics = decode_json<Vec<TopicInfo>>(topics_body)?
         return status_table(topics, subs)
     }
     if a.command == "cluster" {
-        let c = decode_json<arteria.ClusterInfo>(body)?
+        let c = decode_json<ClusterInfo>(body)?
         return cluster_table(c)
     }
     if a.command == "logs" {
-        let entries = decode_json<Vec<arteria.LogEntry>>(body)?
+        let entries = decode_json<Vec<LogEntry>>(body)?
         let out = ""
         for e in entries {
             out.push("${e.line}\n")
@@ -314,4 +314,26 @@ priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net } fails { CliError } {
         return out
     }
     try { "${std.json.format_pretty(body.trim())?}\n" } catch { std.json.Bad { .. } => body }
+}
+
+/// Runs `arteria ctl` with the arguments after `ctl` and returns the exit status.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
+    let done: Result<CtlReport, CliError> = try {
+        let a = parse_ctl(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))?
+        if a.command == "help" { fail CliError { text: CTL_USAGE } }
+        run_ctl(a)?
+    }
+    match done {
+        .Ok(report) => {
+            let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(report.out))
+            for f in report.failed {
+                std.sys.Stdio.eprintln("arteria ctl: $f")
+            }
+            if written.is_ok() && report.failed.is_empty() { 0 } else { 1 }
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("arteria ctl: ${e.text}")
+            1
+        },
+    }
 }

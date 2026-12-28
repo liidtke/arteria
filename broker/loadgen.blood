@@ -1,0 +1,150 @@
+/// A socket-free load generator for profiling the broker core: `blood profile arteria.loadgen.main
+/// --lines -- [rounds] [sync]`. It drives `Broker` the way the poll loop does, with the message
+/// mix of `bench/Bench/Mixed.fs` (six topics, two subscriptions, bodies from a few bytes to
+/// 4 KB, six headers each), two consumers per subscription that ack everything after each
+/// settle, and every frame the broker returns encoded as it would go out. Data goes to
+/// `$ARTERIA_LOADGEN_DIR` (default `/tmp/arteria-loadgen`), wiped first. `sync` is `off`
+/// (default: CPU only), `group` or `interval`; fsyncs run in place. Prints the deliveries on
+/// stdout, so runs can be compared, and the time per message on stderr.
+namespace arteria.loadgen
+
+/// Publishes per round and per settle.
+priv const BATCH: u64 = 64
+
+priv const CREDIT: u32 = 256
+
+/// Topic, subscription (empty for none), share in percent, body size.
+priv struct Kind {
+    topic: str,
+    share: u64,
+    size: u64,
+}
+
+priv fn kinds() -> Vec<Kind> {
+    [
+        Kind { topic: "evt-tiny", share: 40, size: 12 },
+        Kind { topic: "evt-large", share: 40, size: 1000 },
+        Kind { topic: "evt-small", share: 4, size: 150 },
+        Kind { topic: "evt-orphan", share: 10, size: 280 },
+        Kind { topic: "evt-micro", share: 3, size: 80 },
+        Kind { topic: "evt-batch", share: 3, size: 2500 },
+    ]
+}
+
+/// The kind of the `n`th message: the shares above, spread evenly over every 100 messages.
+priv fn kind_of(ks: [Kind], n: u64) -> u64 {
+    let slot = (n * 37) % 100
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i + 1 == ks.len() || slot < acc + ks[i].share { break i }
+        continue(i + 1, acc + ks[i].share)
+    }
+}
+
+priv fn message(ks: [Kind], n: u64) -> arteria.wire.Message {
+    let k = ks[kind_of(ks, n)]
+    let headers: Vec<arteria.wire.Header> = [
+        arteria.wire.Header { key: "type", value: k.topic.clone() },
+        arteria.wire.Header { key: "content-type", value: "application/json" },
+        arteria.wire.Header { key: "source", value: "loadgen" },
+        arteria.wire.Header { key: "correlation-id", value: "c-$n" },
+        arteria.wire.Header { key: "tenant", value: "t-${n % 7}" },
+        arteria.wire.Header { key: "traceparent", value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" },
+    ]
+    let body = std.bytes.of_str(std.text.repeat("x", k.size))
+    arteria.wire.Message { topic: k.topic.clone(), id: arteria.wire.Id { hi: 77, lo: n }, headers, body }
+}
+
+priv fn config(dir: str, sync: arteria.SyncPolicy) -> arteria.Config {
+    let all: Vec<str> = ["*"]
+    let tok = arteria.Token { name: "loadgen", digest: arteria.token_digest("loadgen").to_vec(), publish: all.clone(), consume: all, declare: true }
+    arteria.Config { data_dir: dir.clone(), sync, tokens: [tok], max_credit: CREDIT }
+}
+
+priv fn request(mut b: arteria.Broker, conn: u64, corr: u32, move body: arteria.wire.Body, now: u64) needs { std.sys.Fs } {
+    b.handle(conn, 0, arteria.wire.Frame { corr, body }, now)
+}
+
+/// One settle as the server runs it, with the flush in place.
+priv fn settle(mut b: arteria.Broker, now: u64) -> Vec<arteria.Out> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (outs, job) = b.settle_async(now)
+    let .Some(j) = job else { return outs }
+    b.flushed(arteria.run_flush(j))
+    let (more, _) = b.settle_async(now)
+    for o in move more {
+        outs.push(o)
+    }
+    outs
+}
+
+priv fn sync_of(name: str) -> arteria.SyncPolicy {
+    if name == "group" { .Group } else if name == "interval" { .Interval } else { .Off }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock } {
+    provide { std.tasks.PoolTasks } { run() }
+}
+
+priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks } {
+    let args = std.os.args()
+    let rounds: u64 = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 3000 } else { 3000 }
+    let sync = sync_of(if args.len() > 1 { args[1].clone() } else { "off" })
+    let dir = std.sys.Env.var("ARTERIA_LOADGEN_DIR") ?? "/tmp/arteria-loadgen"
+    let ran: Result<u64, arteria.OpenError> = try {
+        let found = try { std.sys.Fs.exists(dir)? } catch { e => fail arteria.OpenError { text: "cannot read $dir: ${std.text.show(e.kind)}" } }
+        if found {
+            try { std.sys.Fs.remove_tree(dir)? } catch { e => fail arteria.OpenError { text: "cannot wipe $dir: ${std.text.show(e.kind)}" } }
+        }
+        let b = arteria.Broker.open(config(dir, sync), std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        let ks = kinds()
+        for k in ks {
+            request(mut b, 1, 1, .DeclareTopic { name: k.topic.clone(), partitions: 1, max_bytes: 0, max_age_ms: 0 }, 0)
+        }
+        let a_topics: Vec<str> = ["evt-tiny", "evt-micro"]
+        let b_topics: Vec<str> = ["evt-large", "evt-small", "evt-batch"]
+        request(mut b, 1, 2, .DeclareSubscription { name: "sub-a", topics: a_topics, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        request(mut b, 1, 3, .DeclareSubscription { name: "sub-b", topics: b_topics, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        let consumers: Vec<(u64, str)> = [(10, "sub-a"), (11, "sub-a"), (12, "sub-b"), (13, "sub-b")]
+        for c in consumers {
+            request(mut b, c.0, 1, .Subscribe { subscription: c.1.clone(), credit: CREDIT }, 0)
+        }
+        let _ = settle(mut b, 0)
+        let wire = std.bytes.Bytes.with_capacity(1 << 20)
+        let delivered: u64 = 0
+        let started = std.sys.Clock.now()
+        for r in 0..rounds {
+            let now = 1000 + r
+            let ms: Vec<arteria.wire.Message> = [message(ks, r * BATCH + i) for i in 0..BATCH]
+            request(mut b, 1 + r % 2, (r + 10).to_u32(), .Publish(ms), now)
+            let outs = settle(mut b, now)
+            // Per consumer, the tags it got this round.
+            let tags: Vec<Vec<u64>> = [[], [], [], []]
+            wire.clear()
+            for o in outs {
+                let .Some(f) = o.frame else { continue }
+                try { arteria.wire.encode(f, mut wire)? } catch { e => fail arteria.OpenError { text: "cannot encode a frame: ${std.text.show(e)}" } }
+                if f.body is .Deliver(d) && o.conn >= 10 && o.conn < 14 {
+                    tags[o.conn - 10].push(d.tag)
+                    delivered += 1
+                }
+            }
+            for i in 0..4 {
+                if !tags[i].is_empty() { request(mut b, 10 + i, 0, .Ack(tags[i].clone()), now) }
+            }
+        }
+        let ended = std.sys.Clock.now()
+        let total = rounds * BATCH
+        std.sys.Stdio.eprintln("loadgen: $total published, $delivered delivered, ${(ended - started) / std.num.max(total, 1)} ns per message")
+        b.close()
+        delivered
+    }
+    match ran {
+        .Ok(n) => {
+            std.sys.Stdio.write_out(std.bytes.of_str("delivered $n\n")) ?? ()
+            0
+        },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("loadgen: ${e.text}")
+            1
+        },
+    }
+}

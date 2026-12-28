@@ -84,8 +84,8 @@ struct App {
     last_sample_ns: u64 = 0,
     topics: Vec<TopicRow> = [],
     subs: Vec<SubRow> = [],
-    clients: Vec<arteria.ClientInfo> = [],
-    logs: Vec<arteria.LogEntry> = [],
+    clients: Vec<arteria.cli.ClientInfo> = [],
+    logs: Vec<arteria.cli.LogEntry> = [],
     /// Total published over user-visible topics, and its previous sample.
     pub_total: u64 = 0,
     prev_pub_total: u64 = 0,
@@ -157,11 +157,11 @@ priv fn find_sub(rows: [SubRow], name: str) -> Option<u64> {
     .None
 }
 
-priv fn update_topics(mut u: App, infos: [arteria.TopicInfo], dt_ms: u64) {
+priv fn update_topics(mut u: App, infos: [arteria.cli.TopicInfo], dt_ms: u64) {
     let next: Vec<TopicRow> = []
     let total: u64 = 0
     for info in infos {
-        if arteria.is_internal_topic(info.name) { continue }
+        if arteria.cli.is_internal_topic(info.name) { continue }
         total += info.published
         let old = find_topic(u.topics.view_of(), info.name)
         let prev: u64 = match old { .Some(i) => u.topics[i].published, .None => info.published }
@@ -186,7 +186,7 @@ priv fn update_topics(mut u: App, infos: [arteria.TopicInfo], dt_ms: u64) {
     u.pub_total = total
 }
 
-priv fn update_subs(mut u: App, infos: [arteria.SubscriptionInfo], dt_ms: u64) {
+priv fn update_subs(mut u: App, infos: [arteria.cli.SubscriptionInfo], dt_ms: u64) {
     let next: Vec<SubRow> = []
     let total: u64 = 0
     for info in infos {
@@ -264,11 +264,11 @@ priv fn clamp_all(mut u: App) {
 /// Pulls every panel from the admin server and advances the one-second rate samples.
 pub fn App.refresh(mut u: App) needs { std.sys.Net } {
     let auth = arteria.cli.AdminAuth { admin: u.admin.clone(), token: u.token.clone() }
-    let fetched: Result<(Vec<arteria.TopicInfo>, Vec<arteria.SubscriptionInfo>, Vec<arteria.ClientInfo>, Vec<arteria.LogEntry>), arteria.cli.CliError> = try {
-        let topics = fetch_json<arteria.TopicInfo>(auth, "/api/topics", "topics")?
-        let subs = fetch_json<arteria.SubscriptionInfo>(auth, "/api/subscriptions", "subscriptions")?
-        let clients = fetch_json<arteria.ClientInfo>(auth, "/api/clients", "clients")?
-        let logs = fetch_json<arteria.LogEntry>(auth, "/api/logs?count=300", "logs")?
+    let fetched: Result<(Vec<arteria.cli.TopicInfo>, Vec<arteria.cli.SubscriptionInfo>, Vec<arteria.cli.ClientInfo>, Vec<arteria.cli.LogEntry>), arteria.cli.CliError> = try {
+        let topics = fetch_json<arteria.cli.TopicInfo>(auth, "/api/topics", "topics")?
+        let subs = fetch_json<arteria.cli.SubscriptionInfo>(auth, "/api/subscriptions", "subscriptions")?
+        let clients = fetch_json<arteria.cli.ClientInfo>(auth, "/api/clients", "clients")?
+        let logs = fetch_json<arteria.cli.LogEntry>(auth, "/api/logs?count=300", "logs")?
         (topics, subs, clients, logs)
     }
     let (topics, subs, clients, logs) = match move fetched {

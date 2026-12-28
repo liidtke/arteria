@@ -1,0 +1,15 @@
+/// The Arteria terminal dashboard (`namespace arteria.dashboard`): `arteria tui` over the
+/// admin HTTP API.
+Package {
+    name: "arteria.dashboard"
+    version: "0.1.0"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "arteria.cli", source: .Path { path: "../ctl" }, caps: [.Net, .Env, .Stdio] },
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
+        Dep { name: "ui.tokens", source: .Blood },
+    ]
+    caps: [.Net, .Env, .Stdio]
+    test_caps: [.Net, .Env, .Stdio]
+}

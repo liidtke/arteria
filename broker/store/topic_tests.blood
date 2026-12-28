@@ -94,11 +94,20 @@ priv fn crash_topics(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, s
                 for t in 0..2 {
                     if std.sim.TapeCtrl.pick(2) == 0 { which.push(t) }
                 }
-                let results = sync_topics(mut topics, which)
+                let points = flush_points_of(mut topics, which)
+                let covered = appended.clone()
+                // An append while the flush runs is not covered by it.
+                if std.sim.TapeCtrl.pick(2) == 0 {
+                    let t = std.sim.TapeCtrl.pick(2)
+                    let at = topics[t].append(0, msg("", appended[t * 2] + appended[t * 2 + 1]))?
+                    appended[t * 2 + at.partition.to_u64()] += 1
+                }
+                assert flush_together(mut topics, points)
                 for k in 0..which.len() {
-                    assert results[k].is_none()
                     for p in 0..2 {
-                        synced[which[k] * 2 + p] = appended[which[k] * 2 + p]
+                        let i = which[k] * 2 + p
+                        synced[i] = std.num.max(synced[i], covered[i])
+                        assert topics[which[k]].synced_next(p.to_u16()) >= covered[i]
                     }
                 }
             },
@@ -131,6 +140,38 @@ priv fn crash_topics(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, s
     crashes
 }
 
+/// Writes what the topics in `which` appended and takes their flush points, as the broker does
+/// when a flush starts.
+priv fn flush_points_of(mut topics: [Topic], which: [u64]) -> Vec<(u64, u16, FlushPoint)> needs { std.sys.Fs } {
+    let out: Vec<(u64, u16, FlushPoint)> = []
+    for t in which {
+        assert topics[t].write_pending().is_empty()
+    }
+    for t in which {
+        for (p, fp) in topics[t].flush_points() {
+            out.push((t, p, fp))
+        }
+    }
+    out
+}
+
+/// Flushes `points` the way the broker's flush thread does: every descriptor at once
+/// (`arteria.fsio.sync_all`), then `flushed_to`. Whether every fsync succeeded.
+priv fn flush_together(mut topics: [Topic], points: [(u64, u16, FlushPoint)]) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let fds: Vec<i32> = [x.2.fd for x in points]
+    let results = arteria.fsio.sync_all(fds)
+    let ok = true
+    for k in 0..points.len() {
+        if results[k].is_some() {
+            ok = false
+            continue
+        }
+        let (t, p, fp) = points[k]
+        topics[t].flushed_to(p, fp)
+    }
+    ok
+}
+
 /// Crashes over seeds `from` to `to`. Each seed's flushes run on VM fibers, which take enough memory that one
 /// test holds only a few seeds.
 priv fn crash_seeds(from: u64, to: u64) -> u64 fails { Error } {
@@ -143,15 +184,30 @@ priv fn crash_seeds(from: u64, to: u64) -> u64 fails { Error } {
     crashes
 }
 
+/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
+priv fn full_topic_matrix() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ARTERIA_TEST_FULL") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}
+
 test "topics flushed together keep every record after a crash" {
-    assert crash_seeds(0, 4)? > 5
+    let full = provide { std.sys.Host } { full_topic_matrix() }
+    if full {
+        assert crash_seeds(0, 4)? > 5
+    } else {
+        assert crash_seeds(0, 1)? > 0
+    }
 }
 
 test "topics flushed together keep every record after a crash, more seeds" {
+    let full = provide { std.sys.Host } { full_topic_matrix() }
+    if !full { return }
     assert crash_seeds(4, 8)? > 5
 }
 
-test "sync_topics flushes on pool threads on the real file system" {
+test "topics flush together on pool threads on the real file system" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let tmp = std.r#test.TempDir.with_prefix("arteria-topics")?
         defer std.r#test.TempDir.close_quiet(move tmp)
@@ -163,9 +219,9 @@ test "sync_topics flushes on pool threads on the real file system" {
             let _ = topics[i % 4].append(0, msg("", i))?
         }
         let which: Vec<u64> = [0, 1, 2, 3]
-        let results = sync_topics(mut topics, which)
-        assert results.len() == 4 && results.filter { r => r.is_some() }.is_empty()
-        assert sync_topics(mut topics, which).filter { r => r.is_some() }.is_empty()
+        let points = flush_points_of(mut topics, which)
+        assert points.len() == 8 && flush_together(mut topics, points)
+        assert flush_points_of(mut topics, which).is_empty()
         for t in move topics {
             t.close()
         }

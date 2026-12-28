@@ -1,13 +1,16 @@
 /// The I/O loop: one thread, non-blocking sockets on one `std.sys.Poll` queue (epoll on Linux,
 /// kqueue on macOS), after `examples/kqueue_server.blood`. All broker state lives on this thread.
-/// Each turn reads what arrived, hands requests to the broker, settles the batch (one fsync,
-/// then confirms and deliveries) and writes the replies. Under `sync = "interval"` the fsync
-/// comes after the replies, once per interval (`Broker.sync_due`).
+/// Each turn reads what arrived, hands requests to the broker, settles the batch and writes the
+/// replies. Topic fsyncs run on the flush thread (`flusher.blood`): under `sync = "group"` a
+/// batch's confirms go out with the first settle after its flush, while the loop goes on
+/// reading; under `"interval"` once per interval, after the confirms.
 namespace arteria
 
-/// The listeners' poll tokens. A connection's token is its descriptor plus one, below `2^31`.
+/// The listeners' poll tokens, and the flush thread's waker. A connection's token is its
+/// descriptor plus one, below `2^31`.
 priv const LISTENER: u64 = 9223372036854775808
 priv const ADMIN_LISTENER: u64 = 9223372036854775807
+priv const FLUSHER: u64 = 9223372036854775806
 
 /// How long one `wait` may block, so timers run at least this often.
 priv const TICK_NS: u64 = 50_000_000
@@ -36,8 +39,10 @@ pub struct Server {
     priv links: Vec<arteria.cluster.Link>,
     /// Link descriptor to node index.
     priv link_fds: Map<i32, u64>,
-    /// The index of the peer token in `cfg.tokens`, for `SELF_CONN`.
-    priv peer_token: u64,
+    /// Every time the broker and router see (`clock.blood`).
+    priv clock: SteadyClock,
+    /// When the disk-free probe last ran, in clock milliseconds (`0`: run on the next settle).
+    priv last_disk_check_ms: u64,
 }
 
 priv struct AdminConn {
@@ -155,14 +160,9 @@ priv fn flush(mut poll: std.sys.Poller, fd: i32, mut s: Session) -> bool needs {
     watch(mut poll, fd, interest)
 }
 
-priv fn now_ms() -> u64 needs { std.sys.Clock } {
-    let ns = std.time.wall_ns()
-    if ns < 0 { 0 } else { ns.to_u64() / 1_000_000 }
-}
-
-priv fn hang_up(mut srv: Server, mut poll: std.sys.Poller, fd: i32, id: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
-    srv.broker.disconnect(id, now_ms())
-    if srv.clustered { srv.router.disconnect(id) }
+priv fn hang_up(mut srv: Server, mut poll: std.sys.Poller, fd: i32, id: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+    srv.broker.disconnect(id, srv.clock.now_ms())
+    if srv.clustered { srv.router.disconnect(mut srv.broker, id) }
     srv.broker.record(LogEvent.info(EVENT_CLIENT_CLOSED, "connection closed", [("arteria.conn.id", "$id")]))
     let _ = srv.fds.remove(id)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
@@ -187,7 +187,7 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) nee
             srv.next_id += 1
             srv.fds.insert(id, fd)
             srv.conns.insert(fd, Session.new(id, std.sys.Clock.now()))
-            srv.broker.client_opened(id, now_ms())
+            srv.broker.client_opened(id, srv.clock.now_ms())
         } else {
             close_fd(fd)
         }
@@ -204,6 +204,24 @@ priv fn phase_name(p: Phase) -> str {
 }
 
 /// Decodes what is in the session's inbox and hands the requests to the broker.
+/// Any peer link's outbox is over its high-water mark: local publishers wait too.
+priv fn links_paused(srv: Server) -> bool {
+    for n in 0..srv.links.len() {
+        if srv.links[n].outbox_paused() { return true }
+    }
+    false
+}
+
+/// Updates a session's outbox high/low state and tells the broker when it changes.
+priv fn note_outbox(mut srv: Server, mut s: Session) {
+    let was = s.outbox_paused();
+    s.check_outbox(srv.cfg);
+    if s.outbox_paused() != was { srv.broker.set_conn_paused(s.id, s.outbox_paused()) }
+    if was && !s.outbox_paused() && s.phase == .Ready && !s.inbox.is_empty() && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
+        srv.backlog = true
+    }
+}
+
 priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.sys.Clock } {
     let was = s.phase
     let requests = s.receive(srv.cfg, std.sys.Clock.now())
@@ -214,10 +232,10 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
     } else if was == .Greeting && s.phase == .Closing {
         srv.broker.record(LogEvent.warn(EVENT_CLIENT_REFUSED, "client refused", [("arteria.conn.id", "${s.id}")]))
     }
-    let at = now_ms()
+    let at = srv.clock.now_ms()
     let routed = srv.clustered && !s.peer
     for f in requests {
-        if routed { srv.router.handle(srv.broker, s.id, s.token, f, at) } else { srv.broker.handle(s.id, s.token, f, at) }
+        if routed { srv.router.handle(mut srv.broker, s.id, s.token, f, at) } else { srv.broker.handle(s.id, s.token, f, at) }
     }
     srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
     if s.phase == .Ready && s.unconfirmed >= s.max_inflight(srv.cfg).to_u64() && !s.inbox.is_empty() { srv.backlog = true }
@@ -229,8 +247,9 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
         hang_up(mut srv, mut poll, fd, s.id)
         return
     }
-    // A session waiting for confirms reads nothing more until they come.
-    if ev.readable && s.phase != .Closing && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
+    // A session waiting for confirms, or with a full outbox or a full peer link, reads nothing
+    // more until the backlog drains (TCP then pushes back on the client).
+    if ev.readable && s.phase != .Closing && !s.outbox_paused() && !links_paused(srv) && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
         match read_some(fd, mut s.inbox) {
             .Moved(_) => take_requests(mut srv, mut s),
             .Blocked => {},
@@ -241,6 +260,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
         }
     }
     if flush(mut poll, fd, mut s) {
+        note_outbox(mut srv, mut s)
         srv.conns.insert(fd, move s)
     } else {
         hang_up(mut srv, mut poll, fd, s.id)
@@ -291,9 +311,9 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
         match parse_request(c.inbox) {
             .None => {},
             .Some(.Ok(req)) => {
-                if srv.clustered { srv.broker.set_cluster(srv.router.info(now_ms())) }
+                if srv.clustered { srv.broker.set_cluster(srv.router.info(srv.clock.now_ms())) }
                 if srv.log_sink is .Some(h) { srv.broker.set_log_export_metrics(h.metrics()) }
-                c.outbox = srv.broker.http(req, srv.conns.len(), now_ms()).render()
+                c.outbox = srv.broker.http(req, srv.conns.len(), srv.clock.now_ms()).render()
                 c.answered = true
             },
             .Some(.Err(why)) => {
@@ -321,10 +341,10 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
 
 /// Queues frames for their sessions; in a cluster, the local broker's frames for `SELF_CONN`
 /// go to the router.
-priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock } {
+priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock, std.sys.Fs } {
     for o in move outs {
         if srv.clustered && o.conn == arteria.cluster.SELF_CONN {
-            if o.frame is .Some(f) { srv.router.on_link(srv.router.me, f, now_ms()) }
+            if o.frame is .Some(f) { srv.router.on_link(mut srv.broker, srv.router.me, f, srv.clock.now_ms()) }
             continue
         }
         let .Some(fd) = srv.fds.lookup(o.conn) else { continue }
@@ -332,8 +352,9 @@ priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock 
         s.unconfirmed -= std.num.min(s.unconfirmed, o.released)
         // Confirms that come later (from other nodes) let a session that stopped at
         // `max_inflight` go on with the frames still in its inbox.
-        if o.released > 0 && !s.inbox.is_empty() && s.phase == .Ready { srv.backlog = true }
+        if o.released > 0 && !s.inbox.is_empty() && s.phase == .Ready && !s.outbox_paused() && !links_paused(srv) && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() { srv.backlog = true }
         if o.frame is .Some(f) { s.send(f) }
+        note_outbox(mut srv, mut s)
         srv.conns.insert(fd, move s)
     }
 }
@@ -341,7 +362,7 @@ priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock 
 priv fn log_events(mut srv: Server, move events: Vec<LogEvent>) needs { std.sys.Stdio, std.sys.Clock } {
     for e in move events {
         if !level_enabled(srv.log.level, e.level) { continue }
-        let at = now_ms()
+        let at = srv.clock.now_ms()
         let line = log_line_with(srv.log, e)
         std.sys.Stdio.eprintln(line)
         if srv.log_sink is .Some(h) { h.record(at, e) }
@@ -353,13 +374,9 @@ priv fn log_events(mut srv: Server, move events: Vec<LogEvent>) needs { std.sys.
 /// Hands the router's frames on: this node's to the broker, the others' to their links.
 /// Returns whether the broker got any, so the batch settles again.
 priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
-    let local = false
-    let at = now_ms()
+    let local = srv.router.take_local()
     for lo in srv.router.take_links() {
-        if lo.node == srv.router.me {
-            srv.broker.handle(arteria.cluster.SELF_CONN, srv.peer_token, lo.frame, at)
-            local = true
-        } else if lo.node < srv.links.len() && srv.links[lo.node].phase == .Up {
+        if lo.node < srv.links.len() && srv.links[lo.node].phase == .Up {
             srv.links[lo.node].send(lo.frame)
         }
     }
@@ -376,14 +393,23 @@ priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { s
 
 /// Settles the batch and writes every reply, delivery and timer frame. In a cluster the router
 /// runs too, and the batch settles again while the router has frames for this node's broker.
-priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
+    let at = srv.clock.now_ms()
+    if srv.cfg.disk_free_limit > 0 && (srv.last_disk_check_ms == 0 || at - std.num.min(at, srv.last_disk_check_ms) >= 1000) {
+        srv.last_disk_check_ms = at
+        if probe_disk_free(srv.cfg.data_dir) is .Some(free) { srv.broker.set_disk_free(free) }
+    }
     if srv.clustered {
         tick_links(mut srv, mut poll)
-        srv.router.tick(srv.broker, now_ms())
+        srv.router.tick(mut srv.broker, srv.clock.now_ms())
         let _ = route_links(mut srv, mut poll)
     }
     for _ in 0..4 {
-        let outs = srv.broker.settle(now_ms())
+        let started = std.sys.Clock.now()
+        let (outs, job) = srv.broker.settle_async(srv.clock.now_ms())
+        let ended = std.sys.Clock.now()
+        srv.broker.observe_settle((ended - std.num.min(ended, started)) / 1000)
+        if job is .Some(j) { hand_off(mut srv, flusher, j) }
         let events = srv.broker.take_events()
         log_events(mut srv, events)
         to_sessions(mut srv, outs)
@@ -401,6 +427,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
         srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
         let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
         if open {
+            note_outbox(mut srv, mut s)
             srv.conns.insert(fd, move s)
         } else {
             hang_up(mut srv, mut poll, fd, s.id)
@@ -413,8 +440,18 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, 
             close_admin(mut poll, fd)
         }
     }
-    // After the replies are out, so an interval fsync does not hold them up.
-    srv.broker.sync_due(now_ms())
+}
+
+/// Gives `job` to the flush thread, or runs it here when the thread has stopped.
+priv fn hand_off(mut srv: Server, flusher: Flusher, move job: FlushJob) needs { std.sys.Fs, std.tasks.Tasks } {
+    if flusher.submit(move job) is .Some(back) { srv.broker.flushed(run_flush(back)) }
+}
+
+/// Applies the flushes the flush thread finished.
+priv fn take_flushes(mut srv: Server, flusher: Flusher) needs { std.sys.Fs } {
+    for d in move flusher.take() {
+        srv.broker.flushed(move d)
+    }
 }
 
 // ---- peer links ----
@@ -424,12 +461,15 @@ priv fn flush_link(mut srv: Server, mut poll: std.sys.Poller, node: u64) -> bool
     let fd = srv.links[node].fd
     if fd < 0 { return true }
     if !write_out(fd, mut srv.links[node].outbox) { return false }
+    let was = srv.links[node].outbox_paused()
+    srv.links[node].check_outbox(srv.cfg)
+    if was && !srv.links[node].outbox_paused() { srv.backlog = true }
     let interest = if srv.links[node].outbox.is_empty() && srv.links[node].phase != .Connecting { std.sys.Interest.of(.Readable) } else { std.sys.Interest.of(.Writable) }
     watch(mut poll, fd, interest)
 }
 
 /// Closes the link to `node`: the router routes around it and the link retries after its backoff.
-priv fn close_link(mut srv: Server, mut poll: std.sys.Poller, node: u64, why: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn close_link(mut srv: Server, mut poll: std.sys.Poller, node: u64, why: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     if node >= srv.links.len() { return }
     let fd = srv.links[node].fd
     let was = srv.links[node].phase
@@ -442,12 +482,12 @@ priv fn close_link(mut srv: Server, mut poll: std.sys.Poller, node: u64, why: st
     if was == .Up {
         srv.broker.record(LogEvent.warn(EVENT_CLUSTER_PEER_LINK_CLOSED, "peer link closed", [("arteria.node.id", srv.cfg.cluster.nodes[node].id.clone()), ("arteria.reason", why.clone())]))
     }
-    srv.router.link_down(srv.broker, node, now_ms())
+    srv.router.link_down(mut srv.broker, node, srv.clock.now_ms())
 }
 
 /// Starts a connection to every node whose link is down and due for another attempt, and runs
 /// the links' timers.
-priv fn tick_links(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn tick_links(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let now = std.sys.Clock.now()
     let beat = srv.cfg.cluster.peer_heartbeat_ms.to_u64()
     let timeout = srv.cfg.cluster.forward_timeout_ms.to_u64()
@@ -482,7 +522,7 @@ priv fn tick_links(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Po
 }
 
 /// Readiness on the link to `node`: finishes a connect, reads frames for the router, writes.
-priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     let fd = srv.links[node].fd
     if ev.error {
         return close_link(mut srv, mut poll, node, "socket error")
@@ -495,14 +535,17 @@ priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: 
         if done.is_err() { return close_link(mut srv, mut poll, node, "connect failed") }
         srv.links[node].connected(srv.cfg.cluster.node, srv.cfg.cluster.secret)
     }
-    if ev.readable {
+    if ev.readable && !srv.links[node].outbox_paused() {
         match read_some(fd, mut srv.links[node].inbox) {
             .Moved(_) => {
                 let input = srv.links[node].receive(srv.cfg.max_frame, std.sys.Clock.now())
-                let at = now_ms()
-                if input.opened { srv.router.link_up(node, srv.broker.declares(), at) }
+                let at = srv.clock.now_ms()
+                if input.opened {
+                    let declares = srv.broker.declares()
+                    srv.router.link_up(mut srv.broker, node, declares, at)
+                }
                 for f in input.frames {
-                    srv.router.on_link(node, f, at)
+                    srv.router.on_link(mut srv.broker, node, f, at)
                 }
                 if input.failure is .Some(why) { return close_link(mut srv, mut poll, node, why) }
             },
@@ -516,11 +559,12 @@ priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: 
 /// Sessions that stopped at `max_inflight` with frames left go on now that confirms are out.
 priv fn drain_backlog(mut srv: Server) needs { std.sys.Fs, std.sys.Clock } {
     if !srv.backlog { return }
+    if links_paused(srv) { return }
     srv.backlog = false
     let fds: Vec<i32> = srv.conns.keys_view().to_vec()
     for fd in fds {
         let .Some(s) = srv.conns.remove(fd) else { continue }
-        if s.phase == .Ready && !s.inbox.is_empty() && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
+        if s.phase == .Ready && !s.inbox.is_empty() && !s.outbox_paused() && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
             take_requests(mut srv, mut s)
         }
         srv.conns.insert(fd, move s)
@@ -528,7 +572,7 @@ priv fn drain_backlog(mut srv: Server) needs { std.sys.Fs, std.sys.Clock } {
 }
 
 /// Serves on raw `listener` until a stop signal or a failed wait. Returns the failure, if any.
-priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, flusher: Flusher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
     if !watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable)) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
     }
@@ -538,13 +582,15 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break .None }
-        let timeout = if srv.backlog { 0 } else { TICK_NS }
+        let timeout = if srv.backlog && !links_paused(srv) { 0 } else { TICK_NS }
         drain_backlog(mut srv)
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout))?
             for ev in ready {
                 if ev.token.raw == LISTENER {
                     accept_all(mut srv, mut poll, listener)
+                } else if ev.token.raw == FLUSHER {
+                    take_flushes(mut srv, flusher)
                 } else if ev.token.raw == ADMIN_LISTENER {
                     if admin is .Some(a) { accept_admin(mut srv, mut poll, a) }
                 } else {
@@ -558,7 +604,7 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
                     }
                 }
             }
-            settle(mut srv, mut poll)
+            settle(mut srv, mut poll, flusher)
             .None
         } catch {
             err => .Some(err),
@@ -568,8 +614,9 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
     }
 }
 
-/// Whether a session still waits for confirms or has bytes to write.
+/// Whether a flush runs, or a session still waits for confirms or has bytes to write.
 priv fn busy(srv: Server) -> bool {
+    if srv.broker.flushing() { return true }
     for fd in srv.conns.keys_view() {
         if srv.conns.get_view(fd) is .Some(s) && (s.unconfirmed > 0 || !s.outbox.is_empty()) { return true }
     }
@@ -578,7 +625,7 @@ priv fn busy(srv: Server) -> bool {
 
 /// Stops taking connections and handing out deliveries, then runs the loop until every
 /// publish is confirmed and every reply written, for at most `SHUTDOWN_NS`.
-priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32, admin: Option<i32>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32, admin: Option<i32>, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
     std.sys.Poll.deregister(mut poll, listener) ?? ()
     if admin is .Some(a) { std.sys.Poll.deregister(mut poll, a) ?? () }
     srv.broker.stop_delivering()
@@ -586,11 +633,13 @@ priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32,
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
         drain_backlog(mut srv)
-        settle(mut srv, mut poll)
+        take_flushes(mut srv, flusher)
+        settle(mut srv, mut poll, flusher)
         if !busy(srv) || std.sys.Clock.now() >= until { break }
         let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(STOP_POLL_NS))
         if waited.is_err() { break }
         for ev in ready {
+            if ev.token.raw == FLUSHER { continue }
             let fd = (ev.token.raw - 1).to_i32()
             if srv.admin.contains(fd) {
                 on_admin(mut srv, mut poll, fd, ev)
@@ -606,7 +655,7 @@ priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32,
 
 /// Tells every client the broker is stopping and closes their sockets and the peer links,
 /// after up to a second for the `CLOSE` frames to go out.
-priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     for n in 0..srv.links.len() {
         if srv.links[n].fd >= 0 {
             let fd = srv.links[n].fd
@@ -633,6 +682,7 @@ priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
         let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(STOP_POLL_NS))
         if waited.is_err() { break }
         for ev in ready {
+            if ev.token.raw == FLUSHER { continue }
             let fd = (ev.token.raw - 1).to_i32()
             let .Some(s) = srv.conns.remove(fd) else { continue }
             if !ev.error && flush(mut poll, fd, mut s) && !s.outbox.is_empty() {
@@ -664,11 +714,7 @@ priv fn listen_raw(addr: str, port: u16) -> i32 needs { std.sys.Net } fails { st
 
 /// Runs the poll loop and tears everything down, with an optional OTLP log sink already wired
 /// to a worker.
-priv fn run_server_loop(cfg: Config, log: LogSettings, move broker: Broker, raw: i32, admin: Option<i32>, mut poll: std.sys.Poller, move w: std.sys.SignalWatcher, move export_sink: Option<LogExportSink>) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
-    let peer_token = loop (i: u64 = 0) {
-        if i >= cfg.tokens.len() || cfg.tokens[i].peer { break i }
-        continue(i + 1)
-    }
+priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move broker: Broker, raw: i32, admin: Option<i32>, mut poll: std.sys.Poller, move w: std.sys.SignalWatcher, move export_sink: Option<LogExportSink>) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
     let srv = Server {
         cfg: cfg.clone(),
         log: log.clone(),
@@ -680,15 +726,33 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, move broker: Broker, raw:
         backlog: false,
         admin: Map.new(),
         clustered: cfg.clustered(),
-        router: arteria.cluster.Router.new(cfg, now_ms()),
+        router: arteria.cluster.Router.new(cfg, clock.now_ms()),
         links: [arteria.cluster.Link.new(n) for n in 0..cfg.cluster.nodes.len()],
         link_fds: Map.new(),
-        peer_token,
+        clock,
+        last_disk_check_ms: 0,
     }
     let listening = LogEvent.info(EVENT_SERVE_LISTENING, "listening", [("arteria.addr", "${cfg.addr}:${cfg.port}"), ("arteria.admin.addr", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("arteria.data_dir", cfg.data_dir.clone())])
     log_events(mut srv, [listening])
-    let stopped = run(mut srv, raw, admin, mut poll, w)
-    drain_and_stop(mut srv, mut poll, raw, admin)
+    let waker: Result<std.sys.Waker, std.sys.IoError> = try poll.waker(std.sys.Token { raw: FLUSHER })
+    let stopped: Option<std.sys.IoError> = match move waker {
+        .Err(e) => .Some(e),
+        .Ok(wk) => {
+            let flusher = Flusher.new(move wk)
+            let result = scope {
+                let worker = fork { flush_worker(flusher) }
+                let r = run(mut srv, raw, admin, mut poll, w, flusher)
+                drain_and_stop(mut srv, mut poll, raw, admin, flusher)
+                // The thread finishes its last flush before the files close.
+                flusher.stop()
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
+                take_flushes(mut srv, flusher)
+                r
+            }
+            flusher.release()
+            result
+        },
+    }
     close_all(mut srv, mut poll)
     let synced: Result<(), AdminError> = try srv.broker.sync_all()
     if synced is .Err(e) { log_events(mut srv, [LogEvent.error(EVENT_STORAGE_FINAL_SYNC_FAILED, "final sync failed", [("error.message", e.text.clone())])]) }
@@ -718,12 +782,13 @@ priv fn serve_err(text: str) -> ServeError {
 
 /// Opens the broker on `cfg.data_dir`, listens on `cfg.addr:cfg.port` and serves until SIGTERM
 /// or SIGINT, then settles, syncs and closes everything.
-pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks } fails { ServeError } {
+pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } fails { ServeError } {
     if !log.otlp_endpoint.is_empty() && parse_otlp_endpoint(log.otlp_endpoint) is .None {
         fail serve_err("invalid OTLP endpoint: use http://HOST[:PORT] with an IP or localhost")
     }
     let key = try { std.crypto.SipKey.random()? } catch { _ => fail serve_err("no random source for the dedup key") }
-    let broker = try { Broker.open(cfg, key)? } catch { e => fail serve_err(e.text) }
+    let clock = SteadyClock.start()
+    let broker = try { Broker.open(cfg, key, clock.now_ms())? } catch { e => fail serve_err(e.text) }
     let listened: Result<i32, std.sys.IoError> = try listen_raw(cfg.addr, cfg.port)
     let raw = match listened {
         .Ok(r) => r,
@@ -749,7 +814,7 @@ pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, s
         (.Ok(q), .Ok(w)) => {
             let poll = q
             let stopped: Option<std.sys.IoError> = if log.otlp_endpoint.is_empty() {
-                run_server_loop(cfg, log, move broker, raw, admin, mut poll, move w, .None)
+                run_server_loop(cfg, log, clock, move broker, raw, admin, mut poll, move w, .None)
             } else {
                 scope {
                     let export_queue = LogExportQueue.new(log.otlp_queue)
@@ -762,7 +827,7 @@ pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, s
                         let _ = std.tasks.Task.join<(), std.tasks.NoError>(move export_worker)
                         export_queue.close()
                     }
-                    run_server_loop(cfg, log, move broker, raw, admin, mut poll, move w, move .Some(export_sink))
+                    run_server_loop(cfg, log, clock, move broker, raw, admin, mut poll, move w, move .Some(export_sink))
                 }
             }
             if stopped is .Some(e) { fail serve_err("poll failed: ${std.text.show(e.kind)}") }

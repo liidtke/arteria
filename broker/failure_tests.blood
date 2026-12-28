@@ -9,6 +9,18 @@ namespace arteria
 priv const FAULT_OPS: u64 = 120
 priv const PUBLISH_FAULT_OPS: u64 = 160
 priv const REDRIVE_FAULT_OPS: u64 = 200
+/// Smaller sweeps in the default run; the full sweeps run with `ARTERIA_TEST_FULL=1`.
+priv const FAULT_OPS_FAST: u64 = 40
+priv const PUBLISH_FAULT_OPS_FAST: u64 = 100
+priv const REDRIVE_FAULT_OPS_FAST: u64 = 60
+
+/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
+priv fn full_failure_matrix() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ARTERIA_TEST_FULL") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}
 
 priv fn no_faults() needs { std.sim.Disk } {
     std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
@@ -56,11 +68,11 @@ priv fn fsync_run(k: u64) -> FsyncRun needs { std.sim.TapeCtrl, std.sim.Disk, st
     let both: Vec<str> = ["T", "U"]
     req(mut b, 1, 0, 5, .DeclareSubscription { name: "works-all", topics: both, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
     req(mut b, 2, 0, 6, .Subscribe { subscription: "works-all", credit: 100 }, 0)
-    let _ = b.settle(0)
+    let _ = settle_now(mut b, 0)
     let ms: Vec<arteria.wire.Message> = [msg(if n < 4 { "T" } else { "U" }, n) for n in 0..8]
     fail_op(k)
     req(mut b, 1, 0, 7, .Publish(ms), 100)
-    let outs = b.settle(100)
+    let outs = settle_now(mut b, 100)
     no_faults()
     let first = outcomes_of(to(outs, 1), 7)
     assert first.len() == 8
@@ -75,7 +87,7 @@ priv fn fsync_run(k: u64) -> FsyncRun needs { std.sim.TapeCtrl, std.sim.Disk, st
     // A resend stores what was refused; deduplication forgot it.
     let again: Vec<arteria.wire.Message> = [msg(if n < 4 { "T" } else { "U" }, n) for n in refused]
     req(mut b, 1, 0, 8, .Publish(again), 200)
-    let second = outcomes_of(to(b.settle(200), 1), 8)
+    let second = outcomes_of(to(settle_now(mut b, 200), 1), 8)
     assert second.len() == refused.len() && second.filter { o => o.code != 0 }.is_empty()
     std.sim.Env.disk_crash()
     let back = open_broker()?
@@ -94,7 +106,9 @@ priv fn fsync_run(k: u64) -> FsyncRun needs { std.sim.TapeCtrl, std.sim.Disk, st
 test "a failed group fsync refuses only its topic's messages, hides them and forgets their ids" {
     let refusing: u64 = 0
     let mixed: u64 = 0
-    for k in 1..PUBLISH_FAULT_OPS {
+    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let ops: u64 = if full { PUBLISH_FAULT_OPS } else { PUBLISH_FAULT_OPS_FAST }
+    for k in 1..ops {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
             std.sim.TapeCtrl.seed(k)
             let r = fsync_run(k)?
@@ -114,13 +128,13 @@ priv fn declare_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.
     setup(mut b)
     fail_op(k)
     req(mut b, 1, 0, 4, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
-    let first = to(b.settle(0), 1)
+    let first = to(settle_now(mut b, 0), 1)
     no_faults()
     let refused = !is_ok(first[0], 4)
     // A refused declare left nothing behind that a retry would take for done.
     if refused { assert b.partitions_of("V").is_none() }
     req(mut b, 1, 0, 5, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
-    assert is_ok(to(b.settle(0), 1)[0], 5)
+    assert is_ok(to(settle_now(mut b, 0), 1)[0], 5)
     b.close()
     let again = open_broker()?
     assert again.partitions_of("V") == .Some(2)
@@ -130,7 +144,9 @@ priv fn declare_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.
 
 test "a declare whose topology.json cannot be written is undone, so a retry saves it" {
     let refused: u64 = 0
-    for k in 1..FAULT_OPS {
+    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let ops: u64 = if full { FAULT_OPS } else { FAULT_OPS_FAST }
+    for k in 1..ops {
         provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
             if declare_run(k)? { refused += 1 }
         }
@@ -145,17 +161,17 @@ priv fn journal_run(k: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.s
     let b = open_broker()?
     setup(mut b)
     req(mut b, 1, 0, 7, .Publish([msg("T", 1), msg("T", 2), msg("T", 3)]), 0)
-    let _ = b.settle(0)
+    let _ = settle_now(mut b, 0)
     req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 10 }, 0)
-    let ds = deliveries(to(b.settle(0), 2))
+    let ds = deliveries(to(settle_now(mut b, 0), 2))
     assert ds.len() == 3
     fail_op(k)
     req(mut b, 2, 0, 9, .Ack([ds[0].tag, ds[1].tag]), 10)
-    let _ = b.settle(10)
+    let _ = settle_now(mut b, 10)
     no_faults()
     // Past the 200 ms journal sync, twice: the first may only retry the failed write.
-    let _ = b.settle(300)
-    let _ = b.settle(600)
+    let _ = settle_now(mut b, 300)
+    let _ = settle_now(mut b, 600)
     std.sim.Env.disk_crash()
     let back = open_broker()?
     let lag = back.lag("works-b")
@@ -164,7 +180,9 @@ priv fn journal_run(k: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.s
 }
 
 test "a failed journal write keeps its changes for the next one" {
-    for k in 1..FAULT_OPS {
+    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let ops: u64 = if full { FAULT_OPS } else { FAULT_OPS_FAST }
+    for k in 1..ops {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
             std.sim.TapeCtrl.seed(k)
             assert journal_run(k)? == 1
@@ -179,27 +197,27 @@ test "a topic named twice in a subscription is read once" {
         let twice: Vec<str> = ["T", "T"]
         req(mut b, 1, 0, 4, .DeclareSubscription { name: "works-twice", topics: twice, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
         req(mut b, 1, 0, 5, .Publish([msg("T", 1), msg("T", 2)]), 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         req(mut b, 2, 0, 6, .Subscribe { subscription: "works-twice", credit: 10 }, 0)
-        let ds = deliveries(to(b.settle(0), 2))
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
         assert ds.len() == 2 && b.lag("works-twice") == 2
         let once: Vec<str> = ["T"]
         req(mut b, 1, 0, 7, .DeclareSubscription { name: "works-twice", topics: once, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
-        assert is_ok(to(b.settle(0), 1)[0], 7)
+        assert is_ok(to(settle_now(mut b, 0), 1)[0], 7)
         b.close()
     }
 }
 
 test "credit counts as at most max_credit" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
-        let b = Broker.open(Config { max_credit: 3, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]))?
+        let b = Broker.open(Config { max_credit: 3, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
         setup(mut b)
         req(mut b, 1, 0, 7, .Publish([msg("T", n) for n in 0..10]), 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 1_000_000 }, 0)
-        assert deliveries(to(b.settle(0), 2)).len() == 3
+        assert deliveries(to(settle_now(mut b, 0), 2)).len() == 3
         req(mut b, 2, 0, 9, .Credit { subscription: "works-b", credit: 50 }, 0)
-        assert deliveries(to(b.settle(0), 2)).is_empty()
+        assert deliveries(to(settle_now(mut b, 0), 2)).is_empty()
         b.close()
     }
 }
@@ -210,16 +228,16 @@ priv fn redrive_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.
     let b = open_broker()?
     setup(mut b)
     req(mut b, 1, 0, 7, .Publish([msg("T", n) for n in 0..5]), 0)
-    let _ = b.settle(0)
+    let _ = settle_now(mut b, 0)
     req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 10 }, 0)
-    let ds = deliveries(to(b.settle(0), 2))
+    let ds = deliveries(to(settle_now(mut b, 0), 2))
     assert ds.len() == 5
     for d in ds {
         req(mut b, 2, 0, 9, .Nack { tag: d.tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
     }
-    let _ = b.settle(0)
+    let _ = settle_now(mut b, 0)
     req(mut b, 2, 0, 10, .Unsubscribe("works-b"), 0)
-    let _ = b.settle(0)
+    let _ = settle_now(mut b, 0)
     fail_op(k)
     let first: Result<u64, AdminError> = try b.redrive("works-b", .None, 0)
     no_faults()
@@ -241,7 +259,9 @@ priv fn redrive_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.
 
 test "a redrive that fails partway can run again without copying a dead letter twice" {
     let failed: u64 = 0
-    for k in 1..REDRIVE_FAULT_OPS {
+    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let ops: u64 = if full { REDRIVE_FAULT_OPS } else { REDRIVE_FAULT_OPS_FAST }
+    for k in 1..ops {
         provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
             if redrive_run(k)? { failed += 1 }
         }

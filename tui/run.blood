@@ -131,8 +131,9 @@ priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Stdio
     terminal.Host.close(move host).to_u8()
 }
 
-/// `arteria tui` entry point: parses the admin address and token, then runs the dashboard.
-pub fn tui(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+/// Runs `arteria tui` with the arguments after `tui`, with the terminal host provided by the
+/// binary's `main`, and returns the exit status.
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let parsed: Result<TuiArgs, TuiError> = try { parse_tui_args(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))? }
     match parsed {
         .Ok(a) => run_tui(a.admin, a.token),

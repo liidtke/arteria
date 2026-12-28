@@ -1,0 +1,258 @@
+namespace arteria
+
+// ---- dead letter floor ----
+
+priv fn dlq_floor_path(dir: str) -> str {
+    std.path.join(dir, "dlq.floor")
+}
+
+/// The persisted dead letter floor of the subscription in `dir`, `0` when there is none.
+priv fn read_dlq_floor(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = dlq_floor_path(dir)
+    if !std.sys.Fs.exists(path)? { return 0 }
+    let text = std.sys.Fs.read_text(path)?
+    std.num.parse_u64(text.trim()) ?? fail std.Malformed { at: 0 }
+}
+
+/// Writes the dead letter floor durably: a temporary file, synced, renamed.
+priv fn write_dlq_floor(dir: str, floor: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp = std.path.join(dir, "dlq.floor.tmp")
+    let fd = arteria.fsio.open(tmp, .ReadWriteCreateTrunc)?
+    let wrote: Result<(), std.sys.IoError> = try {
+        arteria.fsio.write_all_at(fd, 0, std.bytes.of_str("$floor\n"))?
+        arteria.fsio.sync(fd)?
+    }
+    arteria.fsio.close(fd)
+    if wrote is .Err(e) { fail e }
+    std.sys.Fs.rename(tmp, dlq_floor_path(dir))?
+    arteria.fsio.sync_dir(dir)?
+}
+
+priv fn sub_dir(cfg: Config, name: str) -> str {
+    std.path.join(std.path.join(cfg.data_dir, "subs"), name)
+}
+
+// ---- opening ----
+
+priv fn store_options(cfg: Config, spec: TopicSpec) -> arteria.store.Options {
+    arteria.store.Options { segment_bytes: cfg.segment_bytes, max_bytes: spec.max_bytes, tail_bytes: cfg.tail_cache_bytes }
+}
+
+priv fn resolve_topic(cfg: Config, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64) -> TopicSpec {
+    TopicSpec {
+        name: name.clone(),
+        partitions: if partitions == 0 { cfg.partitions } else { partitions },
+        max_bytes: if max_bytes == 0 { cfg.max_bytes } else { max_bytes },
+        max_age_ms: if max_age_ms == 0 { cfg.max_age_ms } else { max_age_ms },
+    }
+}
+
+/// Whether a declare asking for `want` (`0` fields: anything) agrees with `have`.
+priv fn topic_agrees(have: TopicSpec, partitions: u16, max_bytes: u64, max_age_ms: u64) -> bool {
+    (partitions == 0 || partitions == have.partitions) && (max_bytes == 0 || max_bytes == have.max_bytes) && (max_age_ms == 0 || max_age_ms == have.max_age_ms)
+}
+
+priv fn open_topic(mut b: Broker, spec: TopicSpec) needs { std.sys.Fs } fails { arteria.store.Error } {
+    let t = arteria.store.Topic.open(b.cfg.data_dir, spec.name, spec.partitions, store_options(b.cfg, spec))?
+    if b.cfg.clustered() { t.place_by_id() }
+    b.topic_index.insert(spec.name.clone(), b.topics.len())
+    b.topics.push(move t)
+    b.topic_specs.push(spec.clone())
+    b.published.push(0)
+    b.expired.push(0)
+}
+
+/// The topic `name`, opening a broker topic (`$dlq.x`, `$redrive.x`) with one partition.
+priv fn ensure_internal_topic(mut b: Broker, name: str) -> u64 needs { std.sys.Fs } fails { arteria.store.Error } {
+    if b.topic_index.lookup(name) is .Some(i) { return i }
+    open_topic(mut b, TopicSpec { name: name.clone(), partitions: 1, max_bytes: b.cfg.max_bytes, max_age_ms: b.cfg.max_age_ms })?
+    b.topics.len() - 1
+}
+
+priv fn open_sub(mut b: Broker, spec: SubSpec) needs { std.sys.Fs } fails { OpenError } {
+    let _ = try { ensure_internal_topic(mut b, redrive_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
+    let _ = try { ensure_internal_topic(mut b, dlq_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
+    let streams: Vec<(str, u16)> = []
+    let stream_topics: Vec<u64> = []
+    let names: Vec<str> = spec.topics.clone()
+    names.push(redrive_name(spec.name))
+    for name in names {
+        let .Some(ti) = b.topic_index.lookup(name) else { fail open_err("subscription ${spec.name}: no topic $name") }
+        for p in 0..b.topics[ti].partitions() {
+            streams.push((name.clone(), p))
+            stream_topics.push(ti)
+        }
+    }
+    let sub = arteria.subs.Sub.new(spec.name, spec.mode_of(), spec.policy(), streams)
+    let dir = sub_dir(b.cfg, spec.name)
+    let opened = try { arteria.subs.State.open(dir)? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
+    let arteria.subs.Opened { state, streams: saved } = move opened
+    let named: Vec<(str, u16)> = []
+    for i in 0..sub.stream_count() {
+        named.push((sub.topic(i), sub.partition(i)))
+    }
+    state.set_streams(named)
+    for i in 0..sub.stream_count() {
+        let ti = b.topic_index.lookup(sub.topic(i)) ?? 0
+        let p = sub.partition(i)
+        sub.set_end(i, b.topics[ti].next_offset(p))
+    }
+    arteria.subs.restore_into(mut sub, saved)
+    for i in 0..sub.stream_count() {
+        let ti = b.topic_index.lookup(sub.topic(i)) ?? 0
+        sub.set_start(i, b.topics[ti].start(sub.partition(i)))
+    }
+    let floor = try { read_dlq_floor(dir)? } catch {
+        std.sys.IoError { kind, path } => fail open_err("subscription ${spec.name}: cannot read $path: ${std.text.show(kind)}"),
+        std.Malformed { .. } => fail open_err("subscription ${spec.name}: dlq.floor is damaged"),
+    }
+    b.sub_index.insert(spec.name.clone(), b.subs.len())
+    b.subs.push(SubEntry { spec: spec.clone(), sub, state, stream_topics, dlq_floor: floor })
+}
+
+/// Merges the config file's topics and subscriptions into the stored topology; a definition
+/// that differs from what clients declared earlier is refused.
+priv fn merge_config(cfg: Config, mut t: Topology) fails { OpenError } {
+    for c in cfg.topics {
+        let want = resolve_topic(cfg, c.name, c.partitions, c.max_bytes, c.max_age_ms)
+        let found = t.topics.filter { s => s.name == c.name }
+        if found.is_empty() {
+            t.topics.push(want)
+        } else if !topic_agrees(found[0], c.partitions, c.max_bytes, c.max_age_ms) {
+            fail open_err("topic ${c.name} in the config differs from the stored one")
+        }
+    }
+    for c in cfg.subscriptions {
+        let want = SubSpec.of(c.name, c.topics, c.mode, c.retry)
+        let found = t.subscriptions.filter { s => s.name == c.name }
+        if found.is_empty() {
+            t.subscriptions.push(want)
+        } else if found[0] != want {
+            fail open_err("subscription ${c.name} in the config differs from the stored one")
+        }
+    }
+}
+
+/// One message id found by `recall_ids`.
+@derive(Copy)
+priv struct Recalled {
+    at_ms: u64,
+    topic: u64,
+    partition: u16,
+    offset: u64,
+    id: arteria.wire.Id,
+}
+
+priv fn recalled_order(a: Recalled, x: Recalled) -> Ordering {
+    if a.at_ms != x.at_ms { return a.at_ms.cmp(x.at_ms) }
+    if a.topic != x.topic { return a.topic.cmp(x.topic) }
+    if a.partition != x.partition { return a.partition.cmp(x.partition) }
+    a.offset.cmp(x.offset)
+}
+
+/// Rebuilds the deduplication window from the logs: the ids of the newest `dedup_max` records
+/// of client topics stored within `dedup_window_ms` of `now_ms`, so a resend after a restart,
+/// such as an outbox replay once the broker is back, gets its first `CONFIRM` again (Kafka
+/// restores its idempotent-producer state at startup the same way). It reads at most
+/// `dedup_max` records per partition, ids only.
+priv fn recall_ids(mut b: Broker, now_ms: u64) needs { std.sys.Fs } fails { OpenError } {
+    if b.cfg.dedup_window_ms == 0 || b.cfg.dedup_max == 0 { return }
+    let cutoff = now_ms - std.num.min(now_ms, b.cfg.dedup_window_ms)
+    let seen: Vec<Recalled> = []
+    for ti in 0..b.topics.len() {
+        if is_internal_topic(b.topic_specs[ti].name) { continue }
+        for p in 0..b.topics[ti].partitions() {
+            let got = try { b.topics[ti].recent_ids(p, cutoff, b.cfg.dedup_max)? } catch { e => fail open_err("topic ${b.topic_specs[ti].name}: ${std.text.show(e)}") }
+            for r in got {
+                seen.push(Recalled { at_ms: r.timestamp_ms, topic: ti, partition: p, offset: r.offset, id: r.id })
+            }
+        }
+    }
+    seen.sort_by { a, x => recalled_order(a, x) }
+    let skip = seen.len() - std.num.min(seen.len(), b.cfg.dedup_max)
+    for k in skip..seen.len() {
+        let r = seen[k]
+        let key = dedup_key(b.topic_specs[r.topic].name, r.id)
+        b.dedup.insert(key.clone(), Remembered { outcome: arteria.wire.Outcome { partition: r.partition, offset: r.offset }, at_ms: r.at_ms })
+        b.dedup_order.push(DedupSlot { key, at_ms: r.at_ms })
+    }
+}
+
+/// Opens every stored and configured topic and subscription under `cfg.data_dir`. `key` seeds
+/// the deduplication map's hash; the window is rebuilt from the logs as of `now_ms`
+/// (`recall_ids`).
+pub fn Broker.open(cfg: Config, key: std.crypto.SipKey, now_ms: u64) -> Broker needs { std.sys.Fs } fails { OpenError } {
+    try { std.sys.Fs.make_dir_all(cfg.data_dir)? } catch { e => fail open_err("cannot create ${cfg.data_dir}: ${std.text.show(e.kind)}") }
+    let topology = try { Topology.load(cfg.data_dir)? } catch {
+        std.sys.IoError { kind, path } => fail open_err("cannot read $path: ${std.text.show(kind)}"),
+        std.Malformed { .. } => fail open_err("topology.json is damaged or from another version"),
+    }
+    merge_config(cfg, mut topology)?
+    let b = Broker {
+        cfg: cfg.clone(),
+        topology: Topology {},
+        topics: [],
+        topic_specs: [],
+        topic_index: Map.new(),
+        subs: [],
+        sub_index: Map.new(),
+        dedup: std.SecureMap.with_key<str, Remembered>(key),
+        dedup_order: [],
+        dedup_head: 0,
+        next_tag: 1,
+        pending: [],
+        dirty: [],
+        out: [],
+        last_state_sync_ms: 0,
+        last_log_sync_ms: 0,
+        last_retention_ms: 0,
+        events: [],
+        published: [],
+        expired: [],
+        clients: Map.new(),
+        logs: [],
+        log_seq: 0,
+        log_bytes: 0,
+        log_emitted_debug: 0,
+        log_emitted_info: 0,
+        log_emitted_warn: 0,
+        log_emitted_error: 0,
+        log_export_metrics: LogExportMetrics {},
+        blocked: [],
+        paused_conns: Set.new<u64>(),
+        disk_free_bytes: std.u64.MAX,
+        cluster: ClusterInfo {},
+        draining: false,
+        flushing: .None,
+        next_flush: 1,
+        fsync_micros: Histogram {},
+        settle_micros: Histogram {},
+    }
+    for spec in topology.topics {
+        try { open_topic(mut b, spec.clone())? } catch { e => fail open_err("topic ${spec.name}: ${std.text.show(e)}") }
+    }
+    for spec in topology.subscriptions {
+        open_sub(mut b, spec.clone())?
+    }
+    recall_ids(mut b, now_ms)?
+    b.topology = topology
+    try { b.topology.save(cfg.data_dir)? } catch { e => fail open_err("cannot write topology.json: ${std.text.show(e.kind)}") }
+    b
+}
+
+/// Syncs and closes every file.
+pub fn Broker.close(move b: Broker) needs { std.sys.Fs } {
+    let Broker { topics, subs, .. } = move b
+    for t in move topics {
+        let tt = t
+        tt.sync() ?? ()
+        tt.close()
+    }
+    for e in move subs {
+        let SubEntry { state, .. } = move e
+        let st = state
+        st.sync() ?? ()
+        st.close()
+    }
+}
+

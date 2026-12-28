@@ -86,6 +86,7 @@ let private writeArteriaConfig (s: Settings) (dataDir: string) (port: int) (sync
     path,
     $"""# Written by bench/. Defaults for everything else (max_inflight = 256 and so on).
 listen = "127.0.0.1:{port}"
+admin_listen = ""
 data_dir = "{dataDir}"
 sync = "{sync}"
 

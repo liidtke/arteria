@@ -19,6 +19,7 @@ pub const EVENT_ADMIN_REFUSED: str = "arteria.admin.refused"
 pub const EVENT_SERVE_LISTENING: str = "arteria.serve.listening"
 pub const EVENT_SERVE_STOPPED: str = "arteria.serve.stopped"
 pub const EVENT_STORAGE_FSYNC_FAILED: str = "arteria.storage.fsync_failed"
+pub const EVENT_STORAGE_WRITE_FAILED: str = "arteria.storage.write_failed"
 pub const EVENT_STORAGE_ROLLBACK_FAILED: str = "arteria.storage.rollback_failed"
 pub const EVENT_STORAGE_STATE_WRITE_FAILED: str = "arteria.storage.state_write_failed"
 pub const EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED: str = "arteria.storage.dead_letter_write_failed"
@@ -34,7 +35,7 @@ pub const EVENT_CLUSTER_PEER_TIMEOUT: str = "arteria.cluster.peer_timeout"
 pub const EVENT_CLUSTER_TOPOLOGY_MERGE_REFUSED: str = "arteria.cluster.topology_merge_refused"
 
 /// The complete event catalog; tests check it has no duplicates.
-pub const LOG_EVENTS: [str; 28] = [
+pub const LOG_EVENTS: [str; 29] = [
     EVENT_CLIENT_CONNECTED,
     EVENT_CLIENT_CLOSED,
     EVENT_CLIENT_REFUSED,
@@ -50,6 +51,7 @@ pub const LOG_EVENTS: [str; 28] = [
     EVENT_SERVE_LISTENING,
     EVENT_SERVE_STOPPED,
     EVENT_STORAGE_FSYNC_FAILED,
+    EVENT_STORAGE_WRITE_FAILED,
     EVENT_STORAGE_ROLLBACK_FAILED,
     EVENT_STORAGE_STATE_WRITE_FAILED,
     EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED,

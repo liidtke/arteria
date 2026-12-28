@@ -524,7 +524,7 @@ priv fn paint_clients(mut g: terminal.Grid, u: App, p: Palette) {
     }
 }
 
-priv fn compact_log(e: arteria.LogEntry) -> str {
+priv fn compact_log(e: arteria.cli.LogEntry) -> str {
     let line = e.line
     if line.starts_with("ts=") {
         // "ts=2026-12-25T12:34:56Z level=..." -> "12:34:56 level=..."

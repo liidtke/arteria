@@ -27,6 +27,8 @@ test "topics, subscriptions and limits are read" {
         sync = "off"
         [limits]
         max_inflight = 10
+        max_outbox_bytes = 4096
+        disk_free_limit = 0
         [defaults]
         partitions = 4
         [[topic]]
@@ -43,6 +45,7 @@ test "topics, subscriptions and limits are read" {
     assert cfg.addr == "0.0.0.0" && cfg.port == 6000
     assert cfg.sync == .Off
     assert cfg.max_inflight == 10 && cfg.partitions == 4
+    assert cfg.max_outbox_bytes == 4096 && cfg.disk_free_limit == 0
     assert cfg.topics == [TopicConfig { name: "A", partitions: 2 }]
     assert cfg.subscriptions[0].mode == .Ordered
     assert cfg.subscriptions[0].retry.max_attempts == 3
@@ -64,6 +67,8 @@ test "bad values are refused with the key named" {
     assert refusal("sync_interval_ms = 0").contains("sync_interval_ms")
     assert refusal("[limits]\nmax_inflight = 0").contains("max_inflight")
     assert refusal("[limits]\nmax_inflight = \"x\"").contains("max_inflight")
+    assert refusal("[limits]\nmax_outbox_bytes = \"x\"").contains("max_outbox_bytes")
+    assert refusal("[limits]\ndisk_free_limit = \"x\"").contains("disk_free_limit")
     assert refusal("[[token]]\nname = \"a\"\nsha256 = \"abc\"").contains("sha256")
     assert refusal("[[topic]]\nname = \"..\"").contains("name")
     assert refusal("[[subscription]]\nname = \"s\"").contains("topics")

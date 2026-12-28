@@ -7,8 +7,8 @@
 #
 # The runtime config is deploy/container.toml (no tokens baked in). Override it with a file
 # mounted at /etc/arteria/arteria.toml or with ARTERIA_* environment variables; see README.md.
-ARG BLOOD_VERSION=0.0.23
-ARG VERSION=0.1.0
+ARG BLOOD_VERSION=0.0.25
+ARG VERSION=0.0.2
 
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build
 ARG BLOOD_VERSION
@@ -22,10 +22,14 @@ WORKDIR /src
 COPY workspace.blood package.lock ./
 COPY wire/package.blood wire/package.blood
 COPY broker/package.blood broker/package.blood
+COPY ctl/package.blood ctl/package.blood
+COPY tui/package.blood tui/package.blood
 COPY client/blood/package.blood client/blood/package.blood
 RUN blood pkg fetch
 COPY wire ./wire
 COPY broker ./broker
+COPY ctl ./ctl
+COPY tui ./tui
 COPY client/blood ./client/blood
 RUN blood build arteria.main -o /out/arteria
 

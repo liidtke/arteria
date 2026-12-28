@@ -158,6 +158,57 @@ test "ordered partitions spread over consumers and move only between deliveries"
     assert moved.len() == 1 && moved[0].stream == 1 && moved[0].consumer == 2
 }
 
+/// The consumer each stream's delivery went to, by stream index; `0` for none.
+priv fn owners(got: [Assign], streams: u64) -> Vec<u64> {
+    let out: Vec<u64> = [0 for _ in 0..streams]
+    for a in got {
+        out[a.stream] = a.consumer
+    }
+    out
+}
+
+priv fn ack_all(mut sub: Sub, got: [Assign]) -> bool {
+    for a in got {
+        if !sub.ack(a.tag, a.consumer) { return false }
+    }
+    true
+}
+
+test "ordered partitions stay with their owners when a consumer leaves or joins" {
+    let streams: Vec<(str, u16)> = [("T", 0), ("T", 1), ("T", 2), ("T", 3), ("T", 4), ("T", 5)]
+    let sub = Sub.new("app", .Ordered, Policy {}, streams)
+    for i in 0..6 {
+        sub.set_end(i, 10)
+    }
+    let tag: u64 = 1
+    sub.attach(1, 10)
+    sub.attach(2, 10)
+    sub.attach(3, 10)
+    let first = sub.pump(0, mut tag)
+    // Consumers that attach together get the round-robin split.
+    assert owners(first, 6) == [1, 2, 3, 1, 2, 3]
+    assert ack_all(mut sub, first)
+    sub.detach(2, 0)
+    let after_leave = sub.pump(0, mut tag)
+    // Only consumer 2's partitions move; a plain `i % 2` would have moved 2 and 3 as well.
+    assert owners(after_leave, 6) == [1, 3, 3, 1, 1, 3]
+    assert audit(sub) == ""
+    assert ack_all(mut sub, after_leave)
+    sub.attach(4, 10)
+    let after_join = sub.pump(0, mut tag)
+    let moved = loop (i: u64 = 0, acc: u64 = 0) {
+        if i == 6 { break acc }
+        continue(i + 1, if owners(after_join, 6)[i] != owners(after_leave, 6)[i] { acc + 1 } else { acc })
+    }
+    // Two consumers with three each, then three with two each: one partition moves from each.
+    assert moved == 2
+    let joined: Vec<u64> = [1, 3, 4]
+    for c in joined {
+        assert owners(after_join, 6).filter({ o => o == c }).len() == 2
+    }
+    assert audit(sub) == ""
+}
+
 test "retention counts deleted offsets as done" {
     let sub = shared(10)
     sub.set_start(0, 4)
@@ -173,7 +224,7 @@ test "a restored subscription retries what failed, skips what is done and re-sen
         FailState { offset: 3, attempts: 1, due_ms: 50, dead: false },
         FailState { offset: 4, attempts: 1, due_ms: 0, dead: true },
     ]
-    let done: Vec<u64> = [2]
+    let done: Vec<Span> = [Span { from: 2, to: 3 }]
     sub.restore(0, 1, done, failed)
     assert sub.floor(0) == 1
     let dead = sub.take_dead()
@@ -204,7 +255,7 @@ test "a restore drops state past the end of a log a crash cut short" {
         FailState { offset: 2, attempts: 1, due_ms: 0, dead: false },
         FailState { offset: 4, attempts: 1, due_ms: 0, dead: true },
     ]
-    let done: Vec<u64> = [1, 3, 5]
+    let done: Vec<Span> = [Span { from: 1, to: 2 }, Span { from: 3, to: 4 }, Span { from: 5, to: 6 }]
     sub.restore(0, 6, done, failed)
     assert sub.floor(0) == 3
     assert sub.take_dead().is_empty()
@@ -249,4 +300,23 @@ test "in ordered mode only the partition owner is starved" {
     sub.set_end(1, 1)
     assert sub.starved(2)
     assert sub.consumer_ids() == [1, 2]
+}
+
+test "a stuck message at the floor keeps the done set at one span" {
+    let sub = shared(10_000)
+    let tag: u64 = 1
+    sub.attach(1, 1)
+    let stuck = sub.pump(0, mut tag)
+    assert stuck.len() == 1 && stuck[0].offset == 0
+    sub.attach(2, 1)
+    for _ in 1..10_000 {
+        let got = sub.pump(0, mut tag)
+        assert got.len() == 1 && got[0].consumer == 2
+        assert sub.ack(got[0].tag, 2)
+    }
+    assert sub.floor(0) == 0 && sub.lag(0) == 1
+    let snap = sub.snapshot()
+    assert snap[0].done == [Span { from: 1, to: 10_000 }]
+    assert sub.ack(stuck[0].tag, 1)
+    assert sub.floor(0) == 10_000 && sub.snapshot()[0].done.is_empty()
 }

@@ -1,0 +1,9 @@
+/// The Arteria admin CLI (`namespace arteria.cli`): the `arteria ctl` client and the shared
+/// admin HTTP client it uses with the TUI.
+Package {
+    name: "arteria.cli"
+    version: "0.1.0"
+    deps: []
+    caps: [.Net, .Env, .Stdio]
+    test_caps: [.Net, .Env, .Stdio]
+}

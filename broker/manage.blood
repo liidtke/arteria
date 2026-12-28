@@ -445,8 +445,53 @@ pub fn seconds(ms: u64) -> str {
     "${ms / 1000}.$trimmed"
 }
 
-/// Prometheus text exposition (version 0.0.4) of the broker's counters and gauges.
-pub fn Broker.metrics(b: Broker, connections: u64) -> str {
+/// `us` microseconds as seconds in decimal: `1500` is `0.0015`, `2_000_000` is `2`.
+pub fn micros_as_seconds(us: u64) -> str {
+    let frac = us % 1_000_000
+    if frac == 0 { return "${us / 1_000_000}" }
+    let digits = "${1_000_000 + frac}"[1..7].clone()
+    let trimmed = loop (end: u64 = 6) {
+        if end == 1 || digits.byte(end - 1) != '0' { break digits[0..end].clone() }
+        continue(end - 1)
+    }
+    "${us / 1_000_000}.$trimmed"
+}
+
+/// A histogram without labels in the buckets of `LATENCY_BOUNDS_US`.
+priv fn latency(mut out: str, name: str, help: str, h: Histogram) {
+    metric(mut out, name, "histogram", help)
+    let total = loop (k: u64 = 0, acc: u64 = 0) {
+        if k == LATENCY_BOUNDS_US.len() { break acc }
+        let n = if k < h.counts.len() { h.counts[k] } else { 0 }
+        out.push("${name}_bucket{le=\"${micros_as_seconds(LATENCY_BOUNDS_US[k])}\"} ${acc + n}\n")
+        continue(k + 1, acc + n)
+    }
+    let all = total + (if h.counts.len() > LATENCY_BOUNDS_US.len() { h.counts[LATENCY_BOUNDS_US.len()] } else { 0 })
+    out.push("${name}_bucket{le=\"+Inf\"} $all\n")
+    out.push("${name}_sum ${micros_as_seconds(h.sum_us)}\n")
+    out.push("${name}_count $all\n")
+}
+
+/// How long ago, in ms, the oldest message subscription `si` has not finished was stored, or
+/// `0` when it has finished everything. Reads one record per partition with a backlog.
+priv fn oldest_unfinished_ms(b: Broker, si: u64, now_ms: u64) -> u64 needs { std.sys.Fs } {
+    let e = b.subs.get_view(si) ?? return 0
+    loop (i: u64 = 0, oldest: u64 = 0) {
+        if i == e.sub.stream_count() { break oldest }
+        if e.sub.lag(i) == 0 { continue(i + 1, oldest) }
+        let floor = e.sub.floor(i)
+        let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[e.stream_topics[i]].read_from(e.sub.partition(i), floor, 1, 0)
+        let age = match got {
+            .Ok(rs) => if rs.len() == 1 && rs[0].offset == floor { now_ms - std.num.min(now_ms, rs[0].timestamp_ms) } else { 0 },
+            .Err(_) => 0,
+        }
+        continue(i + 1, std.num.max(oldest, age))
+    }
+}
+
+/// Prometheus text exposition (version 0.0.4) of the broker's counters and gauges, as of
+/// `now_ms`.
+pub fn Broker.metrics(b: Broker, connections: u64, now_ms: u64) -> str needs { std.sys.Fs } {
     let out = ""
     metric(mut out, "arteria_connections", "gauge", "Open client connections.")
     out.push("arteria_connections $connections\n")
@@ -463,6 +508,14 @@ pub fn Broker.metrics(b: Broker, connections: u64) -> str {
     series(mut out, Series { name: "arteria_delivered_total", kind: "counter", help: "Deliveries since start, retries included.", key: "subscription" }, [(s.name.clone(), s.delivered) for s in subs])
     series(mut out, Series { name: "arteria_dead_lettered_total", kind: "counter", help: "Messages dead-lettered since start.", key: "subscription" }, [(s.name.clone(), s.dead_lettered) for s in subs])
     series(mut out, Series { name: "arteria_dead_letters", kind: "gauge", help: "Dead letters not redriven or purged.", key: "subscription" }, [(s.name.clone(), s.dead_letters) for s in subs])
+    metric(mut out, "arteria_subscription_oldest_unfinished_seconds", "gauge", "Age of the oldest stored message the subscription has not acked or dead-lettered; 0 when it has none.")
+    for si in 0..b.subs.len() {
+        out.push("arteria_subscription_oldest_unfinished_seconds{subscription=\"${label(b.subs[si].spec.name)}\"} ${seconds(oldest_unfinished_ms(b, si, now_ms))}\n")
+    }
+    metric(mut out, "arteria_dedup_ids", "gauge", "Message ids the deduplication window remembers.")
+    out.push("arteria_dedup_ids ${b.dedup.len()}\n")
+    latency(mut out, "arteria_fsync_seconds", "Time the flusher thread took per group of topic fsyncs.", b.fsync_micros)
+    latency(mut out, "arteria_settle_seconds", "Time the poll loop spent per broker settle: confirms, deliveries, dead letters, journals, retention.", b.settle_micros)
     series(mut out, Series { name: "arteria_logs_emitted_total", kind: "counter", help: "Log entries emitted per level since start.", key: "level" }, [("debug", b.log_emitted_debug), ("info", b.log_emitted_info), ("warn", b.log_emitted_warn), ("error", b.log_emitted_error)])
     if b.log_export_metrics.enabled {
         metric(mut out, "arteria_log_export_sent_total", "counter", "Log records exported to OTLP since start.")

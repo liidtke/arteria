@@ -1,0 +1,76 @@
+namespace arteria
+
+// ---- publish and deduplication ----
+
+priv fn dedup_key(topic: str, id: arteria.wire.Id) -> str {
+    let out = "$topic\n"
+    std.text.push_u64(mut out, id.hi)
+    out.push(":")
+    std.text.push_u64(mut out, id.lo)
+    out
+}
+
+/// Forgets ids past the window or over the limit.
+priv fn forget_old(mut b: Broker, now_ms: u64) {
+    loop {
+        if b.dedup_head >= b.dedup_order.len() { break }
+        let live = b.dedup_order.len() - b.dedup_head
+        let oldest = b.dedup_order.get_view(b.dedup_head) ?? break
+        let expired = now_ms - std.num.min(now_ms, oldest.at_ms) > b.cfg.dedup_window_ms
+        if !expired && live <= b.cfg.dedup_max { break }
+        let key = oldest.key.clone()
+        if b.dedup.get_cloned(key) is .Some(r) && r.at_ms == oldest.at_ms { let _ = b.dedup.remove(key) }
+        b.dedup_head += 1
+        continue
+    }
+    // Compact once the forgotten prefix is half the queue.
+    if b.dedup_head > 1024 && b.dedup_head * 2 > b.dedup_order.len() {
+        let rest = b.dedup_order.slice(b.dedup_head, b.dedup_order.len())
+        b.dedup_order = rest
+        b.dedup_head = 0
+    }
+}
+
+priv fn refused_with(c: arteria.wire.Code) -> arteria.wire.Outcome {
+    arteria.wire.Outcome { code: c.to_u16() }
+}
+
+/// Stores `m` and returns its outcome, and where it went when it has a place: the message
+/// index is filled in by the caller.
+priv fn publish_one(mut b: Broker, tok: Token, m: arteria.wire.Message, now_ms: u64) -> (arteria.wire.Outcome, Option<Stored>) needs { std.sys.Fs } {
+    let found = b.topic_index.lookup(m.topic)
+    if tok.publish_refusal(m.topic, found.is_some()) is .Some(code) { return (refused_with(code), .None) }
+    let .Some(ti) = found else { return (refused_with(.UnknownTopic), .None) }
+    if b.disk_alarm() { return (refused_with(.Full), .None) }
+    let remember = b.cfg.dedup_window_ms > 0 && b.cfg.dedup_max > 0
+    let key = if remember { dedup_key(m.topic, m.id) } else { "" }
+    if remember && b.dedup.get_cloned(key) is .Some(r) {
+        let seen: Option<Stored> = if r.outcome.code == 0 { .Some(Stored { idx: 0, topic: ti, key, fresh: false }) } else { .None }
+        return (r.outcome, seen)
+    }
+    let placed: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[ti].append(now_ms, m)
+    let outcome = match placed {
+        .Ok(p) => arteria.wire.Outcome { partition: p.partition, offset: p.offset },
+        .Err(e) => return (refused_with(store_code(e)), .None),
+    }
+    let _ = b.dirty.insert(ti)
+    b.published[ti] += 1
+    if remember {
+        b.dedup.insert(key.clone(), Remembered { outcome, at_ms: now_ms })
+        b.dedup_order.push(DedupSlot { key: key.clone(), at_ms: now_ms })
+    }
+    (outcome, .Some(Stored { idx: 0, topic: ti, key: if remember { key } else { "" }, fresh: true }))
+}
+
+priv fn on_publish(mut b: Broker, conn: u64, corr: u32, tok: Token, messages: [arteria.wire.Message], now_ms: u64) needs { std.sys.Fs } {
+    forget_old(mut b, now_ms)
+    let outcomes: Vec<arteria.wire.Outcome> = Vec.with_capacity(messages.len())
+    let stored: Vec<Stored> = Vec.with_capacity(messages.len())
+    for m in messages {
+        let (o, st) = publish_one(mut b, tok, m, now_ms)
+        if st is .Some(x) { stored.push(Stored { idx: outcomes.len(), ..x }) }
+        outcomes.push(o)
+    }
+    b.pending.push(Pending { conn, corr, outcomes, stored })
+}
+

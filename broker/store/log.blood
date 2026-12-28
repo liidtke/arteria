@@ -4,8 +4,10 @@
 /// Durability: `append` writes to the page cache, `sync` makes every appended record durable.
 /// A segment is synced before the next one is created, and a new segment's directory entry is
 /// synced before any record goes into it, so after a crash only the last segment can end in a
-/// torn record; `Log.open` cuts it off there. A bad record anywhere else means the files were
-/// changed outside Arteria, and `open` refuses them.
+/// torn record; `Log.open` cuts it off there. A sealed segment gets a summary (`seal.blood`)
+/// when it seals, and `open` takes its shape from that instead of reading it. A bad record in a
+/// sealed segment means the files were changed outside Arteria: `open` refuses a segment it
+/// scans, and a read fails on one it did not.
 namespace arteria.store
 
 /// Per-partition limits.
@@ -17,6 +19,9 @@ pub struct Options {
     pub max_bytes: u64 = 0,
     /// One index mark per this many bytes of segment.
     pub index_every: u64 = 1024,
+    /// Bytes of the newest records kept in memory as written, so reads of them (deliveries of
+    /// new messages) skip the disk and the CRC check; `0` keeps none.
+    pub tail_bytes: u64 = 131_072,
 }
 
 /// Where a record starts inside its segment file.
@@ -53,6 +58,15 @@ pub struct Log {
     priv synced_next: u64,
     priv synced_size: u64,
     priv scratch: std.bytes.Bytes,
+    /// The newest records as written, from offset `tail_base` on: record `tail_base + i`
+    /// starts at `tail[tail_pos[i]]`, and `tail_base + tail_pos.len()` is always the next offset.
+    priv tail: std.bytes.Bytes,
+    priv tail_pos: Vec<u64>,
+    priv tail_base: u64,
+    /// Records from `pending_from` on are in the tail but not written to the file yet; the
+    /// first of them goes at file position `pending_pos` of the last segment (`write_pending`).
+    priv pending_from: u64,
+    priv pending_pos: u64,
 }
 
 // ---- file helpers over raw descriptors ----
@@ -131,59 +145,125 @@ priv fn create_segment(dir: str, base: u64) -> Segment needs { std.sys.Fs } fail
     Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }
 }
 
-/// Reads and checks one segment file. In the last segment a torn tail is cut off; anywhere else
-/// it is corruption.
-priv fn load_segment(dir: str, base: u64, last: bool, index_every: u64) -> Segment needs { std.sys.Fs } fails { Error } {
-    let name = segment_name(base)
-    let path = std.path.join(dir, name)
-    let raw = try { std.sys.Fs.read(path)? } catch { e => fail io(e) }
+/// Bytes `scan_segment` reads at a time.
+priv const SCAN_CHUNK: u64 = 1_048_576
+
+/// What `scan_segment` found: the valid records end at `end`, which is short of the file's size
+/// when a bad or cut-off record follows.
+priv struct Scanned {
+    end: u64,
+    next: u64,
+    last_ts: u64,
+    marks: Vec<Mark>,
+}
+
+/// Checks the header and every record of the segment file `fd` (`size` bytes), reading it in
+/// chunks of `SCAN_CHUNK`, so opening never holds a whole segment in memory.
+priv fn scan_segment(fd: i32, name: str, base: u64, size: u64, index_every: u64) -> Scanned needs { std.sys.Fs } fails { Error } {
+    let buf = std.bytes.Bytes.with_capacity(std.num.min(size, SCAN_CHUNK))
+    let _ = read_at(fd, 0, SEGMENT_HEADER_LEN, mut buf)?
+    let stated = read_segment_header(buf, name)?
+    if stated != base { fail .Corrupt("$name: header says base $stated") }
+    buf.clear()
+    let marks: Vec<Mark> = []
+    // `buf` holds file bytes `[file_at, file_at + buf.len())`; `at` indexes into it.
+    let file_at = SEGMENT_HEADER_LEN
+    let at: u64 = 0
+    let next = base
+    let last_ts: u64 = 0
+    let marked: u64 = 0
+    while file_at + at < size {
+        let pos = file_at + at
+        if size - pos < RECORD_HEADER_LEN { break }
+        let need = if buf.len() - at < RECORD_HEADER_LEN { RECORD_HEADER_LEN } else { RECORD_HEADER_LEN + std.bytes.load_u32_be(buf, at).to_u64() }
+        if need > size - pos { break }
+        if buf.len() - at < need {
+            buf.consume(at)
+            file_at += at
+            at = 0
+            let upto = std.num.min(std.num.max(SCAN_CHUNK, need), size - file_at)
+            let _ = read_at(fd, file_at + buf.len(), upto - buf.len(), mut buf)?
+            if buf.len() < need { break }
+            // The header is in now; read again if its record is not.
+            continue
+        }
+        match scan(buf, at) {
+            .Valid { offset, timestamp_ms, size: rs } => {
+                if offset != next { fail .Corrupt("$name: offset $offset where $next was expected") }
+                if marks.is_empty() || pos - marked >= index_every {
+                    marks.push(Mark { offset, pos })
+                    marked = pos
+                }
+                next += 1
+                last_ts = std.num.max(last_ts, timestamp_ms)
+                at += rs
+            },
+            .Torn => break,
+        }
+    }
+    Scanned { end: file_at + at, next, last_ts, marks }
+}
+
+/// Opens one segment and finds its shape. A sealed segment whose summary fits (`seal.blood`)
+/// is not read; any other is scanned, and in the last segment a torn tail is cut off, while
+/// anywhere else it is corruption. Returns whether it wrote a summary, so `Log.open` syncs the
+/// directory.
+priv fn load_segment(dir: str, base: u64, last: bool, index_every: u64) -> (Segment, bool) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, segment_name(base))
     let how: std.sys.OpenHow = if last { .ReadWrite } else { .Read }
-    if raw.len() < SEGMENT_HEADER_LEN {
+    let fd = open_fd(path, how)?
+    let loaded: Result<(Segment, bool), Error> = try load_open(dir, move path, fd, base, last, index_every)
+    match move loaded {
+        .Ok(found) => found,
+        .Err(e) => {
+            arteria.fsio.close(fd)
+            fail e
+        },
+    }
+}
+
+priv fn load_open(dir: str, move path: str, fd: i32, base: u64, last: bool, index_every: u64) -> (Segment, bool) needs { std.sys.Fs } fails { Error } {
+    let name = segment_name(base)
+    let size = try { arteria.fsio.size(fd)? } catch { e => fail io(e) }
+    if size < SEGMENT_HEADER_LEN {
         // Created but its header never reached the disk.
         if !last { fail .Corrupt("$name: header is cut short") }
-        let fd = open_fd(path, how)?
-        let fixed: Result<(), Error> = try {
-            truncate_fd(fd, 0)?
-            write_header(fd, base)?
-            sync_fd(fd)?
-        }
-        if fixed is .Err(e) {
-            arteria.fsio.close(fd)
-            fail e
-        }
-        return Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }
+        truncate_fd(fd, 0)?
+        write_header(fd, base)?
+        sync_fd(fd)?
+        return (Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }, false)
     }
-    let stated = read_segment_header(raw, name)?
-    if stated != base { fail .Corrupt("$name: header says base $stated") }
-    let marks: Vec<Mark> = []
-    let state = loop (at: u64 = SEGMENT_HEADER_LEN, next: u64 = base, last_ts: u64 = 0, marked: u64 = 0) {
-        if at == raw.len() { break (at, next, last_ts) }
-        match scan(raw, at) {
-            .Valid { offset, timestamp_ms, size } => {
-                if offset != next { fail .Corrupt("$name: offset $offset where $next was expected") }
-                let mark_here = marks.is_empty() || at - marked >= index_every
-                if mark_here { marks.push(Mark { offset, pos: at }) }
-                continue(at + size, next + 1, std.num.max(last_ts, timestamp_ms), if mark_here { at } else { marked })
+    if !last {
+        let summary = read_seal(dir, base, size)?
+        match move summary {
+            .Some(sealed) => {
+                let Sealed { next, last_ts, marks } = move sealed
+                return (Segment { base, next, size, last_ts, path, fd, marks }, false)
             },
-            .Torn => {
-                if !last { fail .Corrupt("$name: bad record at byte $at") }
-                break (at, next, last_ts)
-            },
+            .None => {},
         }
     }
-    let (size, next, last_ts) = state
-    let fd = open_fd(path, how)?
-    if size < raw.len() {
-        let cut: Result<(), Error> = try {
-            truncate_fd(fd, size)?
-            sync_fd(fd)?
-        }
-        if cut is .Err(e) {
-            arteria.fsio.close(fd)
-            fail e
+    let sc = scan_segment(fd, name, base, size, index_every)?
+    if sc.end < size {
+        if !last { fail .Corrupt("$name: bad record at byte ${sc.end}") }
+        truncate_fd(fd, sc.end)?
+        sync_fd(fd)?
+    }
+    let Scanned { end, next, last_ts, marks } = move sc
+    let s = Segment { base, next, size: end, last_ts, path, fd, marks }
+    if last { return (s, false) }
+    write_seal(dir, s)?
+    (s, true)
+}
+
+/// Removes summaries left without their segment and temporary files of unfinished ones.
+priv fn remove_strays(dir: str, entries: [std.sys.DirEntry], bases: Vec<u64>) needs { std.sys.Fs } fails { Error } {
+    for e in entries {
+        let stray = if parse_seal_name(e.name) is .Some(b) { !bases.contains(b) } else { e.name.ends_with(".idx.tmp") }
+        if stray {
+            try { std.sys.Fs.remove(std.path.join(dir, e.name))? } catch { err => fail io(err) }
         }
     }
-    Segment { base, next, size, last_ts, path, fd, marks }
 }
 
 priv fn close_segments(move segments: Vec<Segment>) needs { std.sys.Fs } {
@@ -201,10 +281,13 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
         if parse_segment_name(e.name) is .Some(b) { bases.push(b) }
     }
     bases.sort()
+    remove_strays(dir, entries, bases)?
     let segments: Vec<Segment> = []
     let loaded: Result<(), Error> = try {
+        let sealed_any = false
         for i in 0..bases.len() {
-            let s = load_segment(dir, bases[i], i + 1 == bases.len(), opts.index_every)?
+            let (s, sealed) = load_segment(dir, bases[i], i + 1 == bases.len(), opts.index_every)?
+            if sealed { sealed_any = true }
             let gap = segments.len() > 0 && segments[segments.len() - 1].next != s.base
             if gap {
                 let want = segments[segments.len() - 1].next
@@ -213,6 +296,7 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
             }
             segments.push(move s)
         }
+        if sealed_any { sync_dir(dir)? }
         if segments.is_empty() {
             segments.push(create_segment(dir, 0)?)
         }
@@ -228,12 +312,14 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
     let last = segments.len() - 1
     let synced_next = segments[last].next
     let synced_size = segments[last].size
-    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, scratch: std.bytes.Bytes.with_capacity(65536) }
+    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, scratch: std.bytes.Bytes.with_capacity(65536), tail: std.bytes.Bytes.new(), tail_pos: [], tail_base: synced_next, pending_from: synced_next, pending_pos: synced_size }
 }
 
 /// Closes every segment file. Unsynced records may be lost; call `sync` first to keep them.
 pub fn Log.close(move log: Log) needs { std.sys.Fs } {
-    let Log { segments, .. } = move log
+    let l = log
+    l.write_pending() ?? ()
+    let Log { segments, .. } = move l
     close_segments(move segments)
 }
 
@@ -261,19 +347,26 @@ priv fn segment_count(log: Log) -> u64 {
 
 // ---- writes ----
 
-/// Seals the last segment (synced) and starts a new one after it.
+/// Seals the last segment (synced, with its summary) and starts a new one after it. Creating
+/// the new segment syncs the directory, which makes the summary's name durable too.
 priv fn roll(mut log: Log) needs { std.sys.Fs } fails { Error } {
+    log.write_pending()?
     let last = log.segments.len() - 1
     sync_fd(log.segments[last].fd)?
+    write_seal(log.dir, log.segments[last])?
     log.dirty = false
     log.synced_next = log.segments[last].next
     log.synced_size = log.segments[last].size
     let fresh = create_segment(log.dir, log.segments[last].next)?
     log.synced_size = fresh.size
+    log.pending_from = fresh.next
+    log.pending_pos = fresh.size
     log.segments.push(move fresh)
 }
 
-/// Appends one record and returns its offset. It is durable after the next `sync`.
+/// Appends one record and returns its offset. It goes to the file with the next
+/// `write_pending` (one write for every record appended since) and is durable after the next
+/// `sync`; until it is written, reads take it from the tail.
 pub fn Log.append(mut log: Log, timestamp_ms: u64, id: arteria.wire.Id, key: str, headers: [arteria.wire.Header], body: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
     let size = record_size(key, headers, body)
     if SEGMENT_HEADER_LEN + size > log.opts.segment_bytes { fail .TooLarge }
@@ -287,12 +380,7 @@ pub fn Log.append(mut log: Log, timestamp_ms: u64, id: arteria.wire.Id, key: str
     let pos = log.segments[i].size
     log.scratch.clear()
     push_record(mut log.scratch, offset, timestamp_ms, id, key, headers, body)
-    let written: Result<(), Error> = try write_all_at(log.segments[i].fd, pos, log.scratch)
-    if written is .Err(e) {
-        // Drop a partial write so the next append starts on a record boundary.
-        truncate_fd(log.segments[i].fd, pos)?
-        fail e
-    }
+    if log.pending_from == offset { log.pending_pos = pos }
     let mark_here = log.segments[i].marks.is_empty() || pos - log.segments[i].marks[log.segments[i].marks.len() - 1].pos >= log.opts.index_every
     if mark_here { log.segments[i].marks.push(Mark { offset, pos }) }
     log.segments[i].size = pos + size
@@ -300,11 +388,84 @@ pub fn Log.append(mut log: Log, timestamp_ms: u64, id: arteria.wire.Id, key: str
     log.segments[i].last_ts = std.num.max(log.segments[i].last_ts, timestamp_ms)
     log.bytes += size
     log.dirty = true
+    keep_in_tail(mut log, offset)
     offset
+}
+
+/// Adds the record just encoded in `scratch` at `offset` to the tail, after trimming written
+/// records to make room.
+priv fn keep_in_tail(mut log: Log, offset: u64) {
+    trim_tail(mut log, log.scratch.len())
+    if log.tail_pos.is_empty() { log.tail_base = offset }
+    log.tail_pos.push(log.tail.len())
+    log.tail.push_bytes(log.scratch)
+}
+
+/// Drops the oldest half of the tail while `room` more bytes would take it past its size,
+/// keeping every record not written yet: those may hold it past its size until
+/// `write_pending`.
+priv fn trim_tail(mut log: Log, room: u64) {
+    loop {
+        let written = std.num.min(log.pending_from - std.num.min(log.pending_from, log.tail_base), log.tail_pos.len())
+        if written == 0 || log.tail.len() + room <= log.opts.tail_bytes { break }
+        let half = log.tail.len() / 2
+        let cut = loop (k: u64 = 0) {
+            if k == written || log.tail_pos[k] >= half { break std.num.max(k, 1) }
+            continue(k + 1)
+        }
+        let from = if cut < log.tail_pos.len() { log.tail_pos[cut] } else { log.tail.len() }
+        log.tail.consume(from)
+        log.tail_pos = [x - from for x in log.tail_pos.view_of()[cut..]]
+        log.tail_base += cut
+        continue
+    }
+}
+
+/// Whether records appended since the last `write_pending` wait to be written.
+pub fn Log.has_pending(log: Log) -> bool {
+    log.pending_from < log.next_offset()
+}
+
+/// Writes every record appended since the last call, in one write. When the write fails the
+/// partition forgets those records: the file is cut back and `next_offset` is the first of
+/// them again, so the caller refuses their messages.
+pub fn Log.write_pending(mut log: Log) needs { std.sys.Fs } fails { Error } {
+    if !log.has_pending() { return }
+    let last = log.segments.len() - 1
+    let k = log.pending_from - log.tail_base
+    let pos = log.pending_pos
+    let written: Result<(), Error> = try write_all_at(log.segments[last].fd, pos, log.tail.view_of()[log.tail_pos[k]..])
+    if written is .Err(e) {
+        // Drop a partial write so the next append starts on a record boundary.
+        let cut: Result<(), Error> = try truncate_fd(log.segments[last].fd, pos)
+        log.bytes -= log.segments[last].size - pos
+        log.segments[last].size = pos
+        log.segments[last].next = log.pending_from
+        log.segments[last].marks = log.segments[last].marks.filter { m => m.pos < pos }
+        log.tail.truncate(log.tail_pos[k])
+        log.tail_pos.truncate(k)
+        if log.tail_pos.is_empty() { log.tail_base = log.pending_from }
+        log.dirty = log.pending_from > log.synced_next
+        // Bytes left past `pos` would be overwritten by the next write; a failed cut is the
+        // more serious error to report.
+        if cut is .Err(c) { fail c }
+        fail e
+    }
+    log.pending_from = log.segments[last].next
+    log.pending_pos = log.segments[last].size
+    trim_tail(mut log, 0)
+}
+
+/// Empties the tail; the next record kept is `next`.
+priv fn drop_tail(mut log: Log, next: u64) {
+    log.tail.clear()
+    log.tail_pos.clear()
+    log.tail_base = next
 }
 
 /// Makes every appended record durable.
 pub fn Log.sync(mut log: Log) needs { std.sys.Fs } fails { Error } {
+    log.write_pending()?
     let .Some(fd) = log.unsynced() else { return }
     sync_fd(fd)?
     log.mark_synced()
@@ -315,6 +476,44 @@ pub fn Log.sync(mut log: Log) needs { std.sys.Fs } fails { Error } {
 /// with no `append` in between.
 pub fn Log.unsynced(log: Log) -> Option<i32> {
     if log.dirty { .Some(log.segments[log.segments.len() - 1].fd) } else { .None }
+}
+
+/// Where a flush that runs while appends go on stands: the last segment's descriptor and its
+/// shape when the flush started (`Log.flush_point`, then `Log.flushed_to`).
+@derive(Copy, Eq, Show)
+pub struct FlushPoint {
+    pub fd: i32,
+    priv base: u64,
+    priv next: u64,
+    priv size: u64,
+}
+
+/// What a flush started now would make durable: what is written and not synced, or `.None`
+/// when there is nothing. Call `write_pending` first.
+pub fn Log.flush_point(log: Log) -> Option<FlushPoint> {
+    if !log.dirty || log.pending_from <= log.synced_next { return .None }
+    let s = log.segments.get_view(log.segments.len() - 1) ?? return .None
+    .Some(FlushPoint { fd: s.fd, base: s.base, next: log.pending_from, size: log.pending_pos })
+}
+
+/// The flush of `p` succeeded: everything up to it is durable. Records appended since stay
+/// unsynced. When the segment rolled meanwhile, the roll synced it, so nothing changes.
+pub fn Log.flushed_to(mut log: Log, p: FlushPoint) {
+    let last = log.segments.len() - 1
+    if log.segments[last].base != p.base || p.next <= log.synced_next { return }
+    log.synced_next = p.next
+    log.synced_size = p.size
+    log.dirty = log.segments[last].next > p.next
+}
+
+/// The offset past the last record `p` covers.
+pub fn FlushPoint.next_offset(p: FlushPoint) -> u64 {
+    p.next
+}
+
+/// Whether the segment `p` was taken from is still the last one, so `rollback` can cut it.
+pub fn Log.still_last(log: Log, p: FlushPoint) -> bool {
+    log.segments[log.segments.len() - 1].base == p.base
 }
 
 /// Records that the descriptor from `unsynced` was flushed.
@@ -343,6 +542,16 @@ pub fn Log.rollback(mut log: Log) needs { std.sys.Fs } fails { Error } {
     let keep = log.synced_size
     log.segments[last].marks = log.segments[last].marks.filter { m => m.pos < keep }
     log.dirty = false
+    log.pending_from = log.synced_next
+    log.pending_pos = log.synced_size
+    let next = log.synced_next
+    if next <= log.tail_base {
+        drop_tail(mut log, next)
+    } else if next - log.tail_base < log.tail_pos.len() {
+        let kept = next - log.tail_base
+        log.tail.truncate(log.tail_pos[kept])
+        log.tail_pos.truncate(kept)
+    }
 }
 
 // ---- reads ----
@@ -370,10 +579,48 @@ priv fn mark_for(s: Segment, offset: u64) -> u64 {
 /// collected (`0`: no byte limit; at least one record is always returned when one exists).
 /// Offsets outside `start()..next_offset()` return nothing.
 pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
+    read_records(log, from, max_records, max_bytes, false)?
+}
+
+/// The offset, timestamp and id of the newest `max` records younger than `cutoff_ms` (at or
+/// after it), oldest first; keys, headers and bodies are left empty. Segments whose newest
+/// record is older are not read.
+pub fn Log.recent_ids(log: Log, cutoff_ms: u64, max: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
+    let next = log.next_offset()
+    let young = loop (i: u64 = 0) {
+        if i == log.segments.len() { break next }
+        if log.segments[i].last_ts >= cutoff_ms { break log.segments[i].base }
+        continue(i + 1)
+    }
+    let from = std.num.max(young, next - std.num.min(next - log.start(), max))
+    let got = read_records(log, from, max, 0, true)?
+    got.retain { r => r.timestamp_ms >= cutoff_ms }
+    got
+}
+
+/// Adds records from `from` on out of the tail to `out` (which holds `body_bytes` of bodies),
+/// up to the limits of `read_from`. The tail holds the bytes as this broker encoded them: no
+/// read and no CRC check.
+priv fn read_tail(log: Log, from: u64, max_records: u64, max_bytes: u64, ids_only: bool, body_bytes: u64, move out: Vec<Record>) -> Vec<Record> fails { Error } {
+    let got = out
+    let bytes = body_bytes
+    for k in from - log.tail_base..log.tail_pos.len() {
+        if got.len() >= max_records || (max_bytes > 0 && bytes >= max_bytes) { break }
+        let at = log.tail_pos[k]
+        let r = if ids_only { id_record(log.tail, at) } else { decode_record(log.tail, at)? }
+        bytes += r.body.len()
+        got.push(move r)
+    }
+    got
+}
+
+/// `read_from`, or with `ids_only` records holding only their offset, timestamp and id.
+priv fn read_records(log: Log, from: u64, max_records: u64, max_bytes: u64, ids_only: bool) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
     let out: Vec<Record> = Vec.with_capacity(std.num.min(max_records, 64))
     if from < log.start() || from >= log.next_offset() || max_records == 0 { return out }
+    if from >= log.tail_base && !log.tail_pos.is_empty() { return read_tail(log, from, max_records, max_bytes, ids_only, 0, move out)? }
     // A single-record delivery reads only a small chunk around its mark instead of 64 KiB.
-    let read_size = if max_records == 1 { 8192 } else { 65536 }
+    let read_size = if max_records == 1 { 8192 } else if ids_only { SCAN_CHUNK } else { 65536 }
     let buf = std.bytes.Bytes.with_capacity(read_size)
     let body_bytes: u64 = 0
     let want = from
@@ -385,11 +632,13 @@ pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> V
             continue
         }
         let pos = mark_for(s, want)
+        // Records not written yet are only in the tail.
+        let end = if si + 1 == log.segments.len() && log.has_pending() { log.pending_pos } else { s.size }
         // `buf` holds file bytes `[file_at, file_at + buf.len())`; `at` indexes into it.
         buf.clear()
         let file_at = pos
         let at: u64 = 0
-        while file_at + at < s.size {
+        while file_at + at < end {
             if buf.len() - at < RECORD_HEADER_LEN {
                 buf.consume(at)
                 file_at += at
@@ -406,8 +655,10 @@ pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> V
                 if buf.len() < RECORD_HEADER_LEN + len { fail .Corrupt("${s.path}: record past the end of the file") }
             }
             let .Valid { offset, size, .. } = scan(buf, at) else { fail .Corrupt("${s.path}: bad record at byte ${file_at + at}") }
+            // The rest is in the tail, written or not.
+            if !log.tail_pos.is_empty() && offset >= log.tail_base { return read_tail(log, offset, max_records, max_bytes, ids_only, body_bytes, move out)? }
             if offset >= want {
-                let r = decode_record(buf, at)?
+                let r = if ids_only { id_record(buf, at) } else { decode_record(buf, at)? }
                 body_bytes += r.body.len()
                 out.push(move r)
                 want = offset + 1
@@ -417,12 +668,16 @@ pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> V
         }
         si += 1
     }
+    if want < log.next_offset() && want >= log.tail_base && !log.tail_pos.is_empty() { return read_tail(log, want, max_records, max_bytes, ids_only, body_bytes, move out)? }
     out
 }
 
 // ---- retention ----
 
+/// Deletes the oldest segment. Its summary goes first: a crash in between leaves a segment
+/// without one, which `open` scans, rather than a summary without its segment.
 priv fn drop_first(mut log: Log) -> u64 needs { std.sys.Fs } fails { Error } {
+    remove_seal(log.dir, log.segments[0].base)?
     let s = log.segments.remove(0) ?? fail .Corrupt("no segment to drop")
     arteria.fsio.close(s.fd)
     try { std.sys.Fs.remove(s.path)? } catch { e => fail io(e) }

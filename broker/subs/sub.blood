@@ -17,7 +17,7 @@ pub struct Stream {
     priv cursor: u64,
     /// The partition's next offset: messages exist below it.
     priv end: u64,
-    priv done: Set<u64>,
+    priv done: RangeSet,
     priv inflight: Set<u64>,
     /// Failed deliveries per offset that is not done.
     priv failures: Map<u64, u16>,
@@ -26,10 +26,12 @@ pub struct Stream {
     /// Retries that are due, oldest first.
     priv ready: Vec<u64>,
     priv dying: Set<u64>,
+    /// In ordered mode, the consumer that owns the partition (`rebalance`).
+    priv owner: Option<u64>,
 }
 
 priv fn Stream.new(topic: str, partition: u16) -> Stream {
-    Stream { topic: topic.clone(), partition, floor: 0, cursor: 0, end: 0, done: [], inflight: [], failures: Map.new(), waiting: Map.new(), ready: [], dying: [] }
+    Stream { topic: topic.clone(), partition, floor: 0, cursor: 0, end: 0, done: RangeSet.new(), inflight: [], failures: Map.new(), waiting: Map.new(), ready: [], dying: [], owner: .None }
 }
 
 /// A delivery `pump` decided on: the broker reads the record and sends `DELIVER`.
@@ -193,24 +195,20 @@ pub fn Sub.set_end(mut sub: Sub, stream: u64, end: u64) {
 }
 
 priv fn advance_floor(mut s: Stream) {
-    while s.done.remove(s.floor) {
-        s.floor += 1
-    }
+    // Spans never touch, so one take moves the floor as far as it goes.
+    s.floor = s.done.take_from(s.floor)
     if s.cursor < s.floor { s.cursor = s.floor }
 }
 
 /// Retention deleted everything below `start`: those offsets count as done.
 pub fn Sub.set_start(mut sub: Sub, stream: u64, start: u64) {
     if stream >= sub.streams.len() || start <= sub.streams[stream].floor { return }
+    sub.streams[stream].done.drop_below(start)
     let gone: Vec<u64> = []
-    for o in sub.streams[stream].done.items_view() {
-        if o < start { gone.push(o) }
-    }
     for o in sub.streams[stream].failures.keys_view() {
         if o < start { gone.push(o) }
     }
     for o in gone {
-        let _ = sub.streams[stream].done.remove(o)
         let _ = sub.streams[stream].failures.remove(o)
         let _ = sub.streams[stream].waiting.remove(o)
         let _ = sub.streams[stream].dying.remove(o)
@@ -225,14 +223,14 @@ pub fn Sub.set_start(mut sub: Sub, stream: u64, start: u64) {
 /// `set_end`: state at or past the end is dropped. Under `sync = "interval"` a crash can cut
 /// the end of a log that consumers had already acked; the next records take those offsets
 /// again and must not count as done.
-pub fn Sub.restore(mut sub: Sub, stream: u64, floor: u64, done: [u64], failed: [FailState]) {
+pub fn Sub.restore(mut sub: Sub, stream: u64, floor: u64, done: [Span], failed: [FailState]) {
     let s = Stream.new(sub.streams[stream].topic, sub.streams[stream].partition)
     s.end = sub.streams[stream].end
+    s.owner = sub.streams[stream].owner
     s.floor = std.num.min(floor, s.end)
     s.cursor = s.floor
-    for o in done {
-        if o >= s.floor && o < s.end { let _ = s.done.insert(o) }
-    }
+    let clipped: Vec<Span> = [Span { from: std.num.max(d.from, s.floor), to: std.num.min(d.to, s.end) } for d in done]
+    s.done = RangeSet.of(clipped)
     for f in failed {
         if f.offset < s.floor || f.offset >= s.end || s.done.contains(f.offset) { continue }
         s.failures.insert(f.offset, f.attempts)
@@ -473,6 +471,68 @@ priv fn has_next(s: Stream) -> bool {
     }
 }
 
+/// How many streams `consumer` owns.
+priv fn owned_by(sub: Sub, consumer: u64) -> u64 {
+    loop (i: u64 = 0, acc: u64 = 0) {
+        if i == sub.streams.len() { break acc }
+        continue(i + 1, if sub.streams[i].owner == .Some(consumer) { acc + 1 } else { acc })
+    }
+}
+
+/// Ordered mode: gives each partition one owner, keeping the owners it has (Kafka's cooperative
+/// sticky assignment). Each consumer may own `streams / consumers` partitions, and one more for
+/// the first `streams % consumers` of them by how many they own already, then by id, so a
+/// consumer joining or leaving moves only the partitions needed to even out the counts. A
+/// partition moves only while nothing of it is in flight. Among a consumer's partitions, the
+/// ones it would get in a fresh round-robin (`i % consumers` over sorted ids) are kept first;
+/// among unowned ones, each goes to that consumer when it has room, else to the one with the
+/// fewest. So consumers that attach together get the round-robin split.
+priv fn rebalance(mut sub: Sub) {
+    let ids = sorted_consumers(sub)
+    let n = sub.streams.len()
+    for i in 0..n {
+        let gone = if sub.streams[i].owner is .Some(o) { !sub.consumers.contains(o) } else { false }
+        if gone { sub.streams[i].owner = .None }
+    }
+    if ids.is_empty() { return }
+    let order = ids.clone()
+    order.sort_by { a, b => if owned_by(sub, a) != owned_by(sub, b) { owned_by(sub, b).cmp(owned_by(sub, a)) } else { a.cmp(b) } }
+    let quota: Map<u64, u64> = Map.new()
+    for k in 0..order.len() {
+        quota.insert(order[k], n / ids.len() + (if k < n % ids.len() { 1 } else { 0 }))
+    }
+    // Release what is over quota: partitions a fresh round-robin would give elsewhere first,
+    // the highest index first, skipping any with a message in flight.
+    for c in ids {
+        let excess = owned_by(sub, c) - std.num.min(owned_by(sub, c), quota.lookup(c) ?? 0)
+        let left = excess
+        for pass in 0..2 {
+            for j in 0..n {
+                if left == 0 { break }
+                let i = n - 1 - j
+                let natural = ids[i % ids.len()] == c
+                if sub.streams[i].owner != .Some(c) || !sub.streams[i].inflight.is_empty() || (pass == 0 && natural) { continue }
+                sub.streams[i].owner = .None
+                left -= 1
+            }
+        }
+    }
+    for i in 0..n {
+        if sub.streams[i].owner.is_some() { continue }
+        let natural = ids[i % ids.len()]
+        let pick: Option<u64> = if owned_by(sub, natural) < (quota.lookup(natural) ?? 0) { .Some(natural) } else {
+            loop (k: u64 = 0, best: Option<u64> = .None) {
+                if k == ids.len() { break best }
+                let c = ids[k]
+                let room = owned_by(sub, c) < (quota.lookup(c) ?? 0)
+                let better = if best is .Some(b) { owned_by(sub, c) < owned_by(sub, b) } else { true }
+                continue(k + 1, if room && better { .Some(c) } else { best })
+            }
+        }
+        sub.streams[i].owner = pick
+    }
+}
+
 /// Whether `consumer` has no free window while a message it would get is ready: in shared mode
 /// any message not handed out yet or a due retry, in ordered mode one in a partition it owns.
 /// Call after `pump`, so whatever free windows could take is already taken.
@@ -480,10 +540,9 @@ pub fn Sub.starved(sub: Sub, consumer: u64) -> bool {
     if has_room(sub, consumer) || !sub.consumers.contains(consumer) { return false }
     match sub.mode {
         .Ordered => {
-            let ids = sorted_consumers(sub)
             for i in 0..sub.streams.len() {
-                if ids[i % ids.len()] != consumer { continue }
                 let st = sub.streams.get_view(i) ?? continue
+                if st.owner != .Some(consumer) { continue }
                 if st.inflight.is_empty() && st.waiting.is_empty() && st.dying.is_empty() && has_next(st) { return true }
             }
             false
@@ -497,9 +556,22 @@ pub fn Sub.starved(sub: Sub, consumer: u64) -> bool {
     }
 }
 
+priv fn blocked_by(blocked: [u64], consumer: u64) -> bool {
+    for c in blocked {
+        if c == consumer { return true }
+    }
+    false
+}
+
 /// Hands out every delivery the consumers have credit for. Tags come from `next_tag`, which the
 /// broker shares across subscriptions so a connection never sees one twice.
 pub fn Sub.pump(mut sub: Sub, now_ms: u64, mut next_tag: u64) -> Vec<Assign> {
+    Sub.pump_blocked(mut sub, now_ms, mut next_tag, [])
+}
+
+/// `Sub.pump`, skipping consumers in `blocked` (their connection's outbox is over the limit) so
+/// their credit waits for the outbox to drain.
+pub fn Sub.pump_blocked(mut sub: Sub, now_ms: u64, mut next_tag: u64, blocked: [u64]) -> Vec<Assign> {
     let out: Vec<Assign> = []
     let ids = sorted_consumers(sub)
     if ids.is_empty() || sub.streams.is_empty() { return out }
@@ -508,9 +580,10 @@ pub fn Sub.pump(mut sub: Sub, now_ms: u64, mut next_tag: u64) -> Vec<Assign> {
     }
     match sub.mode {
         .Ordered => {
+            rebalance(mut sub)
             for i in 0..sub.streams.len() {
-                let owner = ids[i % ids.len()]
-                // A partition moving to a new owner waits until the old owner's delivery ends.
+                let .Some(owner) = sub.streams[i].owner else { continue }
+                if blocked_by(blocked, owner) { continue }
                 if !has_room(sub, owner) || !sub.streams[i].inflight.is_empty() { continue }
                 if next_ordered(mut sub.streams[i]) is .Some(o) {
                     out.push(lease(mut sub, owner, i, o, now_ms, mut next_tag))
@@ -524,7 +597,7 @@ pub fn Sub.pump(mut sub: Sub, now_ms: u64, mut next_tag: u64) -> Vec<Assign> {
                 let gave = false
                 for ci in 0..ids.len() {
                     let c = ids[(ci + sub.rr) % ids.len()]
-                    if !has_room(sub, c) { continue }
+                    if blocked_by(blocked, c) || !has_room(sub, c) { continue }
                     for k in 0..n {
                         let si = (k + sub.rr) % n
                         if next_shared(mut sub.streams[si]) is .Some(o) {
@@ -551,7 +624,8 @@ pub struct StreamState {
     pub topic: str,
     pub partition: u16,
     pub floor: u64,
-    pub done: Vec<u64>,
+    /// Done offsets above the floor, as spans, oldest first.
+    pub done: Vec<Span>,
     pub failed: Vec<FailState>,
 }
 
@@ -559,8 +633,7 @@ pub struct StreamState {
 pub fn Sub.snapshot(sub: Sub) -> Vec<StreamState> {
     let out: Vec<StreamState> = []
     for s in sub.streams {
-        let done: Vec<u64> = s.done.items_view().to_vec()
-        done.sort()
+        let done: Vec<Span> = s.done.spans_view().to_vec()
         let failed: Vec<FailState> = []
         for o in s.failures.keys_view() {
             let attempts = s.failures.lookup(o) ?? 0
@@ -583,7 +656,7 @@ priv fn audit(sub: Sub) -> str {
         if s.floor > s.cursor || s.cursor > s.end { return "stream $i: floor ${s.floor}, cursor ${s.cursor}, end ${s.end} out of order" }
         if s.done.contains(s.floor) { return "stream $i: the floor is done" }
         let places: Map<u64, u64> = Map.new()
-        let sets: Vec<Vec<u64>> = [s.done.items_view().to_vec(), s.inflight.items_view().to_vec(), s.waiting.keys_view().to_vec(), s.ready.clone(), s.dying.items_view().to_vec()]
+        let sets: Vec<Vec<u64>> = [range_offsets(s.done), s.inflight.items_view().to_vec(), s.waiting.keys_view().to_vec(), s.ready.clone(), s.dying.items_view().to_vec()]
         for set in sets {
             for o in set {
                 if o < s.floor || o >= s.end { return "stream $i: offset $o outside ${s.floor}..${s.end}" }
@@ -603,6 +676,7 @@ priv fn audit(sub: Sub) -> str {
             if n >= sub.policy.max_attempts && !s.dying.contains(o) { return "stream $i: $o failed $n times and is not dead" }
         }
         if sub.mode == .Ordered && s.inflight.len() > 1 { return "stream $i: ${s.inflight.len()} in flight in ordered mode" }
+        if sub.mode == .Ordered && !s.inflight.is_empty() && s.owner.is_none() { return "stream $i: in flight with no owner" }
         let leased = loop (k: u64 = 0, acc: u64 = 0) {
             let keys = sub.leases.keys_view()
             if k == keys.len() { break acc }
@@ -615,6 +689,7 @@ priv fn audit(sub: Sub) -> str {
         let .Some(l) = sub.leases.lookup(t) else { continue }
         if !sub.streams[l.stream].inflight.contains(l.offset) { return "lease $t: offset ${l.offset} not in flight" }
         if l.attempt > sub.policy.max_attempts { return "lease $t: attempt ${l.attempt} over the limit" }
+        if sub.mode == .Ordered && sub.streams[l.stream].owner != .Some(l.consumer) { return "lease $t: held by ${l.consumer}, not the partition's owner" }
     }
     for c in sub.consumers.keys_view() {
         let .Some(info) = sub.consumers.lookup(c) else { continue }

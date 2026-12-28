@@ -1,0 +1,119 @@
+/// Client-side copies of the admin API's JSON answer types (`namespace arteria.cli`), so
+/// `ctl` and the TUI depend on the HTTP API shape, not on the broker package.
+namespace arteria.cli
+
+/// One topic as `GET /api/topics` shows it.
+@derive(std.Json, Eq, Show)
+pub struct TopicInfo {
+    pub name: str,
+    pub partitions: u16,
+    /// Records stored now, over all partitions.
+    pub messages: u64,
+    pub bytes: u64,
+    pub max_bytes: u64,
+    pub max_age_ms: u64,
+    pub published: u64,
+    pub expired: u64,
+}
+
+/// One subscription as `GET /api/subscriptions` shows it.
+@derive(std.Json, Eq, Show)
+pub struct SubscriptionInfo {
+    pub name: str,
+    pub topics: Vec<str>,
+    pub mode: str,
+    pub max_attempts: u16,
+    /// Messages stored and not done.
+    pub lag: u64,
+    pub in_flight: u64,
+    pub retrying: u64,
+    pub consumers: u64,
+    pub delivered: u64,
+    pub dead_lettered: u64,
+    /// Dead letters not redriven or purged yet.
+    pub dead_letters: u64,
+}
+
+/// One open connection as `GET /api/clients` shows it.
+@derive(std.Json, Eq, Show)
+pub struct ClientInfo {
+    pub id: u64,
+    pub name: str,
+    pub token: str,
+    /// `greeting`, `ready` or `closing`.
+    pub state: str,
+    pub connected_ms: u64,
+    pub unconfirmed: u64,
+    pub subscriptions: Vec<str>,
+}
+
+/// One cluster node as a node sees it (`GET /api/cluster`).
+@derive(std.Json, Eq, Show)
+pub struct PeerInfo {
+    pub node: str,
+    pub addr: str,
+    /// This node.
+    pub me: bool,
+    /// Its link is open (always for this node).
+    pub up: bool,
+    pub drain: bool,
+    /// Messages this node sent there as entry node.
+    pub forwarded: u64,
+    /// Messages that skipped it as owner because its link was down.
+    pub fallbacks: u64,
+    /// How long its link has been up or down.
+    pub state_ms: u64 = 0,
+    /// Requests sent to it and not answered yet.
+    pub in_flight: u64 = 0,
+    /// Publishes forwarded to it, counted by how long its confirm took.
+    pub forward_ms: Vec<u64> = [],
+    /// The sum of those times.
+    pub forward_sum_ms: u64 = 0,
+}
+
+/// This node's view of the cluster (`GET /api/cluster`).
+@derive(std.Json, Eq, Show)
+pub struct ClusterInfo {
+    /// This node's id; empty when the broker is not in a cluster.
+    pub node: str = "",
+    pub nodes: Vec<PeerInfo> = [],
+    /// Declares refused by a peer during topology merge.
+    pub conflicts: u64 = 0,
+    /// Client consumers this node runs on the cluster.
+    pub consumers: u64 = 0,
+}
+
+/// One log entry kept in the admin log history.
+@derive(std.Json, Eq, Show)
+pub struct LogEntry {
+    pub seq: u64,
+    pub ts_ms: u64,
+    pub level: str,
+    pub msg: str,
+    pub line: str,
+    pub event: str = "",
+    pub severity_number: u8 = 0,
+    pub fields: Vec<LogField> = [],
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub trace_flags: u8 = 0,
+}
+
+/// One canonical attribute of a kept log entry.
+@derive(std.Json, Eq, Show)
+pub struct LogField {
+    pub key: str,
+    pub value: str,
+}
+
+// ---- broker topic names ----
+
+/// Whether `name` is a topic the broker made.
+pub fn is_internal_topic(name: str) -> bool {
+    name.starts_with("$$")
+}
+
+/// The dead letter topic of subscription `sub`.
+pub fn dlq_name(sub: str) -> str {
+    "$$dlq.$sub"
+}

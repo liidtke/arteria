@@ -1,0 +1,64 @@
+/// The flush thread: runs the broker's group fsyncs (`FlushJob`) off the poll loop, so the loop
+/// keeps reading and storing publishes while the disk flushes (RabbitMQ's quorum queues do the
+/// same with their shared WAL process). One job at a time; the answer goes back on `done` and
+/// wakes the loop through its `Waker`.
+namespace arteria
+
+/// The flush thread's queues and the poll waker it signals when a flush is done.
+pub struct Flusher {
+    priv jobs: std.sync.Channel<FlushJob>,
+    priv done: std.sync.Channel<FlushDone>,
+    priv waker: std.sys.Waker,
+}
+
+/// A flusher that wakes the poll loop through `waker`.
+pub fn Flusher.new(move waker: std.sys.Waker) -> Flusher {
+    Flusher { jobs: std.sync.Channel.new<FlushJob>(0), done: std.sync.Channel.new<FlushDone>(0), waker }
+}
+
+/// Hands `job` to the flush thread, or gives it back once `stop` was called.
+pub fn Flusher.submit(f: Flusher, move job: FlushJob) -> Option<FlushJob> {
+    match f.jobs.try_send(move job) {
+        .Ok(_) => .None,
+        .Err(.Full { item }) => .Some(item),
+        .Err(.Closed { item }) => .Some(item),
+    }
+}
+
+/// The answers that came back since the last call.
+pub fn Flusher.take(f: Flusher) -> Vec<FlushDone> {
+    let out: Vec<FlushDone> = []
+    loop {
+        match f.done.try_recv() {
+            .Ok(d) => out.push(d),
+            .Err(_) => break,
+        }
+    }
+    out
+}
+
+/// No more jobs: the thread finishes the ones queued, then `flush_worker` returns.
+pub fn Flusher.stop(f: Flusher) {
+    std.sync.Channel.close(f.jobs)
+}
+
+/// Releases the queues and the waker, after `flush_worker` returned.
+pub fn Flusher.release(move f: Flusher) {
+    let Flusher { jobs, done, waker } = move f
+    std.sync.Channel.release<FlushJob>(move jobs)
+    std.sync.Channel.release<FlushDone>(move done)
+    waker.release()
+}
+
+/// The flush thread's loop: `fdatasync` every descriptor of a job at once
+/// (`arteria.fsio.sync_all`), time it, answer and wake the loop, until `stop`.
+pub fn flush_worker(f: Flusher) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let job = try { f.jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let started = std.sys.Clock.now()
+        let d = run_flush(job)
+        let ended = std.sys.Clock.now()
+        let _ = f.done.try_send(FlushDone { micros: (ended - std.num.min(ended, started)) / 1000, ..d })
+        f.waker.wake()
+    }
+}

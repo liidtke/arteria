@@ -81,7 +81,7 @@ These are small and can land first once the current working-tree changes are set
 
 | Area | Smell | Action |
 | --- | --- | --- |
-| `broker/topology.blood` (`Topology.load`) | `indexed_for_mut`: mutates `t.subscriptions[i]` element by element | Replace with `for sub in mut t.subscriptions { sub.topics = distinct_topics(sub.topics) }` (or the syntax accepted by Blood 0.0.23) and keep the existing test coverage. |
+| `broker/topology.blood` (`Topology.load`) | `indexed_for_mut`: mutates `t.subscriptions[i]` element by element | Replace with `for sub in mut t.subscriptions { sub.topics = distinct_topics(sub.topics) }` (or the syntax accepted by Blood 0.0.25) and keep the existing test coverage. |
 | `broker/core.blood` (`drop_last_topic`) | Three `silent_try_discard` warnings: ignored `try` results | Make the cleanup helper explicit: either propagate/catch and log each cleanup failure through the broker event log, or collect failures and emit one error event. No silent `let _ = try ...` on cleanup paths. |
 | `broker/core.blood` (`on_declare_topic`, `on_declare_subscription`) | `silent_try_discard` around topology cleanup/save handling | Handle the expected failure in a named `catch` or log it; keep the returned protocol error unambiguous. Add/adjust a failure-path test if the behavior changes. |
 | `broker/manage.blood` (`Broker.redrive`) | `silent_try_discard` around a cleanup/result path | Replace the discarded `try` with an explicit result and error event/answer so a failed cleanup is visible to the caller. |

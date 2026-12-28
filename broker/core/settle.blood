@@ -1,0 +1,472 @@
+namespace arteria
+
+// ---- settle ----
+
+/// Answers publishes whose records are durable, or that the sync policy does not wait for.
+priv fn reply_all(mut b: Broker, move publishes: Vec<Pending>) {
+    for taken in move publishes {
+        let publish = taken.clone()
+        let released = publish.outcomes.len()
+        b.out.push(publish_reply(publish.conn, publish.corr, publish.outcomes, released))
+    }
+}
+
+/// Starts a flush of every partition written since the last one, answering `batch` when it is
+/// done. Without anything to flush, answers it now.
+priv fn begin_flush(mut b: Broker, move batch: Vec<Pending>) -> Option<FlushJob> {
+    let parts: Vec<FlushPart> = []
+    for ti in b.dirty.items_view() {
+        for (p, point) in b.topics[ti].flush_points() {
+            parts.push(FlushPart { topic: ti, partition: p, point })
+        }
+    }
+    b.dirty.clear()
+    if parts.is_empty() {
+        reply_all(mut b, move batch)
+        return .None
+    }
+    let id = b.next_flush
+    b.next_flush += 1
+    let fds: Vec<i32> = [x.point.fd for x in parts]
+    b.flushing = .Some(Flush { id, parts, batch })
+    .Some(FlushJob { id, fds })
+}
+
+/// The commit step of a settle. Under `sync = "group"` the batch's publishes wait for a flush
+/// of what they wrote: one starts now unless one is running, in which case they wait for the
+/// next, so publishes are answered in order and a duplicate of a message that is being flushed
+/// is not confirmed before it. Under `"interval"` publishes are answered now and, with
+/// `interval`, a flush starts once `sync_interval_ms` has passed since the last.
+priv fn start_flush(mut b: Broker, now_ms: u64, interval: bool) -> Option<FlushJob> needs { std.sys.Fs } {
+    write_pending(mut b)
+    match b.cfg.sync {
+        .Off => {
+            b.dirty.clear()
+            reply_all(mut b, std.mem.take(mut b.pending))
+            .None
+        },
+        .Interval => {
+            reply_all(mut b, std.mem.take(mut b.pending))
+            if !interval || b.flushing.is_some() || b.dirty.is_empty() { return .None }
+            if now_ms - std.num.min(now_ms, b.last_log_sync_ms) < b.cfg.sync_interval_ms { return .None }
+            b.last_log_sync_ms = now_ms
+            begin_flush(mut b, [])
+        },
+        .Group => {
+            if b.flushing.is_some() { return .None }
+            begin_flush(mut b, std.mem.take(mut b.pending))
+        },
+    }
+}
+
+/// Writes the records the batch appended, one write per partition (`Log.write_pending`). A
+/// partition whose write failed forgot its unwritten records; their messages are refused.
+priv fn write_pending(mut b: Broker) needs { std.sys.Fs } {
+    let lost: Vec<Lost> = []
+    for ti in b.dirty.items_view() {
+        for (p, e) in b.topics[ti].write_pending() {
+            b.events.push(LogEvent.error(EVENT_STORAGE_WRITE_FAILED, "write failed", [("arteria.topic.name", b.topic_specs[ti].name.clone()), ("arteria.partition.index", "$p"), ("error.message", std.text.show(e))]))
+            lost.push(Lost { topic: ti, partition: p, from: b.topics[ti].next_offset(p), to: std.u64.MAX })
+        }
+    }
+    if lost.is_empty() { return }
+    let waiting = std.mem.take(mut b.pending)
+    refuse_lost(mut b, mut waiting, lost)
+    b.pending = waiting
+}
+
+/// Refuses (`Internal`) the stored messages of `publishes` that fall in `lost`, and forgets
+/// them in deduplication, so a resend stores them again.
+priv fn refuse_lost(mut b: Broker, mut publishes: Vec<Pending>, lost: [Lost]) {
+    if lost.is_empty() { return }
+    for i in 0..publishes.len() {
+        for j in 0..publishes[i].stored.len() {
+            let idx = publishes[i].stored[j].idx
+            let topic = publishes[i].stored[j].topic
+            let outcome = publishes[i].outcomes[idx]
+            if outcome.code != 0 { continue }
+            let hit = lost.any({ l => l.topic == topic && l.partition == outcome.partition && outcome.offset >= l.from && outcome.offset < l.to })
+            if !hit { continue }
+            publishes[i].outcomes[idx] = refused_with(.Internal)
+            if publishes[i].stored[j].fresh { b.published[topic] -= std.num.min(b.published[topic], 1) }
+            let key = publishes[i].stored[j].key.clone()
+            if !key.is_empty() && b.dedup.get_cloned(key) is .Some(seen) && seen.outcome == outcome { let _ = b.dedup.remove(key) }
+        }
+    }
+}
+
+/// Ends the running flush with the flusher's answer. A partition whose fsync failed under
+/// `sync = "group"` is cut back to its last good fsync (`Log.rollback`, so a retried fsync
+/// cannot pass off pages the kernel dropped), and the messages it lost are refused, in this
+/// flush's batch and in publishes waiting for the next. When the partition's segment rolled
+/// during the flush, the roll synced it after the failure and it cannot be cut: its messages
+/// in the batch are refused all the same, so a resend stores them again (a duplicate, never a
+/// loss). Under `"interval"` a failed topic is flushed again next time.
+priv fn finish_flush(mut b: Broker, move done: FlushDone) needs { std.sys.Fs } {
+    let .Some(f) = std.mem.take(mut b.flushing) else { return }
+    if f.id != done.id {
+        b.flushing = .Some(f)
+        return
+    }
+    let Flush { parts, batch, .. } = move f
+    let lost: Vec<Lost> = []
+    for k in 0..parts.len() {
+        let part = parts[k]
+        let failure: Option<str> = if k < done.failures.len() { done.failures[k].clone() } else { .Some("no answer from the flusher") }
+        let .Some(why) = failure else {
+            b.topics[part.topic].flushed_to(part.partition, part.point)
+            continue
+        }
+        let name = b.topic_specs[part.topic].name.clone()
+        b.events.push(LogEvent.error(EVENT_STORAGE_FSYNC_FAILED, "fsync failed", [("arteria.topic.name", name.clone()), ("arteria.partition.index", "${part.partition}"), ("error.message", why)]))
+        if b.cfg.sync != .Group {
+            let _ = b.dirty.insert(part.topic)
+            continue
+        }
+        if !b.topics[part.topic].still_last(part.partition, part.point) {
+            lost.push(Lost { topic: part.topic, partition: part.partition, from: 0, to: part.point.next_offset() })
+            continue
+        }
+        let undone: Result<(), arteria.store.Error> = try b.topics[part.topic].rollback_partition(part.partition)
+        if undone is .Err(e) {
+            // Stays dirty; its records past the last good fsync stay hidden from subscriptions.
+            let _ = b.dirty.insert(part.topic)
+            b.events.push(LogEvent.error(EVENT_STORAGE_ROLLBACK_FAILED, "rollback failed", [("arteria.topic.name", name), ("error.message", std.text.show(e))]))
+        }
+        lost.push(Lost { topic: part.topic, partition: part.partition, from: b.topics[part.topic].synced_next(part.partition), to: std.u64.MAX })
+    }
+    let answered = batch
+    refuse_lost(mut b, mut answered, lost)
+    let waiting = std.mem.take(mut b.pending)
+    refuse_lost(mut b, mut waiting, lost)
+    b.pending = waiting
+    reply_all(mut b, move answered)
+}
+
+/// Runs `job`: `fdatasync` on its descriptors at once (`arteria.fsio.sync_all`). The flush
+/// thread calls it, and so do the test hooks `settle_now` and `sync_due_now` in place.
+pub fn run_flush(move job: FlushJob) -> FlushDone needs { std.sys.Fs, std.tasks.Tasks } {
+    let failures: Vec<Option<str>> = []
+    for r in arteria.fsio.sync_all(job.fds) {
+        failures.push(if r is .Some(e) { .Some(std.text.show(e)) } else { .None })
+    }
+    FlushDone { id: job.id, failures }
+}
+
+/// Runs `job` here and now, for `settle_now` and `sync_due_now`.
+priv fn flush_inline(mut b: Broker, move job: Option<FlushJob>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(j) = job else { return }
+    finish_flush(mut b, run_flush(j))
+}
+
+priv fn first_refusal(outcomes: [arteria.wire.Outcome]) -> Option<u16> {
+    for o in outcomes {
+        if o.code != 0 { return .Some(o.code) }
+    }
+    .None
+}
+
+/// The answer to a `PUBLISH` from `conn` once every message has an outcome: `CONFIRM` with
+/// them; for `corr` 0 nothing when all were stored, else one `ERROR` with the first refusal.
+/// The broker and the cluster router both answer through it, moving `outcomes` into `CONFIRM`.
+pub fn publish_reply(conn: u64, corr: u32, move outcomes: Vec<arteria.wire.Outcome>, released: u64) -> Out {
+    if corr != 0 { return Out { conn, frame: .Some(arteria.wire.Frame { corr, body: .Confirm(outcomes) }), released } }
+    let .Some(first) = first_refusal(outcomes) else { return Out { conn, frame: .None, released } }
+    let code = arteria.wire.Code.from_u16(first) ?? arteria.wire.Code.Internal
+    Out { conn, frame: .Some(arteria.wire.Frame { corr: 0, body: .Error { code, text: "publish refused" } }), released }
+}
+
+priv fn delivery(b: Broker, si: u64, move a: arteria.subs.Assign) -> Option<arteria.wire.Delivery> needs { std.sys.Fs } {
+    let ti = b.subs[si].stream_topics[a.stream]
+    let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(a.partition, a.offset, 1, 0)
+    let .Ok(records) = got else { return .None }
+    let .Some(r) = records.try_pop() else { return .None }
+    if r.offset != a.offset { return .None }
+    .Some(arteria.wire.Delivery {
+        tag: a.tag,
+        subscription: b.subs[si].spec.name.clone(),
+        topic: a.topic,
+        partition: a.partition,
+        offset: a.offset,
+        attempt: a.attempt,
+        timestamp_ms: r.timestamp_ms,
+        id: r.id,
+        key: r.key,
+        headers: r.headers,
+        body: r.body,
+    })
+}
+
+/// The broker is stopping: from now on `settle_async` confirms and journals but delivers nothing, so
+/// no message goes out that the stop would hand back at once.
+pub fn Broker.stop_delivering(mut b: Broker) {
+    b.draining = true
+}
+
+/// Hands out what consumers have credit for.
+priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
+    if b.draining { return }
+    for si in 0..b.subs.len() {
+        b.subs[si].sub.tick(now_ms)
+        let counter = (si << TAG_BITS) | b.next_tag
+        let start = counter
+        let blocked: Vec<u64> = []
+        if !b.paused_conns.is_empty() {
+            for c in b.subs[si].sub.consumer_ids_view() {
+                if b.paused_conns.contains(consumer_conn(c)) { blocked.push(c) }
+            }
+        }
+        let assigned = if blocked.is_empty() { b.subs[si].sub.pump(now_ms, mut counter) } else { b.subs[si].sub.pump_blocked(now_ms, mut counter, blocked) }
+        b.next_tag = (b.next_tag + (counter - start)) & ((1 << TAG_BITS) - 1)
+        if b.next_tag == 0 { b.next_tag = 1 }
+        for a in move assigned {
+            let tag = a.tag
+            let consumer = a.consumer
+            match delivery(b, si, move a) {
+                .Some(d) => {
+                    b.subs[si].delivered += 1
+                    let body: arteria.wire.Body = match peer_cid(consumer) {
+                        .Some(cid) => .PeerDeliver { consumer: cid, delivery: d },
+                        .None => .Deliver(d),
+                    }
+                    b.out.push(Out { conn: consumer_conn(consumer), frame: .Some(arteria.wire.Frame { corr: 0, body }) })
+                },
+                // Deleted by retention since the subscription saw it: nothing to deliver.
+                .None => {
+                    let _ = b.subs[si].sub.ack(tag, consumer)
+                },
+            }
+        }
+    }
+}
+
+/// Tells each peer link once about a consumer that has no window left while a message waits
+/// for it (`PEER_BLOCKED`), so its entry node can move credit there.
+priv fn report_blocked(mut b: Broker) {
+    for si in 0..b.subs.len() {
+        for c in b.subs[si].sub.consumer_ids_view() {
+            let .Some(cid) = peer_cid(c) else { continue }
+            if b.blocked.contains(c) || !b.subs[si].sub.starved(c) { continue }
+            let _ = b.blocked.insert(c)
+            b.out.push(Out { conn: consumer_conn(c), frame: .Some(arteria.wire.Frame { corr: 0, body: .PeerBlocked(cid) }) })
+        }
+    }
+}
+
+priv fn dead_headers(d: arteria.subs.Dead, r: arteria.store.Record, now_ms: u64) -> Vec<arteria.wire.Header> {
+    let hs = r.headers.clone()
+    hs.push(arteria.wire.Header { key: "x-topic", value: d.topic.clone() })
+    hs.push(arteria.wire.Header { key: "x-partition", value: "${d.partition}" })
+    hs.push(arteria.wire.Header { key: "x-offset", value: "${d.offset}" })
+    hs.push(arteria.wire.Header { key: "x-attempts", value: "${d.attempts}" })
+    hs.push(arteria.wire.Header { key: "x-reason", value: d.reason[0..d.reason.floor_char_boundary(std.num.min(d.reason.len(), 1000))].clone() })
+    hs.push(arteria.wire.Header { key: "x-dead-at", value: "$now_ms" })
+    hs
+}
+
+/// Copies dead letters into each subscription's `$dlq` topic, syncs it, then marks them done.
+priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
+    for si in 0..b.subs.len() {
+        let dead = b.subs[si].sub.take_dead()
+        if dead.is_empty() { continue }
+        let dlq = b.topic_index.lookup(dlq_name(b.subs[si].spec.name)) ?? continue
+        let written: Vec<(arteria.subs.Dead, TraceContext)> = []
+        for letter in move dead {
+            let ti = b.topic_index.lookup(letter.topic) ?? continue
+            let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(letter.partition, letter.offset, 1, 0)
+            let records: Vec<arteria.store.Record> = match move got {
+                .Ok(found) => found,
+                .Err(_) => [],
+            }
+            let .Some(record) = records.try_pop() else {
+                // Gone already: nothing to keep.
+                written.push((letter, TraceContext {}))
+                continue
+            }
+            let trace = trace_of_headers(record.headers)
+            let headers = dead_headers(letter, record, now_ms)
+            let copy = arteria.wire.Message { topic: dlq_name(b.subs[si].spec.name), key: record.key, id: record.id, headers, body: record.body }
+            let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[dlq].append(now_ms, copy)
+            // A full dead letter topic keeps the message in its subscription; it is retried next time.
+            if put.is_ok() { written.push((letter, trace)) } else { b.subs[si].sub.restore_dead(letter) }
+        }
+        let synced: Result<(), arteria.store.Error> = try b.topics[dlq].sync()
+        if synced is .Err(err) {
+            // Cut what this round appended, so the retry next time does not copy it twice.
+            let undone: Result<(), arteria.store.Error> = try b.topics[dlq].rollback()
+            let rolled = if undone is .Err(undo_err) { std.text.show(undo_err) } else { "" }
+            b.events.push(LogEvent.error(EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED, "dead letter write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err)), ("arteria.rollback_error", rolled)]))
+        }
+        for item in move written {
+            let letter = item.0
+            let trace = item.1
+            if synced.is_ok() {
+                b.subs[si].sub.dead_written(letter.stream, letter.offset)
+                b.subs[si].dead += 1
+                let fields: Vec<(str, str)> = [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("arteria.topic.name", letter.topic.clone()), ("arteria.partition.index", "${letter.partition}"), ("arteria.offset", "${letter.offset}"), ("arteria.attempts", "${letter.attempts}"), ("arteria.reason", letter.reason.clone())]
+                let event = LogEvent.warn(EVENT_MESSAGE_DEAD_LETTERED, "dead-lettered", fields)
+                b.events.push(LogEvent { trace_id: trace.trace_id, span_id: trace.span_id, trace_flags: trace.trace_flags, ..event })
+            } else {
+                b.subs[si].sub.restore_dead(letter)
+            }
+        }
+    }
+}
+
+/// Journals each subscription's changes; syncs the journals at most every 200 ms, since a lost
+/// ack only means a redelivery, all at once like `commit`.
+priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let due = now_ms - std.num.min(now_ms, b.last_state_sync_ms) >= JOURNAL_SYNC_MS
+    let problems: Vec<LogEvent> = []
+    let appended: Vec<bool> = []
+    for e in mut b.subs {
+        let changes = e.sub.take_changes()
+        let put: Result<(), arteria.subs.StateError> = try e.state.append(changes)
+        if put is .Err(err) {
+            // Kept for the next batch: a lost change would bring back a finished message.
+            e.sub.untake_changes(changes)
+            problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", e.spec.name.clone()), ("error.message", std.text.show(err))]))
+        }
+        appended.push(put.is_ok())
+    }
+    if due && b.cfg.sync != .Off {
+        let fds: Vec<i32> = []
+        let owners: Vec<u64> = []
+        for i in 0..b.subs.len() {
+            if appended[i] && b.subs[i].state.unsynced() is .Some(fd) {
+                fds.push(fd)
+                owners.push(i)
+            }
+        }
+        let results = arteria.fsio.sync_all(fds)
+        for k in 0..results.len() {
+            let i = owners[k]
+            match results[k] {
+                .None => b.subs[i].state.mark_synced(),
+                .Some(err) => problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[i].spec.name.clone()), ("error.message", std.text.show(err))])),
+            }
+        }
+    }
+    for i in 0..b.subs.len() {
+        if !appended[i] || !b.subs[i].state.should_checkpoint() { continue }
+        let snap = b.subs[i].sub.snapshot()
+        let put: Result<(), arteria.subs.StateError> = try b.subs[i].state.checkpoint(snap)
+        if put is .Err(err) { problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[i].spec.name.clone()), ("error.message", std.text.show(err))])) }
+    }
+    for p in move problems {
+        b.events.push(p)
+    }
+    if due { b.last_state_sync_ms = now_ms }
+}
+
+/// The dead letter floor when `topic` is a subscription's `$dlq` topic.
+priv fn dlq_floor_of(b: Broker, topic: str) -> Option<u64> {
+    let .Some(sub) = dlq_subscription(topic) else { return .None }
+    let .Some(si) = b.sub_index.lookup(sub) else { return .None }
+    .Some(b.subs[si].dlq_floor)
+}
+
+/// Every 10 s: deletes segments every subscription is past, and segments past their age.
+priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
+    if now_ms - std.num.min(now_ms, b.last_retention_ms) < RETENTION_EVERY_MS { return }
+    // Deleting a segment closes its descriptor, which a running flush may be using.
+    if b.flushing.is_some() { return }
+    b.last_retention_ms = now_ms
+    for ti in 0..b.topics.len() {
+        let name = b.topic_specs[ti].name.clone()
+        for p in 0..b.topics[ti].partitions() {
+            let floor: Option<u64> = loop (si: u64 = 0, acc: Option<u64> = .None) {
+                if si == b.subs.len() { break acc }
+                let f: Option<u64> = if b.subs[si].sub.stream_of(name, p) is .Some(i) { .Some(b.subs[si].sub.floor(i)) } else { .None }
+                let next: Option<u64> = match (acc, f) {
+                    (.Some(x), .Some(y)) => .Some(std.num.min(x, y)),
+                    (.None, y) => y,
+                    (x, .None) => x,
+                }
+                continue(si + 1, next)
+            }
+            // A dead letter topic is kept down to its floor: what was redriven or purged.
+            let kept: Option<u64> = if floor.is_some() { floor } else { dlq_floor_of(b, name) }
+            if kept is .Some(f) {
+                try { let _ = b.topics[ti].release_before(p, f)? } catch { err => b.events.push(LogEvent.error(EVENT_STORAGE_RETENTION_FAILED, "retention failed", [("arteria.topic.name", name.clone()), ("error.message", std.text.show(err))])) }
+            }
+        }
+        let age = b.topic_specs[ti].max_age_ms
+        if age > 0 && now_ms > age {
+            try {
+                let n = b.topics[ti].expire_before(now_ms - age)?
+                if n > 0 {
+                    b.expired[ti] += n
+                    b.events.push(LogEvent.warn(EVENT_MESSAGE_EXPIRED, "expired by max_age", [("arteria.topic.name", name.clone()), ("arteria.records", "$n")]))
+                }
+            } catch { err => b.events.push(LogEvent.error(EVENT_STORAGE_EXPIRY_FAILED, "expiry failed", [("arteria.topic.name", name.clone()), ("error.message", std.text.show(err))])) }
+        }
+    }
+    for e in mut b.subs {
+        for i in 0..e.sub.stream_count() {
+            let ti = b.topic_index.lookup(e.sub.topic(i)) ?? continue
+            e.sub.set_start(i, b.topics[ti].start(e.sub.partition(i)))
+        }
+    }
+}
+
+/// Test hook: `settle_async` with its flush run in place before the confirms, so a test gets
+/// in one call what the server gets over a settle, the flush thread and the next settle.
+priv fn settle_now(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, std.tasks.Tasks } {
+    let job = start_flush(mut b, now_ms, false)
+    flush_inline(mut b, job)
+    settle_rest(mut b, now_ms)
+}
+
+/// `settle` without waiting for the fsync: returns the frames to send and the flush to run, if
+/// one started. The flusher runs it while the loop goes on reading and storing publishes, which
+/// wait for the next flush; `flushed` hands back its answer, and the confirms it brings go out
+/// with the next settle. Under `sync = "interval"` it starts the interval flush instead.
+pub fn Broker.settle_async(mut b: Broker, now_ms: u64) -> (Vec<Out>, Option<FlushJob>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let job = start_flush(mut b, now_ms, true)
+    (settle_rest(mut b, now_ms), job)
+}
+
+/// The flusher finished `done`: applies it and counts its time in `arteria_fsync_seconds`.
+pub fn Broker.flushed(mut b: Broker, move done: FlushDone) needs { std.sys.Fs } {
+    b.fsync_micros.observe(done.micros)
+    finish_flush(mut b, done)
+}
+
+/// Whether a flush from `settle_async` is still running.
+pub fn Broker.flushing(b: Broker) -> bool {
+    b.flushing.is_some()
+}
+
+/// Counts one settle of `us` microseconds in `arteria_settle_seconds`; the server times them.
+pub fn Broker.observe_settle(mut b: Broker, us: u64) {
+    b.settle_micros.observe(us)
+}
+
+priv fn settle_rest(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, std.tasks.Tasks } {
+    // Under group commit subscriptions only see records an fsync made durable.
+    let durable = b.cfg.sync == .Group
+    for e in mut b.subs {
+        for i in 0..e.sub.stream_count() {
+            let ti = e.stream_topics[i]
+            let p = e.sub.partition(i)
+            e.sub.set_end(i, if durable { b.topics[ti].synced_next(p) } else { b.topics[ti].next_offset(p) })
+        }
+    }
+    deliver(mut b, now_ms)
+    report_blocked(mut b)
+    bury(mut b, now_ms)
+    journal(mut b, now_ms)
+    retain(mut b, now_ms)
+    std.mem.take(mut b.out)
+}
+
+/// Test hook: the interval flush of `settle_async`, run in place. Under `sync = "interval"`,
+/// fsyncs the topics written since the last fsync once `sync_interval_ms` has passed; a topic
+/// that fails to sync is tried again next time.
+priv fn sync_due_now(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    if b.cfg.sync != .Interval { return }
+    let job = start_flush(mut b, now_ms, true)
+    flush_inline(mut b, job)
+}
+

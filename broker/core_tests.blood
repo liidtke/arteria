@@ -11,7 +11,7 @@ priv fn test_cfg() -> Config {
 }
 
 priv fn open_broker() -> Broker needs { std.sys.Fs } fails { OpenError } {
-    Broker.open(test_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+    Broker.open(test_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
 }
 
 priv fn msg(topic: str, n: u64) -> arteria.wire.Message {
@@ -53,7 +53,7 @@ priv fn setup(mut b: Broker) needs { std.sys.Fs, std.tasks.Tasks } {
     let topics: Vec<str> = ["T"]
     req(mut b, 1, 0, 2, .DeclareSubscription { name: "works-a", topics: topics.clone(), mode: .Shared, retry: arteria.wire.Retry { max_attempts: 2, min_ms: 10, max_ms: 10 } }, 0)
     req(mut b, 1, 0, 3, .DeclareSubscription { name: "works-b", topics, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
-    let _ = b.settle(0)
+    let _ = settle_now(mut b, 0)
 }
 
 test "publish is confirmed after the batch settles, then delivered and acked" {
@@ -61,14 +61,14 @@ test "publish is confirmed after the batch settles, then delivered and acked" {
         let b = open_broker()?
         setup(mut b)
         req(mut b, 1, 0, 7, .Publish([msg("T", 1), msg("T", 2)]), 100)
-        let outs = b.settle(100)
+        let outs = settle_now(mut b, 100)
         let confirms = to(outs, 1)
         assert confirms.len() == 1 && confirms[0].corr == 7
         let .Confirm(outcomes) = confirms[0].body else { fail OpenError { text: "no confirm" } }
         assert outcomes.len() == 2 && outcomes[0].code == 0 && outcomes[1].code == 0
         assert outs[0].released == 2
         req(mut b, 2, 1, 8, .Subscribe { subscription: "works-a", credit: 10 }, 100)
-        let got = to(b.settle(100), 2)
+        let got = to(settle_now(mut b, 100), 2)
         assert is_ok(got[0], 8)
         let ds = deliveries(got)
         assert ds.len() == 2
@@ -76,7 +76,7 @@ test "publish is confirmed after the batch settles, then delivered and acked" {
         assert ds[0].headers[0].value == "T"
         assert b.lag("works-a") == 2
         req(mut b, 2, 1, 9, .Ack([ds[0].tag, ds[1].tag]), 100)
-        assert is_ok(to(b.settle(100), 2)[0], 9)
+        assert is_ok(to(settle_now(mut b, 100), 2)[0], 9)
         assert b.lag("works-a") == 0
         assert b.lag("works-b") == 2
         b.close()
@@ -89,11 +89,11 @@ test "two subscriptions both get every message; consumers in one subscription sp
         setup(mut b)
         let batch: Vec<arteria.wire.Message> = [msg("T", 1), msg("T", 2), msg("T", 3), msg("T", 4)]
         req(mut b, 1, 0, 7, .Publish(batch), 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
         req(mut b, 3, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
         req(mut b, 4, 0, 1, .Subscribe { subscription: "works-b", credit: 10 }, 0)
-        let outs = b.settle(0)
+        let outs = settle_now(mut b, 0)
         let a2 = deliveries(to(outs, 2))
         let a3 = deliveries(to(outs, 3))
         let b4 = deliveries(to(outs, 4))
@@ -117,14 +117,81 @@ test "a repeated message id gets the first outcome and is stored once" {
         let b = open_broker()?
         setup(mut b)
         req(mut b, 1, 0, 1, .Publish([msg("T", 5)]), 0)
-        let first = to(b.settle(0), 1)
+        let first = to(settle_now(mut b, 0), 1)
         req(mut b, 1, 0, 2, .Publish([msg("T", 5), msg("T", 5)]), 10)
-        let again = to(b.settle(10), 1)
+        let again = to(settle_now(mut b, 10), 1)
         let .Confirm(a) = first[0].body else { fail OpenError { text: "" } }
         let .Confirm(c) = again[0].body else { fail OpenError { text: "" } }
         assert c[0] == a[0] && c[1] == a[0]
         assert b.stored("T") == 1
         b.close()
+    }
+}
+
+priv fn open_broker_at(now_ms: u64) -> Broker needs { std.sys.Fs } fails { OpenError } {
+    Broker.open(test_cfg(), std.crypto.SipKey.from_bytes([0; 16]), now_ms)?
+}
+
+priv fn confirmed(frames: [arteria.wire.Frame]) -> Vec<arteria.wire.Outcome> {
+    for f in frames {
+        if f.body is .Confirm(o) { return o.clone() }
+    }
+    []
+}
+
+test "deduplication remembers ids across a restart within its window" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 5), msg("T", 6)]), 1000)
+        let first = confirmed(to(settle_now(mut b, 1000), 1))
+        b.close()
+        // The outbox replays both after the restart, plus one it never sent.
+        let again = open_broker_at(60_000)?
+        req(mut again, 1, 0, 1, .Publish([msg("T", 6), msg("T", 5), msg("T", 7)]), 60_000)
+        let replay = confirmed(to(settle_now(mut again, 60_000), 1))
+        assert replay.len() == 3 && replay[0] == first[1] && replay[1] == first[0]
+        assert again.stored("T") == 3
+        again.close()
+        // Past the window (10 min by default) the ids are forgotten, as without a restart.
+        let late = open_broker_at(1000 + 600_001)?
+        req(mut late, 1, 0, 1, .Publish([msg("T", 5)]), 1000 + 600_001)
+        let _ = settle_now(mut late, 1000 + 600_001)
+        assert late.stored("T") == 4
+        late.close()
+    }
+}
+
+test "deduplication after a power loss remembers only what the disk kept" {
+    provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 5)]), 1000)
+        let first = confirmed(to(settle_now(mut b, 1000), 1))
+        std.sim.Env.disk_crash()
+        let again = open_broker_at(2000)?
+        req(mut again, 1, 0, 1, .Publish([msg("T", 5)]), 2000)
+        let replay = confirmed(to(settle_now(mut again, 2000), 1))
+        // Confirmed under group sync, so it survived and the resend is a duplicate.
+        assert replay == first
+        assert again.stored("T") == 1
+        again.close()
+    }
+    provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 5)]), 1000)
+        let first = confirmed(to(settle_now(mut b, 1000), 1))
+        assert first.len() == 1 && first[0].code == 0
+        // Under sync interval the confirm came before the fsync, and the crash lost the record:
+        // the resend is stored again rather than answered from an id the disk does not have.
+        std.sim.Env.disk_crash()
+        let again = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 2000)?
+        assert again.stored("T") == 0
+        req(mut again, 1, 0, 1, .Publish([msg("T", 5)]), 2000)
+        let _ = settle_now(mut again, 2000)
+        assert again.stored("T") == 1
+        again.close()
     }
 }
 
@@ -135,7 +202,7 @@ test "tokens are limited to what they may publish, consume and declare" {
         req(mut b, 2, 1, 1, .Publish([msg("T", 1)]), 0)
         req(mut b, 2, 1, 2, .DeclareTopic { name: "U", partitions: 0, max_bytes: 0, max_age_ms: 0 }, 0)
         req(mut b, 2, 1, 3, .Subscribe { subscription: "other", credit: 1 }, 0)
-        let got = to(b.settle(0), 2)
+        let got = to(settle_now(mut b, 0), 2)
         assert code_of(got[0]) == .Some(arteria.wire.Code.Denied)
         assert code_of(got[1]) == .Some(arteria.wire.Code.Denied)
         let .Confirm(o) = got[2].body else { fail OpenError { text: "" } }
@@ -157,7 +224,7 @@ test "declares that differ are refused, the same declare again is accepted" {
         req(mut b, 1, 0, 5, .DeclareSubscription { name: "works-c", topics: missing, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
         req(mut b, 1, 0, 6, .DeclareTopic { name: "..", partitions: 0, max_bytes: 0, max_age_ms: 0 }, 0)
         req(mut b, 1, 0, 7, .Publish([msg("Nope", 1)]), 0)
-        let got = to(b.settle(0), 1)
+        let got = to(settle_now(mut b, 0), 1)
         assert is_ok(got[0], 1)
         assert code_of(got[1]) == .Some(arteria.wire.Code.Conflict)
         assert code_of(got[2]) == .Some(arteria.wire.Code.Conflict)
@@ -175,16 +242,16 @@ test "a nacked message is retried, then dead-lettered with its reason" {
         let b = open_broker()?
         setup(mut b)
         req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         req(mut b, 2, 0, 2, .Subscribe { subscription: "works-a", credit: 1 }, 0)
-        let d1 = deliveries(to(b.settle(0), 2))
+        let d1 = deliveries(to(settle_now(mut b, 0), 2))
         assert d1.len() == 1 && d1[0].attempt == 1
         req(mut b, 2, 0, 3, .Nack { tag: d1[0].tag, action: .Retry, delay_ms: 0, reason: "db down" }, 0)
-        assert deliveries(to(b.settle(5), 2)).is_empty()
-        let d2 = deliveries(to(b.settle(20), 2))
+        assert deliveries(to(settle_now(mut b, 5), 2)).is_empty()
+        let d2 = deliveries(to(settle_now(mut b, 20), 2))
         assert d2.len() == 1 && d2[0].attempt == 2
         req(mut b, 2, 0, 4, .Nack { tag: d2[0].tag, action: .Retry, delay_ms: 0, reason: "still down" }, 20)
-        let _ = b.settle(20)
+        let _ = settle_now(mut b, 20)
         assert b.lag("works-a") == 0
         assert b.stored("$$dlq.works-a") == 1
         assert b.lag("works-b") == 1
@@ -199,13 +266,13 @@ test "dead-lettered logs keep the message trace context" {
         let headers: Vec<arteria.wire.Header> = [arteria.wire.Header { key: "traceparent", value: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01" }]
         let traced = arteria.wire.Message { topic: "T", id: arteria.wire.Id { hi: 9, lo: 1 }, headers, body: std.bytes.of_str("m1") }
         req(mut b, 1, 0, 1, .Publish([traced]), 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         let _ = b.take_events()
         req(mut b, 2, 0, 2, .Subscribe { subscription: "works-a", credit: 1 }, 0)
-        let ds = deliveries(to(b.settle(0), 2))
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
         assert ds.len() == 1
         req(mut b, 2, 0, 3, .Nack { tag: ds[0].tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         let events = b.take_events()
         let logged = events.filter { e => e.event == EVENT_MESSAGE_DEAD_LETTERED }
         assert logged.len() == 1 && logged[0].trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" && logged[0].span_id == "00f067aa0ba902b7" && logged[0].trace_flags == 1
@@ -218,7 +285,7 @@ test "a publish with corr 0 gets no frame but frees its window" {
         let b = open_broker()?
         setup(mut b)
         req(mut b, 1, 0, 0, .Publish([msg("T", 1), msg("T", 2)]), 0)
-        let outs = b.settle(0)
+        let outs = settle_now(mut b, 0)
         assert outs.len() == 1 && outs[0].frame.is_none() && outs[0].released == 2
         b.close()
     }
@@ -229,16 +296,16 @@ test "a disconnected consumer's messages go to another consumer" {
         let b = open_broker()?
         setup(mut b)
         req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 1 }, 0)
-        assert deliveries(to(b.settle(0), 2)).len() == 1
+        assert deliveries(to(settle_now(mut b, 0), 2)).len() == 1
         req(mut b, 3, 0, 1, .Subscribe { subscription: "works-a", credit: 1 }, 0)
-        assert deliveries(to(b.settle(0), 3)).is_empty()
+        assert deliveries(to(settle_now(mut b, 0), 3)).is_empty()
         b.disconnect(2, 0)
-        let later = deliveries(to(b.settle(100), 3))
+        let later = deliveries(to(settle_now(mut b, 100), 3))
         assert later.len() == 1 && later[0].attempt == 2
         req(mut b, 2, 0, 9, .Ack([later[0].tag]), 100)
-        assert code_of(to(b.settle(100), 2)[0]) == .Some(arteria.wire.Code.UnknownTag)
+        assert code_of(to(settle_now(mut b, 100), 2)[0]) == .Some(arteria.wire.Code.UnknownTag)
         b.close()
     }
 }
@@ -248,15 +315,15 @@ test "after a restart unacked messages come back and acked ones do not" {
         let b = open_broker()?
         setup(mut b)
         req(mut b, 1, 0, 1, .Publish([msg("T", 1), msg("T", 2), msg("T", 3)]), 0)
-        let _ = b.settle(0)
+        let _ = settle_now(mut b, 0)
         req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
-        let ds = deliveries(to(b.settle(0), 2))
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
         req(mut b, 2, 0, 2, .Ack([ds[0].tag]), 0)
-        let _ = b.settle(1000)
+        let _ = settle_now(mut b, 1000)
         b.close()
         let again = open_broker()?
         req(mut again, 5, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 2000)
-        let back = deliveries(to(again.settle(2000), 5))
+        let back = deliveries(to(settle_now(mut again, 2000), 5))
         assert back.len() == 2
         for d in back {
             assert d.id.lo != ds[0].id.lo
@@ -274,14 +341,14 @@ test "topics and subscriptions in the config file exist at start" {
             subscriptions: [SubscriptionConfig { name: "works-x", topics }],
             ..test_cfg()
         }
-        let b = Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]))?
+        let b = Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]), 0)?
         req(mut b, 1, 0, 1, .Publish([msg("Configured", 1)]), 0)
         req(mut b, 2, 0, 2, .Subscribe { subscription: "works-x", credit: 1 }, 0)
-        let outs = b.settle(0)
+        let outs = settle_now(mut b, 0)
         assert deliveries(to(outs, 2)).len() == 1
         b.close()
         let changed = Config { topics: [TopicConfig { name: "Configured", partitions: 4 }], ..test_cfg() }
-        let refused: Result<Broker, OpenError> = try Broker.open(changed, std.crypto.SipKey.from_bytes([0; 16]))
+        let refused: Result<Broker, OpenError> = try Broker.open(changed, std.crypto.SipKey.from_bytes([0; 16]), 0)
         let was_refused = match move refused {
             .Ok(x) => {
                 x.close()
@@ -299,17 +366,17 @@ priv fn interval_cfg() -> Config {
 
 test "sync interval confirms before the fsync and makes the batch durable once the interval passes" {
     provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
-        let b = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        let b = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
         setup(mut b)
         req(mut b, 1, 0, 7, .Publish([msg("T", 1), msg("T", 2)]), 0)
-        let confirms = to(b.settle(0), 1)
+        let confirms = to(settle_now(mut b, 0), 1)
         assert confirms.len() == 1 && confirms[0].body is .Confirm(_)
-        b.sync_due(50)
+        sync_due_now(mut b, 50)
         req(mut b, 1, 0, 8, .Publish([msg("T", 3)]), 120)
-        let _ = b.settle(120)
-        b.sync_due(120)
+        let _ = settle_now(mut b, 120)
+        sync_due_now(mut b, 120)
         std.sim.Env.disk_crash()
-        let again = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        let again = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
         assert again.stored("T") == 3
         again.close()
     }
@@ -319,25 +386,25 @@ test "sync interval confirms before the fsync and makes the batch durable once t
 /// fsynced, then two more after the restart. Returns how many of the first two survived.
 priv fn interval_crash(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { OpenError } {
     std.sim.TapeCtrl.seed(seed)
-    let b = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+    let b = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
     setup(mut b)
     // Make the declares durable, then confirm, deliver and ack two records not fsynced yet.
-    b.sync_due(1000)
+    sync_due_now(mut b, 1000)
     req(mut b, 1, 0, 1, .Publish([msg("T", 1), msg("T", 2)]), 1000)
-    let _ = b.settle(1000)
+    let _ = settle_now(mut b, 1000)
     req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 1000)
-    let ds = deliveries(to(b.settle(1000), 2))
+    let ds = deliveries(to(settle_now(mut b, 1000), 2))
     assert ds.len() == 2
     req(mut b, 2, 0, 2, .Ack([ds[0].tag, ds[1].tag]), 1000)
     // The journal syncs the acks (every 200 ms); the records are only in the page cache.
-    let _ = b.settle(1300)
+    let _ = settle_now(mut b, 1300)
     std.sim.Env.disk_crash()
-    let again = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+    let again = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
     let survived = again.stored("T")
     req(mut again, 1, 0, 1, .Publish([msg("T", 3), msg("T", 4)]), 2000)
-    let _ = again.settle(2000)
+    let _ = settle_now(mut again, 2000)
     req(mut again, 5, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 2000)
-    let back = deliveries(to(again.settle(2000), 5))
+    let back = deliveries(to(settle_now(mut again, 2000), 5))
     // The new records are delivered, whatever offsets they took; acked survivors are not.
     let ids: Vec<u64> = [d.id.lo for d in back]
     assert ids.contains(3) && ids.contains(4)
@@ -381,12 +448,12 @@ priv fn blocked_of(frames: [arteria.wire.Frame]) -> Vec<u32> {
 
 test "one peer link carries two consumers of one subscription" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
-        let b = Broker.open(peer_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        let b = Broker.open(peer_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
         setup(mut b)
         req(mut b, 5, 2, 1, .PeerSubscribe { consumer: 1, subscription: "works-a", credit: 1 }, 0)
         req(mut b, 5, 2, 2, .PeerSubscribe { consumer: 2, subscription: "works-a", credit: 1 }, 0)
         req(mut b, 1, 0, 3, .Publish([msg("T", 1), msg("T", 2), msg("T", 3)]), 0)
-        let got = to(b.settle(0), 5)
+        let got = to(settle_now(mut b, 0), 5)
         assert is_ok(got[0], 1) && is_ok(got[1], 2)
         let ds = peer_deliveries(got)
         assert ds.len() == 2
@@ -395,12 +462,12 @@ test "one peer link carries two consumers of one subscription" {
         let bl = blocked_of(got)
         bl.sort()
         assert bl == [1, 2]
-        assert blocked_of(to(b.settle(0), 5)).is_empty()
+        assert blocked_of(to(settle_now(mut b, 0), 5)).is_empty()
         // Tags are per link: another connection cannot ack them.
         req(mut b, 1, 0, 4, .Ack([ds[0].1.tag]), 0)
-        assert code_of(to(b.settle(0), 1)[0]) == .Some(.UnknownTag)
+        assert code_of(to(settle_now(mut b, 0), 1)[0]) == .Some(.UnknownTag)
         req(mut b, 5, 2, 5, .Ack([ds[0].1.tag]), 0)
-        let next = to(b.settle(0), 5)
+        let next = to(settle_now(mut b, 0), 5)
         assert is_ok(next[0], 5)
         let more = peer_deliveries(next)
         assert more.len() == 1 && more[0].0 == ds[0].0
@@ -409,7 +476,7 @@ test "one peer link carries two consumers of one subscription" {
         b.disconnect(5, 10)
         assert b.lag("works-a") == 2
         req(mut b, 6, 0, 6, .Subscribe { subscription: "works-a", credit: 10 }, 1000)
-        let again = deliveries(to(b.settle(1000), 6))
+        let again = deliveries(to(settle_now(mut b, 1000), 6))
         assert again.len() == 2
         assert again[0].attempt == 2 && again[1].attempt == 2
     }
@@ -417,36 +484,36 @@ test "one peer link carries two consumers of one subscription" {
 
 test "a window change lets a peer consumer be reported again" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
-        let b = Broker.open(peer_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        let b = Broker.open(peer_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
         setup(mut b)
         req(mut b, 5, 2, 1, .PeerSubscribe { consumer: 7, subscription: "works-b", credit: 0 }, 0)
         req(mut b, 1, 0, 2, .Publish([msg("T", 1), msg("T", 2)]), 0)
-        let first = to(b.settle(0), 5)
+        let first = to(settle_now(mut b, 0), 5)
         assert blocked_of(first) == [7]
         assert peer_deliveries(first).is_empty()
         req(mut b, 5, 2, 3, .PeerCredit { consumer: 7, credit: 1 }, 0)
-        let second = to(b.settle(0), 5)
+        let second = to(settle_now(mut b, 0), 5)
         assert is_ok(second[0], 3)
         assert peer_deliveries(second).len() == 1
         assert blocked_of(second) == [7]
         // Unsubscribing releases its delivery; the consumer is gone afterwards.
         req(mut b, 5, 2, 4, .PeerUnsubscribe(7), 0)
-        assert is_ok(to(b.settle(0), 5)[0], 4)
+        assert is_ok(to(settle_now(mut b, 0), 5)[0], 4)
         req(mut b, 5, 2, 5, .PeerCredit { consumer: 7, credit: 1 }, 0)
-        assert code_of(to(b.settle(0), 5)[0]) == .Some(.UnknownSubscription)
+        assert code_of(to(settle_now(mut b, 0), 5)[0]) == .Some(.UnknownSubscription)
     }
 }
 
 test "peer frames need a peer token, and a consumer id keeps its subscription" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
-        let b = Broker.open(peer_cfg(), std.crypto.SipKey.from_bytes([0; 16]))?
+        let b = Broker.open(peer_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
         setup(mut b)
         req(mut b, 1, 0, 1, .PeerSubscribe { consumer: 1, subscription: "works-a", credit: 1 }, 0)
-        assert code_of(to(b.settle(0), 1)[0]) == .Some(.Protocol)
+        assert code_of(to(settle_now(mut b, 0), 1)[0]) == .Some(.Protocol)
         req(mut b, 5, 2, 2, .PeerSubscribe { consumer: 1, subscription: "works-a", credit: 1 }, 0)
         req(mut b, 5, 2, 3, .PeerSubscribe { consumer: 1, subscription: "works-b", credit: 1 }, 0)
         req(mut b, 5, 2, 4, .PeerSubscribe { consumer: 2, subscription: "nope", credit: 1 }, 0)
-        let got = to(b.settle(0), 5)
+        let got = to(settle_now(mut b, 0), 5)
         assert is_ok(got[0], 2)
         assert code_of(got[1]) == .Some(.Invalid)
         assert code_of(got[2]) == .Some(.UnknownSubscription)
@@ -464,10 +531,10 @@ test "a clustered broker places messages without a key by id" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
         let cfg = peer_cfg()
         cfg.cluster = ClusterConfig { node: "a", nodes: [ClusterNode { id: "a", addr: "127.0.0.1", port: 5680 }] }
-        let b = Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]))?
+        let b = Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]), 0)?
         setup(mut b)
         req(mut b, 1, 0, 1, .Publish([msg("T", 1), msg("T", 2), msg("T", 3), msg("T", 4)]), 0)
-        let .Confirm(outcomes) = to(b.settle(0), 1)[0].body else { fail OpenError { text: "no confirm" } }
+        let .Confirm(outcomes) = to(settle_now(mut b, 0), 1)[0].body else { fail OpenError { text: "no confirm" } }
         for k in 0..4 {
             let id = arteria.wire.Id { hi: 9, lo: k + 1 }
             assert outcomes[k].partition.to_u64() == arteria.store.id_partition(id, 2)
@@ -486,4 +553,177 @@ test "a publish is answered the same way by the broker and the router" {
     assert quiet.frame.is_none() && quiet.released == 1
     let refused = publish_reply(3, 0, both, 2)
     assert refused.frame == .Some(arteria.wire.Frame { corr: 0, body: .Error { code: .Full, text: "publish refused" } })
+}
+
+// ---- the flusher (`settle_async`) ----
+
+priv fn keyed(n: u64) -> arteria.wire.Message {
+    arteria.wire.Message { key: "k", ..msg("T", n) }
+}
+
+/// Runs `job` as the flusher would.
+priv fn run_job(move job: FlushJob) -> FlushDone needs { std.sys.Fs, std.tasks.Tasks } {
+    let failures: Vec<Option<str>> = []
+    for r in arteria.fsio.sync_all(job.fds) {
+        failures.push(if r is .Some(e) { .Some(std.text.show(e)) } else { .None })
+    }
+    FlushDone { id: job.id, failures, micros: 700 }
+}
+
+priv fn failing(move job: FlushJob) -> FlushDone {
+    FlushDone { id: job.id, failures: [.Some("EIO") for _ in job.fds] }
+}
+
+test "under the flusher, publishes during a flush wait for the next one and are confirmed in order" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        req(mut b, 1, 0, 1, .Publish([keyed(1)]), 0)
+        let (first, job) = b.settle_async(0)
+        assert confirmed(to(first, 1)).is_empty() && b.flushing()
+        let .Some(j1) = job else { fail OpenError { text: "no flush" } }
+        req(mut b, 1, 0, 2, .Publish([keyed(2)]), 1)
+        let (during, none) = b.settle_async(1)
+        // Nothing is confirmed or delivered before its fsync, and one flush runs at a time.
+        assert none.is_none() && to(during, 1).is_empty() && deliveries(to(during, 2)).is_empty()
+        b.flushed(run_job(j1))
+        let (after, next) = b.settle_async(2)
+        let c1 = to(after, 1)
+        assert c1.len() == 1 && c1[0].corr == 1
+        let got = deliveries(to(after, 2))
+        assert got.len() == 1 && got[0].id.lo == 1
+        // The second publish's flush started with that settle.
+        let .Some(j2) = next else { fail OpenError { text: "no second flush" } }
+        b.flushed(run_job(j2))
+        let (last, _) = b.settle_async(3)
+        let c2 = to(last, 1)
+        assert c2.len() == 1 && c2[0].corr == 2 && confirmed(c2)[0].offset == 1
+        assert deliveries(to(last, 2)).len() == 1
+        assert b.metrics(0, 3).contains("arteria_fsync_seconds_count 2") && b.metrics(0, 3).contains("arteria_fsync_seconds_sum 0.0014")
+        b.close()
+    }
+}
+
+test "a failed flush refuses its messages and those waiting behind it on the same partition" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([keyed(1)]), 0)
+        let (_, job) = b.settle_async(0)
+        let .Some(j1) = job else { fail OpenError { text: "no flush" } }
+        // A new message and a duplicate of the one being flushed, both behind it.
+        req(mut b, 1, 0, 2, .Publish([keyed(2), keyed(1)]), 1)
+        let _ = b.settle_async(1)
+        b.flushed(failing(j1))
+        let (outs, next) = b.settle_async(2)
+        let first = confirmed(to(outs, 1))
+        assert first.len() == 1 && first[0].code == arteria.wire.Code.Internal.to_u16()
+        // The second publish was refused too: nothing of it is stored, so no flush is needed.
+        assert next.is_none()
+        let second = confirmed(to(outs, 1).filter({ f => f.corr == 2 }))
+        assert second.len() == 2 && second[0].code == arteria.wire.Code.Internal.to_u16() && second[1].code == arteria.wire.Code.Internal.to_u16()
+        assert b.stored("T") == 0
+        // A resend is stored, not taken for a duplicate.
+        req(mut b, 1, 0, 3, .Publish([keyed(1)]), 3)
+        let (_, again) = b.settle_async(3)
+        let .Some(j3) = again else { fail OpenError { text: "no flush for the resend" } }
+        b.flushed(run_job(j3))
+        let resent = confirmed(to(b.settle_async(4).0, 1))
+        assert resent.len() == 1 && resent[0].code == 0 && resent[0].offset == 0
+        b.close()
+    }
+}
+
+test "a failed flush of a segment that rolled meanwhile refuses only the flushed batch" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(Config { segment_bytes: 400, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([keyed(1)]), 0)
+        let (_, job) = b.settle_async(0)
+        let .Some(j1) = job else { fail OpenError { text: "no flush" } }
+        // Enough behind it to roll the segment, which syncs it.
+        req(mut b, 1, 0, 2, .Publish([keyed(n) for n in 2..10]), 1)
+        let _ = b.settle_async(1)
+        b.flushed(failing(j1))
+        let (outs, next) = b.settle_async(2)
+        let first = confirmed(to(outs, 1))
+        assert first.len() == 1 && first[0].code == arteria.wire.Code.Internal.to_u16()
+        let .Some(j2) = next else { fail OpenError { text: "no second flush" } }
+        b.flushed(run_job(j2))
+        let second = confirmed(to(b.settle_async(3).0, 1))
+        assert second.len() == 8 && second.all({ o => o.code == 0 })
+        b.close()
+    }
+}
+
+test "under the flusher with sync interval, publishes are confirmed at once and flushed per interval" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(interval_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([keyed(1)]), 1000)
+        let (outs, job) = b.settle_async(1000)
+        assert confirmed(to(outs, 1)).len() == 1
+        let .Some(j) = job else { fail OpenError { text: "no interval flush" } }
+        req(mut b, 1, 0, 2, .Publish([keyed(2)]), 1010)
+        let (more, none) = b.settle_async(1010)
+        assert confirmed(to(more, 1)).len() == 1 && none.is_none()
+        // A failed interval flush leaves the topic to be flushed again.
+        b.flushed(failing(j))
+        let (_, early) = b.settle_async(1050)
+        assert early.is_none()
+        let (_, due) = b.settle_async(1100)
+        let .Some(retry) = due else { fail OpenError { text: "no retry" } }
+        b.flushed(run_job(retry))
+        assert !b.flushing()
+        b.close()
+    }
+}
+
+test "metrics show the oldest unfinished message, remembered ids and loop timings" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([keyed(1), keyed(2)]), 1000)
+        let _ = settle_now(mut b, 1000)
+        req(mut b, 2, 0, 1, .Subscribe { subscription: "works-a", credit: 10 }, 4000)
+        let ds = deliveries(to(settle_now(mut b, 4000), 2))
+        req(mut b, 2, 0, 2, .Ack([ds[0].tag]), 4000)
+        let _ = settle_now(mut b, 4000)
+        b.observe_settle(80)
+        b.observe_settle(3_000_000)
+        let m = b.metrics(0, 6500)
+        // works-a finished offset 0 and still holds offset 1, stored at 1000.
+        assert m.contains("arteria_subscription_oldest_unfinished_seconds{subscription=\"works-a\"} 5.5")
+        assert m.contains("arteria_subscription_oldest_unfinished_seconds{subscription=\"works-b\"} 5.5")
+        assert m.contains("arteria_dedup_ids 2")
+        assert m.contains("arteria_settle_seconds_bucket{le=\"0.0001\"} 1")
+        assert m.contains("arteria_settle_seconds_bucket{le=\"1\"} 1")
+        assert m.contains("arteria_settle_seconds_bucket{le=\"+Inf\"} 2")
+        assert m.contains("arteria_settle_seconds_sum 3.00008")
+        assert m.contains("arteria_fsync_seconds_count 0")
+        req(mut b, 2, 0, 3, .Ack([ds[1].tag]), 7000)
+        let _ = settle_now(mut b, 7000)
+        assert b.metrics(0, 7000).contains("arteria_subscription_oldest_unfinished_seconds{subscription=\"works-a\"} 0\n")
+        b.close()
+    }
+}
+
+
+test "a paused connection's consumers wait for their outbox to drain" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 7, .Publish([msg("T", 1), msg("T", 2)]), 0)
+        let _ = settle_now(mut b, 0)
+        b.set_conn_paused(2, true)
+        req(mut b, 2, 0, 8, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        let held = settle_now(mut b, 0)
+        assert deliveries(to(held, 2)).is_empty()
+        assert b.lag("works-a") == 2
+        b.set_conn_paused(2, false)
+        let released = deliveries(to(settle_now(mut b, 0), 2))
+        assert released.len() == 2
+        b.close()
+    }
 }

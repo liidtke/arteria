@@ -1,0 +1,119 @@
+/// Sealed-segment summaries: `<base>.idx` next to `<base>.log`, written when the segment seals,
+/// so `Log.open` takes its shape from here instead of reading the segment again (Kafka keeps an
+/// index file per segment the same way).
+///
+///   magic "ARTI" | version u16 | reserved u16 | base u64 | next u64 | size u64 | last_ts u64
+///   | count u32 | count x (offset u64, pos u64) | crc u32
+///
+/// `crc` is CRC-32C of everything before it. A summary only describes a segment of exactly
+/// `size` bytes; one that is missing, damaged, from another version or of another size is
+/// ignored and the segment is scanned instead, since everything in it can be rebuilt.
+namespace arteria.store
+
+priv const SEAL_MAGIC: u32 = 0x41525449
+
+priv const SEAL_VERSION: u16 = 1
+
+/// Bytes of a summary without its marks: the fields before them, the count and the CRC.
+priv const SEAL_FIXED_LEN: u64 = 48
+
+/// What a summary says about its segment.
+priv struct Sealed {
+    next: u64,
+    last_ts: u64,
+    marks: Vec<Mark>,
+}
+
+/// `base` as the file name of its segment's summary.
+priv fn seal_name(base: u64) -> str {
+    let name = segment_name(base)
+    let out: str = name[0..20].clone()
+    out.push(".idx")
+    out
+}
+
+/// The base offset in a summary file name, or `.None` for any other file.
+priv fn parse_seal_name(name: str) -> Option<u64> {
+    if name.len() != 24 || !name.ends_with(".idx") { return .None }
+    let as_log: str = name[0..20].clone()
+    as_log.push(".log")
+    parse_segment_name(as_log)
+}
+
+/// The summary of sealed segment `s`.
+priv fn encode_seal(s: Segment) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(SEAL_FIXED_LEN + 16 * s.marks.len())
+    out.push_u32_be(SEAL_MAGIC)
+    out.push_u16_be(SEAL_VERSION)
+    out.push_u16_be(0)
+    out.push_u64_be(s.base)
+    out.push_u64_be(s.next)
+    out.push_u64_be(s.size)
+    out.push_u64_be(s.last_ts)
+    out.push_u32_be(s.marks.len().to_u32())
+    for m in s.marks {
+        out.push_u64_be(m.offset)
+        out.push_u64_be(m.pos)
+    }
+    let crc = std.hash.crc32c(out)
+    out.push_u32_be(crc)
+    out
+}
+
+/// The summary in `raw` when it describes a segment at `base` of `size` bytes and holds together.
+priv fn decode_seal(raw: [u8], base: u64, size: u64) -> Option<Sealed> {
+    if raw.len() < SEAL_FIXED_LEN { return .None }
+    let body = raw.len() - 4
+    if std.hash.crc32c(raw[0..body]) != std.bytes.load_u32_be(raw, body) { return .None }
+    if std.bytes.load_u32_be(raw, 0) != SEAL_MAGIC || std.bytes.load_u16_be(raw, 4) != SEAL_VERSION { return .None }
+    if std.bytes.load_u64_be(raw, 8) != base || std.bytes.load_u64_be(raw, 24) != size { return .None }
+    let next = std.bytes.load_u64_be(raw, 16)
+    let last_ts = std.bytes.load_u64_be(raw, 32)
+    let count = std.bytes.load_u32_be(raw, 40).to_u64()
+    if raw.len() != SEAL_FIXED_LEN + 16 * count || next < base { return .None }
+    // An empty segment has no marks; otherwise the first mark is its first record.
+    if (count == 0) != (next == base) { return .None }
+    let marks: Vec<Mark> = Vec.with_capacity(count)
+    for k in 0..count {
+        let offset = std.bytes.load_u64_be(raw, 44 + 16 * k)
+        let pos = std.bytes.load_u64_be(raw, 52 + 16 * k)
+        let first_ok = k > 0 || (offset == base && pos == SEGMENT_HEADER_LEN)
+        let ordered = k == 0 || (offset > marks[k - 1].offset && pos > marks[k - 1].pos)
+        if !first_ok || !ordered || offset >= next || pos >= size { return .None }
+        marks.push(Mark { offset, pos })
+    }
+    .Some(Sealed { next, last_ts, marks })
+}
+
+/// Writes the summary of sealed segment `s` in `dir`: a temporary file, synced, then renamed.
+/// The caller syncs `dir`.
+priv fn write_seal(dir: str, s: Segment) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, seal_name(s.base))
+    let tmp: str = path.clone()
+    tmp.push(".tmp")
+    let fd = open_fd(tmp, .ReadWriteCreateTrunc)?
+    let wrote: Result<(), Error> = try {
+        write_all_at(fd, 0, encode_seal(s))?
+        sync_fd(fd)?
+    }
+    arteria.fsio.close(fd)
+    if wrote is .Err(e) { fail e }
+    try { std.sys.Fs.rename(tmp, path)? } catch { e => fail io(e) }
+}
+
+/// The summary of the segment at `base` in `dir`, when there is one that fits its `size`.
+priv fn read_seal(dir: str, base: u64, size: u64) -> Option<Sealed> needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, seal_name(base))
+    let found = try { std.sys.Fs.exists(path)? } catch { e => fail io(e) }
+    if !found { return .None }
+    let raw = try { std.sys.Fs.read(path)? } catch { e => fail io(e) }
+    decode_seal(raw, base, size)
+}
+
+/// Removes the summary of the segment at `base`, if there is one.
+priv fn remove_seal(dir: str, base: u64) needs { std.sys.Fs } fails { Error } {
+    let path = std.path.join(dir, seal_name(base))
+    try {
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+    } catch { e => fail io(e) }
+}

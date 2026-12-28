@@ -6,9 +6,10 @@
 ///                        and for kind 2 (failed): attempts u16 | due_ms u64 | dead u8
 ///   state.snap  magic "ARTS" | version u16 | reserved u16 | seq u64 | streams u16
 ///               per stream: topic str | partition u16 | floor u64
-///                           | done u32 count, offsets u64 | failed u32 count, (offset u64,
-///                           attempts u16, due_ms u64, dead u8)
+///                           | done u32 count, (from u64, to u64) spans | failed u32 count,
+///                           (offset u64, attempts u16, due_ms u64, dead u8)
 ///               crc32c u32 of everything before it
+///               Version 1 stored done as single offsets (u64 each); it is still read.
 ///
 /// Changes go to the journal with increasing `seq`; `sync` makes them durable. A checkpoint
 /// writes a snapshot holding everything up to its `seq` (to a temporary file, synced, then
@@ -20,7 +21,10 @@ namespace arteria.subs
 
 priv const JOURNAL_MAGIC: u32 = 0x4152544a
 priv const SNAP_MAGIC: u32 = 0x41525453
+/// The journal's format version.
 priv const STATE_VERSION: u16 = 1
+/// The snapshot's format version: 2 stores done offsets as spans.
+priv const SNAP_VERSION: u16 = 2
 priv const JOURNAL_HEADER_LEN: u64 = 16
 priv const KIND_DONE: u8 = 1
 priv const KIND_FAILED: u8 = 2
@@ -93,7 +97,7 @@ priv struct Building {
     topic: str,
     partition: u16,
     floor: u64,
-    done: Set<u64>,
+    done: RangeSet,
     failed: Map<u64, FailState>,
 }
 
@@ -104,7 +108,7 @@ priv fn stream_key(topic: str, partition: u16) -> str {
 priv fn building(mut all: Map<str, Building>, topic: str, partition: u16) -> str {
     let k = stream_key(topic, partition)
     if !all.contains(k) {
-        all.insert(k.clone(), Building { topic: topic.clone(), partition, floor: 0, done: [], failed: Map.new() })
+        all.insert(k.clone(), Building { topic: topic.clone(), partition, floor: 0, done: RangeSet.new(), failed: Map.new() })
     }
     k
 }
@@ -113,9 +117,7 @@ priv fn apply_done(mut b: Building, offset: u64) {
     let _ = b.failed.remove(offset)
     if offset < b.floor { return }
     let _ = b.done.insert(offset)
-    while b.done.remove(b.floor) {
-        b.floor += 1
-    }
+    b.floor = b.done.take_from(b.floor)
 }
 
 priv fn apply_failed(mut b: Building, f: FailState) {
@@ -132,7 +134,7 @@ priv fn read_snapshot(path: str, mut all: Map<str, Building>) -> u64 needs { std
     let bad = "state.snap"
     if (r.u32_be() ?? 0) != SNAP_MAGIC { fail .Corrupt("state.snap: not an Arteria snapshot") }
     let version = r.u16_be() ?? 0
-    if version != STATE_VERSION { fail .Corrupt("state.snap: format $version, this broker reads $STATE_VERSION") }
+    if version != 1 && version != SNAP_VERSION { fail .Corrupt("state.snap: format $version, this broker reads 1 and $SNAP_VERSION") }
     let _ = r.u16_be()
     let seq = r.u64_be() ?? fail .Corrupt(bad)
     let streams = (r.u16_be() ?? fail .Corrupt(bad)).to_u64()
@@ -143,9 +145,14 @@ priv fn read_snapshot(path: str, mut all: Map<str, Building>) -> u64 needs { std
         let b = all.remove(k) ?? fail .Corrupt(bad)
         b.floor = r.u64_be() ?? fail .Corrupt(bad)
         let done = (r.u32_be() ?? fail .Corrupt(bad)).to_u64()
+        let spans: Vec<Span> = []
         for _ in 0..done {
-            let _ = b.done.insert(r.u64_be() ?? fail .Corrupt(bad))
+            let from = r.u64_be() ?? fail .Corrupt(bad)
+            let to = if version == 1 { from + 1 } else { r.u64_be() ?? fail .Corrupt(bad) }
+            if to <= from { fail .Corrupt("state.snap: empty done span") }
+            spans.push(Span { from, to })
         }
+        b.done = RangeSet.of(spans)
         let failed = (r.u32_be() ?? fail .Corrupt(bad)).to_u64()
         for _ in 0..failed {
             let offset = r.u64_be() ?? fail .Corrupt(bad)
@@ -210,8 +217,7 @@ priv fn finished(move all: Map<str, Building>) -> Vec<StreamState> {
     keys.sort()
     for k in keys {
         let .Some(b) = all.lookup(k) else { continue }
-        let done: Vec<u64> = b.done.items_view().to_vec()
-        done.sort()
+        let done: Vec<Span> = b.done.spans_view().to_vec()
         let failed: Vec<FailState> = []
         for o in b.failed.keys_view() {
             if b.failed.lookup(o) is .Some(f) { failed.push(f) }
@@ -371,7 +377,7 @@ pub fn State.should_checkpoint(st: State) -> bool {
 pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.Fs } fails { StateError } {
     let out = std.bytes.Bytes.new()
     out.push_u32_be(SNAP_MAGIC)
-    out.push_u16_be(STATE_VERSION)
+    out.push_u16_be(SNAP_VERSION)
     out.push_u16_be(0)
     out.push_u64_be(st.seq)
     out.push_u16_be(streams.len().to_u16())
@@ -380,8 +386,9 @@ pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.F
         out.push_u16_be(s.partition)
         out.push_u64_be(s.floor)
         out.push_u32_be(s.done.len().to_u32())
-        for o in s.done {
-            out.push_u64_be(o)
+        for d in s.done {
+            out.push_u64_be(d.from)
+            out.push_u64_be(d.to)
         }
         out.push_u32_be(s.failed.len().to_u32())
         for f in s.failed {

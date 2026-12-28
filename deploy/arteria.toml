@@ -28,6 +28,8 @@ sync_interval_ms = 100       # used by sync = "interval"
 max_frame = 1114112          # bytes per frame after WELCOME (a 1 MiB body plus headers)
 max_inflight = 256           # unconfirmed messages per connection
 max_credit = 1024            # most unacked deliveries per consumer; more credit counts as this
+max_outbox_bytes = 8388608   # outbox high-water mark; past it reads pause until half drained (0 = off)
+disk_free_limit = 1073741824 # refuse publishes with Full below this much free disk (0 = off)
 heartbeat_ms = 10000         # idle time before the broker pings; three without reply close
 hello_timeout_ms = 5000      # time a connection has to send HELLO
 max_connections = 1024
@@ -40,6 +42,7 @@ partitions = 1
 max_bytes = 0                # per partition; 0 is no limit
 max_age_ms = 604800000       # 7 days; older sealed segments are deleted even if unacked
 segment_bytes = 67108864
+tail_cache_bytes = 131072    # newest records kept in memory per partition for deliveries; 0 is none
 
 # Structured logs on stderr and in the admin log history.
 # format is "logfmt" (default) or "json" (one OTel-shaped JSON object per line).

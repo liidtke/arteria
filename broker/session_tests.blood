@@ -262,3 +262,24 @@ test "a frame that trickles in for longer than the frame timeout closes the conn
     t.tick(cfg(), 40 * sec)
     assert t.phase == .Ready && t.partial_since.is_none()
 }
+
+
+test "the outbox high-water mark pauses reads and resumes at half" {
+    let small = Config { max_outbox_bytes: 64, ..cfg() }
+    let s = ready(0)?
+    s.send(arteria.wire.Frame { corr: 0, body: .Ok })
+    s.check_outbox(small)
+    assert !s.outbox_paused() && s.outbox.len() > 0
+    while s.outbox.len() < 64 {
+        s.send(arteria.wire.Frame { corr: 0, body: .Ok })
+    }
+    s.check_outbox(small)
+    assert s.outbox_paused()
+    let keep = s.outbox.len() - 40
+    s.outbox.consume(keep)
+    s.check_outbox(small)
+    assert s.outbox_paused() && s.outbox.len() > 32
+    s.outbox.consume(s.outbox.len() - 32)
+    s.check_outbox(small)
+    assert !s.outbox_paused()
+}

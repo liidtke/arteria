@@ -16,6 +16,18 @@ priv const SIM_STEPS: u64 = 120
 /// Seeds of each power loss test.
 priv const CRASH_SEEDS: u64 = 8
 
+/// Smaller seed counts in the default run; the full matrices run with `ARTERIA_TEST_FULL=1`.
+priv const SIM_SEEDS_FAST: u64 = 3
+priv const CRASH_SEEDS_FAST: u64 = 2
+
+/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
+priv fn full_router_matrix() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ARTERIA_TEST_FULL") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}
+
 priv fn nodes_of(n: u64) -> Vec<arteria.ClusterNode> {
     [arteria.ClusterNode { id: NODE_IDS[i], addr: "127.0.0.1", port: (5680 + i).to_u16() } for i in 0..n]
 }
@@ -63,6 +75,19 @@ priv struct Sim {
     sync: arteria.SyncPolicy,
 }
 
+/// A settle as the server runs it: `settle_async`, the flush thread's work, and the settle that
+/// sends the confirms it brings.
+priv fn settle_broker(mut b: arteria.Broker, now: u64) -> Vec<arteria.Out> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (outs, job) = b.settle_async(now)
+    let .Some(j) = job else { return outs }
+    b.flushed(arteria.run_flush(j))
+    let (more, _) = b.settle_async(now)
+    for o in move more {
+        outs.push(o)
+    }
+    outs
+}
+
 priv fn sim(n: u64) -> Sim needs { std.sys.Fs } fails { arteria.OpenError } {
     sim_with(n, .Off)?
 }
@@ -70,12 +95,15 @@ priv fn sim(n: u64) -> Sim needs { std.sys.Fs } fails { arteria.OpenError } {
 priv fn sim_with(n: u64, sync: arteria.SyncPolicy) -> Sim needs { std.sys.Fs } fails { arteria.OpenError } {
     let s = Sim { brokers: [], routers: [], cut: [], silent: [], got: [], now: 0, sync }
     for i in 0..n {
-        s.brokers.push(arteria.Broker.open(node_cfg_with(n, i, sync), std.crypto.SipKey.from_bytes([0; 16]))?)
+        s.brokers.push(arteria.Broker.open(node_cfg_with(n, i, sync), std.crypto.SipKey.from_bytes([0; 16]), 0)?)
         s.routers.push(Router.new(node_cfg_with(n, i, sync), 0))
     }
     for a in 0..n {
         for b in 0..n {
-            if a != b { s.routers[a].link_up(b, s.brokers[a].declares(), 0) }
+            if a != b {
+                let declares = s.brokers[a].declares()
+                s.routers[a].link_up(mut s.brokers[a], b, declares, 0)
+            }
         }
     }
     s
@@ -99,23 +127,21 @@ priv fn pump(mut s: Sim) needs { std.sys.Fs, std.tasks.Tasks } {
             for lo in s.routers[i].take_links() {
                 moved = true
                 if DEBUG { let _ = dbg("link $i -> ${lo.node}: ${std.text.show(lo.frame)}") }
-                if lo.node == i {
-                    s.brokers[i].handle(SELF_CONN, PEER_TOKEN, lo.frame, s.now)
-                } else if !lost(s, i, lo.node) {
+                if lo.node != i && !lost(s, i, lo.node) {
                     s.brokers[lo.node].handle(link_conn(i), PEER_TOKEN, lo.frame, s.now)
                 }
             }
         }
         for i in 0..n {
-            for o in s.brokers[i].settle(s.now) {
+            for o in settle_broker(mut s.brokers[i], s.now) {
                 let .Some(f) = o.frame else { continue }
                 moved = true
                 if DEBUG { let _ = dbg("broker $i -> conn ${o.conn}: ${std.text.show(f.body.kind())}") }
                 if o.conn == SELF_CONN {
-                    s.routers[i].on_link(i, f, s.now)
+                    s.routers[i].on_link(mut s.brokers[i], i, f, s.now)
                 } else if o.conn >= 1000 && o.conn < 1000 + n {
                     let from = o.conn - 1000
-                    if !lost(s, from, i) { s.routers[from].on_link(i, f, s.now) }
+                    if !lost(s, from, i) { s.routers[from].on_link(mut s.brokers[from], i, f, s.now) }
                 } else {
                     s.got.push(Got { node: i, conn: o.conn, frame: f.clone() })
                 }
@@ -133,7 +159,7 @@ priv fn pump(mut s: Sim) needs { std.sys.Fs, std.tasks.Tasks } {
 }
 
 priv fn request(mut s: Sim, node: u64, conn: u64, corr: u32, move body: arteria.wire.Body) needs { std.sys.Fs, std.tasks.Tasks } {
-    s.routers[node].handle(s.brokers[node], conn, 0, arteria.wire.Frame { corr, body }, s.now)
+    s.routers[node].handle(mut s.brokers[node], conn, 0, arteria.wire.Frame { corr, body }, s.now)
     pump(mut s)
 }
 
@@ -157,18 +183,20 @@ priv fn deliveries(frames: [arteria.wire.Frame]) -> Vec<arteria.wire.Delivery> {
     out
 }
 
-priv fn close_link(mut s: Sim, a: u64, b: u64) {
+priv fn close_link(mut s: Sim, a: u64, b: u64) needs { std.sys.Fs } {
     let _ = s.cut.insert(pair(a, b))
-    s.routers[a].link_down(s.brokers[a], b, s.now)
-    s.routers[b].link_down(s.brokers[b], a, s.now)
+    s.routers[a].link_down(mut s.brokers[a], b, s.now)
+    s.routers[b].link_down(mut s.brokers[b], a, s.now)
     s.brokers[b].disconnect(link_conn(a), s.now)
     s.brokers[a].disconnect(link_conn(b), s.now)
 }
 
-priv fn open_link(mut s: Sim, a: u64, b: u64) {
+priv fn open_link(mut s: Sim, a: u64, b: u64) needs { std.sys.Fs } {
     let _ = s.cut.remove(pair(a, b))
-    s.routers[a].link_up(b, s.brokers[a].declares(), s.now)
-    s.routers[b].link_up(a, s.brokers[b].declares(), s.now)
+    let da = s.brokers[a].declares()
+    s.routers[a].link_up(mut s.brokers[a], b, da, s.now)
+    let db = s.brokers[b].declares()
+    s.routers[b].link_up(mut s.brokers[b], a, db, s.now)
 }
 
 /// Node `node` starts again on what its disk kept: its links close, its broker and router are
@@ -179,7 +207,7 @@ priv fn restart(mut s: Sim, node: u64) needs { std.sys.Fs } fails { arteria.Open
         if o != node { close_link(mut s, node, o) }
     }
     let cfg = node_cfg_with(n, node, s.sync)
-    s.brokers[node] = arteria.Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]))?
+    s.brokers[node] = arteria.Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]), 0)?
     s.routers[node] = Router.new(cfg, s.now)
     let rest = std.mem.take(mut s.got)
     s.got = rest.filter { g => g.node != node }
@@ -225,7 +253,7 @@ priv fn confirm_codes(frames: [arteria.wire.Frame], corr: u32) -> Vec<u16> {
 priv fn advance(mut s: Sim, ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
     s.now += ms
     for i in 0..s.routers.len() {
-        s.routers[i].tick(s.brokers[i], s.now)
+        s.routers[i].tick(mut s.brokers[i], s.now)
         for node in s.routers[i].take_closes() {
             close_link(mut s, i, node)
         }
@@ -323,10 +351,10 @@ test "refusals come from the entry node" {
         request(mut s, 1, 5, 3, .Publish(ms))
         let codes = confirm_codes(take(mut s, 1, 5), 3)
         assert codes == [0, arteria.wire.Code.UnknownTopic.to_u16()]
-        s.routers[1].handle(s.brokers[1], 6, 1, arteria.wire.Frame { corr: 4, body: .Publish([msg("T", "", 3)]) }, 0)
+        s.routers[1].handle(mut s.brokers[1], 6, 1, arteria.wire.Frame { corr: 4, body: .Publish([msg("T", "", 3)]) }, 0)
         pump(mut s)
         assert confirm_codes(take(mut s, 1, 6), 4) == [arteria.wire.Code.Denied.to_u16()]
-        s.routers[1].handle(s.brokers[1], 6, 1, arteria.wire.Frame { corr: 5, body: .Subscribe { subscription: "other", credit: 1 } }, 0)
+        s.routers[1].handle(mut s.brokers[1], 6, 1, arteria.wire.Frame { corr: 5, body: .Subscribe { subscription: "other", credit: 1 } }, 0)
         pump(mut s)
         let f = take(mut s, 1, 6)
         assert f[0].body is .Error { code: .Denied, .. }
@@ -361,7 +389,7 @@ test "a peer that stops answering is cut off and its publishes go elsewhere" {
         request(mut s, 0, 1, 9, .Publish(ms))
         assert confirm_codes(take(mut s, 0, 1), 9).is_empty()
         s.now += 5_000
-        s.routers[0].tick(s.brokers[0], s.now)
+        s.routers[0].tick(mut s.brokers[0], s.now)
         assert s.routers[0].take_closes() == [2]
         assert !seen(s, 0, 2).up
         pump(mut s)
@@ -518,7 +546,9 @@ priv fn next_rand(seed: u64) -> u64 {
 /// with every link back, every confirmed message has been delivered and nothing is left.
 test "random link failures keep credit and lose no confirmed message" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
-        for seed in 1..SIM_SEEDS + 1 {
+        let full = provide { std.sys.Host } { full_router_matrix() }
+    let sim_seeds: u64 = if full { SIM_SEEDS } else { SIM_SEEDS_FAST }
+        for seed in 1..sim_seeds + 1 {
             let s = sim(3)?
             declare(mut s, 4)
             let credits: Vec<u32> = [1 + (seed % 3).to_u32(), 2]
@@ -530,7 +560,9 @@ test "random link failures keep credit and lose no confirmed message" {
             let seen: Set<u64> = []
             // Per consumer: tags it holds and the step it got each.
             let holding: Vec<Vec<(u64, u64)>> = [[], []]
-            let next_id: u64 = 0
+            // Seeds share one disk, and brokers remember the ids stored there (`recall_ids`), so
+            // each seed uses its own.
+            let next_id: u64 = seed * 1_000_000
             for step in 0..SIM_STEPS {
                 rng = next_rand(rng)
                 let op = rng % 10
@@ -643,7 +675,7 @@ test "the router times forwards and link changes" {
         pump(mut s)
         s.now = 2_000
         // Sent at 2,000 and confirmed 30 ms later: the 50 ms bucket.
-        s.routers[0].handle(s.brokers[0], 1, 0, arteria.wire.Frame { corr: 9, body: .Publish([msg("T", "", k) for k in 0..40]) }, s.now)
+        s.routers[0].handle(mut s.brokers[0], 1, 0, arteria.wire.Frame { corr: 9, body: .Publish([msg("T", "", k) for k in 0..40]) }, s.now)
         let waiting = s.routers[0].info(s.now)
         assert waiting.nodes[1].in_flight == 1 && waiting.nodes[0].in_flight == 1
         s.now = 2_030
@@ -742,7 +774,9 @@ priv fn power_cut(seed: u64, sync: arteria.SyncPolicy) -> CrashOutcome needs { s
 
 test "a power loss of every node keeps every message they confirmed" {
     let again: u64 = 0
-    for seed in 0..CRASH_SEEDS {
+    let full = provide { std.sys.Host } { full_router_matrix() }
+    let crash_seeds: u64 = if full { CRASH_SEEDS } else { CRASH_SEEDS_FAST }
+    for seed in 0..crash_seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
             let o = power_cut(seed, .Group)?
             assert o.lost == 0
@@ -756,7 +790,9 @@ test "a power loss of every node keeps every message they confirmed" {
 test "without fsync the same power loss loses confirmed messages" {
     // So the test above fails when confirms do not wait for the disk.
     let lost: u64 = 0
-    for seed in 0..CRASH_SEEDS {
+    let full = provide { std.sys.Host } { full_router_matrix() }
+    let crash_seeds: u64 = if full { CRASH_SEEDS } else { CRASH_SEEDS_FAST }
+    for seed in 0..crash_seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
             lost += power_cut(seed, .Off)?.lost
         }

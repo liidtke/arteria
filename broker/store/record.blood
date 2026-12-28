@@ -162,3 +162,10 @@ priv fn decode_record(raw: [u8], at: u64) -> Record fails { Error } {
     if !r.is_empty() { fail bad("has trailing bytes") }
     Record { offset, timestamp_ms, id: arteria.wire.Id { hi, lo }, key, headers, body }
 }
+
+/// The offset, timestamp and id of the valid record at `raw[at..]` (checked with `scan`).
+priv fn id_record(raw: [u8], at: u64) -> Record {
+    let p = at + RECORD_HEADER_LEN
+    let id = arteria.wire.Id { hi: std.bytes.load_u64_be(raw, p + 16), lo: std.bytes.load_u64_be(raw, p + 24) }
+    Record { offset: std.bytes.load_u64_be(raw, p), timestamp_ms: std.bytes.load_u64_be(raw, p + 8), id }
+}

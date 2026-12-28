@@ -1,0 +1,19 @@
+namespace arteria
+
+test "the steady clock moves with the monotonic clock and never goes back" {
+    let c = clock_at(1_700_000_000_000, 5_000_000_000)
+    assert steady_ms(c, 5_000_000_000) == 1_700_000_000_000
+    assert steady_ms(c, 5_250_900_000) == 1_700_000_000_250
+    // A reading before the anchor (it cannot happen on a monotonic clock) counts as the anchor.
+    assert steady_ms(c, 1) == 1_700_000_000_000
+}
+
+test "the steady clock starts at the wall clock" {
+    provide { std.sys.Clock.Test } {
+        let c = SteadyClock.start()
+        let ns = std.time.wall_ns()
+        let wall: u64 = if ns < 0 { 0 } else { ns.to_u64() / 1_000_000 }
+        let now = c.now_ms()
+        assert now >= wall && now <= wall + 1000
+    }
+}

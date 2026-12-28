@@ -1,0 +1,84 @@
+namespace arteria
+
+// ---- replies ----
+
+priv fn emit(mut b: Broker, conn: u64, corr: u32, move body: arteria.wire.Body) {
+    b.out.push(Out { conn, frame: .Some(arteria.wire.Frame { corr, body }) })
+}
+
+priv fn accept(mut b: Broker, conn: u64, corr: u32) {
+    if corr != 0 { emit(mut b, conn, corr, .Ok) }
+}
+
+priv fn deny(mut b: Broker, conn: u64, corr: u32, code: arteria.wire.Code, text: str) {
+    emit(mut b, conn, corr, .Error { code, text: text.clone() })
+}
+
+// ---- declares ----
+
+priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64) needs { std.sys.Fs } {
+    if !arteria.wire.is_name(name) { return deny(mut b, conn, corr, .Invalid, "invalid topic name") }
+    if !tok.can_declare() { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not declare") }
+    if partitions > 1024 { return deny(mut b, conn, corr, .Invalid, "at most 1024 partitions") }
+    if b.topic_index.lookup(name) is .Some(i) {
+        if topic_agrees(b.topic_specs[i], partitions, max_bytes, max_age_ms) { return accept(mut b, conn, corr) }
+        return deny(mut b, conn, corr, .Conflict, "topic $name exists with other settings")
+    }
+    let spec = resolve_topic(b.cfg, name, partitions, max_bytes, max_age_ms)
+    let opened: Result<(), arteria.store.Error> = try open_topic(mut b, spec)
+    if opened is .Err(e) { return deny(mut b, conn, corr, store_code(e), std.text.show(e)) }
+    b.topology.topics.push(spec.clone())
+    let saved: Result<(), std.sys.IoError> = try b.topology.save(b.cfg.data_dir)
+    if saved.is_err() {
+        // Not declared after all, so a retry saves it again.
+        b.topology.topics = without_last(b.topology.topics)
+        drop_last_topic(mut b)
+        return deny(mut b, conn, corr, .Internal, "cannot write topology.json")
+    }
+    note(mut b, LogEvent.info(EVENT_TOPIC_DECLARED, "topic declared", [("arteria.topic.name", name.clone()), ("arteria.topic.partitions", "${spec.partitions}"), ("arteria.token.name", tok.name.clone())]))
+    accept(mut b, conn, corr)
+}
+
+/// Undoes the last `open_topic`. Its empty partition directories stay; opening it again uses them.
+priv fn drop_last_topic(mut b: Broker) needs { std.sys.Fs } {
+    let .Ok(t) = try b.topics.pop() else { return }
+    let _ = b.topic_index.remove(t.name)
+    t.close()
+    b.topic_specs = without_last(b.topic_specs)
+    b.published = without_last(b.published)
+    b.expired = without_last(b.expired)
+}
+
+priv fn without_last<T: Clone>(v: [T]) -> Vec<T> {
+    if v.is_empty() { [] } else { v.to_vec().slice(0, v.len() - 1) }
+}
+
+priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, topics: [str], mode: arteria.wire.Mode, retry: arteria.wire.Retry) needs { std.sys.Fs } {
+    if !arteria.wire.is_name(name) { return deny(mut b, conn, corr, .Invalid, "invalid subscription name") }
+    if !tok.can_declare() { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not declare") }
+    if topics.is_empty() { return deny(mut b, conn, corr, .Invalid, "a subscription needs at least one topic") }
+    for t in topics {
+        if !arteria.wire.is_name(t) || b.topic_index.lookup(t).is_none() { return deny(mut b, conn, corr, .UnknownTopic, "no topic $t") }
+    }
+    let spec = SubSpec.of(name, topics, mode, retry)
+    if b.sub_index.lookup(name) is .Some(i) {
+        if b.subs[i].spec == spec { return accept(mut b, conn, corr) }
+        return deny(mut b, conn, corr, .Conflict, "subscription $name exists with other settings")
+    }
+    let opened: Result<(), OpenError> = try open_sub(mut b, spec)
+    if opened is .Err(e) { return deny(mut b, conn, corr, .Internal, e.text) }
+    b.topology.subscriptions.push(spec.clone())
+    let saved: Result<(), std.sys.IoError> = try b.topology.save(b.cfg.data_dir)
+    if saved.is_err() {
+        b.topology.subscriptions = without_last(b.topology.subscriptions)
+        if (try b.subs.pop()) is .Ok(e) {
+            let _ = b.sub_index.remove(e.spec.name)
+            let SubEntry { state, .. } = move e
+            state.close()
+        }
+        return deny(mut b, conn, corr, .Internal, "cannot write topology.json")
+    }
+    note(mut b, LogEvent.info(EVENT_SUBSCRIPTION_DECLARED, "subscription declared", [("arteria.subscription.name", name.clone()), ("arteria.subscription.topics", std.text.join(spec.topics, ",")), ("arteria.subscription.mode", spec.mode.clone()), ("arteria.token.name", tok.name.clone())]))
+    accept(mut b, conn, corr)
+}
+

@@ -1,0 +1,284 @@
+/// The broker without sockets: topics, subscriptions, deduplication and group commit. The
+/// server hands it requests with `handle`, then calls `settle_async` once per poll batch, sends
+/// the frames it returns and gives the flush it returns to the flush thread, whose answer comes
+/// back through `flushed`.
+///
+/// Order: fsync the topics a batch wrote, then confirm those publishes, then let subscriptions
+/// see the new records, so a consumer never gets a message a crash could still lose. Dead
+/// letters are appended and synced before their source offset is marked done.
+/// `sync = "interval"` gives up the first rule for speed: confirms and deliveries come before
+/// the fsync, and on restart subscription state past the end of a log a crash cut short is
+/// dropped (`arteria.subs.Sub.restore`).
+namespace arteria
+
+/// A frame for connection `conn`, or none (a confirmed publish with `corr` 0). `released` is how
+/// many of its unconfirmed messages this answers, so the server lets the connection publish again.
+@derive(Eq, Show)
+pub struct Out {
+    pub conn: u64,
+    pub frame: Option<arteria.wire.Frame>,
+    pub released: u64 = 0,
+}
+
+/// A message of a pending publish that got a place in a topic.
+priv struct Stored {
+    /// Its index in the publish.
+    idx: u64,
+    topic: u64,
+    /// Its deduplication key, empty when it is not remembered.
+    key: str,
+    /// Written by this publish, not found by deduplication.
+    fresh: bool,
+}
+
+/// One partition a flush covers.
+@derive(Copy)
+priv struct FlushPart {
+    topic: u64,
+    partition: u16,
+    point: arteria.store.FlushPoint,
+}
+
+/// A flush that is running: what it covers and the publishes it answers when it is done.
+priv struct Flush {
+    id: u64,
+    parts: Vec<FlushPart>,
+    batch: Vec<Pending>,
+}
+
+/// Descriptors for the flusher to `fdatasync`, all at once (`arteria.fsio.sync_all`).
+@derive(Eq, Show)
+pub struct FlushJob {
+    pub id: u64,
+    pub fds: Vec<i32>,
+}
+
+/// The flusher's answer to a `FlushJob`: per descriptor, in order, `.None` or why its fsync
+/// failed, and how long the whole flush took.
+@derive(Eq, Show)
+pub struct FlushDone {
+    pub id: u64,
+    pub failures: Vec<Option<str>>,
+    pub micros: u64 = 0,
+}
+
+/// Records a failed flush could not keep: offsets `from..to` of one partition.
+@derive(Copy)
+priv struct Lost {
+    topic: u64,
+    partition: u16,
+    from: u64,
+    to: u64,
+}
+
+/// Bucket bounds of `arteria_fsync_seconds` and `arteria_settle_seconds`, in microseconds.
+pub const LATENCY_BOUNDS_US: [u64; 14] = [50, 100, 250, 500, 1000, 2500, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000]
+
+/// Counts of observed durations by `LATENCY_BOUNDS_US` (at most that many microseconds, above
+/// the bound before), one more for longer, and their sum.
+@derive(Eq, Show)
+pub struct Histogram {
+    pub counts: Vec<u64> = [],
+    pub sum_us: u64 = 0,
+}
+
+/// Counts one duration of `us` microseconds.
+pub fn Histogram.observe(mut h: Histogram, us: u64) {
+    if h.counts.is_empty() { h.counts = [0 for _ in 0..LATENCY_BOUNDS_US.len() + 1] }
+    let k = loop (i: u64 = 0) {
+        if i == LATENCY_BOUNDS_US.len() || us <= LATENCY_BOUNDS_US[i] { break i }
+        continue(i + 1)
+    }
+    h.counts[k] += 1
+    h.sum_us += us
+}
+
+/// Publishes waiting for the next fsync.
+priv struct Pending {
+    conn: u64,
+    corr: u32,
+    outcomes: Vec<arteria.wire.Outcome>,
+    stored: Vec<Stored>,
+}
+
+priv struct SubEntry {
+    spec: SubSpec,
+    sub: arteria.subs.Sub,
+    state: arteria.subs.State,
+    /// Topic index of each stream in `sub`, so settle and delivery skip map lookups.
+    stream_topics: Vec<u64>,
+    /// Messages handed to consumers and dead-lettered since start.
+    delivered: u64 = 0,
+    dead: u64 = 0,
+    /// Offsets of `$dlq.<name>` below this were redriven or purged (`dlq.floor`).
+    dlq_floor: u64 = 0,
+}
+
+/// One log event: a stable `event` name, a level (`debug`, `info`, `warn`, `error`), a human
+/// message, canonical `key=value` fields, and optional W3C trace context.
+@derive(Eq, Show)
+pub struct LogEvent {
+    pub event: str,
+    pub level: str,
+    pub msg: str,
+    pub fields: Vec<(str, str)> = [],
+    pub trace_id: str = "",
+    pub span_id: str = "",
+    pub trace_flags: u8 = 0,
+}
+
+/// An `info` log event.
+pub fn LogEvent.info(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
+    LogEvent { event: event.clone(), level: "info", msg: msg.clone(), fields }
+}
+
+/// A `warn` log event: something went wrong and the broker carried on.
+pub fn LogEvent.warn(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
+    LogEvent { event: event.clone(), level: "warn", msg: msg.clone(), fields }
+}
+
+/// An `error` log event: an I/O failure or a refused write.
+pub fn LogEvent.error(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
+    LogEvent { event: event.clone(), level: "error", msg: msg.clone(), fields }
+}
+
+priv fn note(mut b: Broker, move e: LogEvent) {
+    b.events.push(e)
+}
+
+/// One remembered message id.
+@derive(Copy, Eq, Show)
+priv struct Remembered {
+    outcome: arteria.wire.Outcome,
+    at_ms: u64,
+}
+
+priv struct DedupSlot {
+    key: str,
+    at_ms: u64,
+}
+
+priv struct ClientEntry {
+    id: u64,
+    name: str = "",
+    token: str = "",
+    state: str = "greeting",
+    since_ms: u64,
+    unconfirmed: u64 = 0,
+}
+
+/// How many log entries the admin log history keeps; it is trimmed to half when full.
+pub const LOG_HISTORY: u64 = 2000
+
+/// The broker without sockets: topics, subscriptions, deduplication and group commit (`handle`,
+/// then `settle`).
+pub struct Broker {
+    priv cfg: Config,
+    priv topology: Topology,
+    priv topics: Vec<arteria.store.Topic>,
+    priv topic_specs: Vec<TopicSpec>,
+    priv topic_index: Map<str, u64>,
+    priv subs: Vec<SubEntry>,
+    priv sub_index: Map<str, u64>,
+    priv dedup: std.SecureMap<str, Remembered>,
+    /// Remembered ids oldest first, from `dedup_head` on.
+    priv dedup_order: Vec<DedupSlot>,
+    priv dedup_head: u64,
+    /// Low 40 bits of the next delivery tag; the subscription index sits above them.
+    priv next_tag: u64,
+    priv pending: Vec<Pending>,
+    priv dirty: Set<u64>,
+    priv out: Vec<Out>,
+    priv last_state_sync_ms: u64,
+    /// When `sync = "interval"` last fsynced the written topics.
+    priv last_log_sync_ms: u64,
+    priv last_retention_ms: u64,
+    /// What happened since the last `take_events`, for the log.
+    priv events: Vec<LogEvent>,
+    /// Messages accepted per topic index, and records deleted by `max_age`.
+    priv published: Vec<u64>,
+    priv expired: Vec<u64>,
+    /// Open client sessions, updated by the server.
+    priv clients: Map<u64, ClientEntry>,
+    /// Recent log entries for the admin API.
+    priv logs: Vec<LogEntry>,
+    priv log_seq: u64,
+    priv log_bytes: u64,
+    priv log_emitted_debug: u64,
+    priv log_emitted_info: u64,
+    priv log_emitted_warn: u64,
+    priv log_emitted_error: u64,
+    priv log_export_metrics: LogExportMetrics,
+    /// Peer consumers told `PEER_BLOCKED` since their last window change.
+    priv blocked: Set<u64>,
+    /// Connections whose outbox is full: no new deliveries for their consumers.
+    priv paused_conns: Set<u64>,
+    /// Last observed free bytes on the data directory's file system, for `disk_free_limit`.
+    priv disk_free_bytes: u64,
+    /// What the router last reported, for the admin API (`Broker.set_cluster`).
+    priv cluster: ClusterInfo,
+    /// Stopping: no new deliveries (`stop_delivering`).
+    priv draining: bool,
+    /// The flush the flusher runs now, if any (`settle_async`, `flushed`).
+    priv flushing: Option<Flush>,
+    priv next_flush: u64,
+    /// How long the flusher's flushes took, and the server's settles.
+    priv fsync_micros: Histogram,
+    priv settle_micros: Histogram,
+}
+
+/// Bits of a delivery tag below the subscription index.
+pub const TAG_BITS: u64 = 40
+
+/// How often subscription journals are fsynced at most: a lost ack only means a redelivery.
+priv const JOURNAL_SYNC_MS: u64 = 200
+
+/// How often retention looks for segments to delete.
+priv const RETENTION_EVERY_MS: u64 = 10_000
+
+/// Marks a consumer id that stands for consumer `cid` on peer link `conn`: `PEER_CONSUMER`,
+/// then `conn` in bits 32 to 62, then `cid`. A plain consumer's id is its connection id.
+pub const PEER_CONSUMER: u64 = 1 << 63
+
+/// The consumer id for consumer `cid` on peer link `conn`.
+pub fn peer_consumer(conn: u64, cid: u32) -> u64 {
+    PEER_CONSUMER | (conn << 32) | cid.to_u64()
+}
+
+/// The connection a consumer id belongs to.
+pub fn consumer_conn(consumer: u64) -> u64 {
+    if consumer & PEER_CONSUMER == 0 { consumer } else { (consumer >> 32) & 0x7fff_ffff }
+}
+
+/// Whether connection `conn` has a consumer, plain or peer, on `sub`.
+priv fn consumes_on(sub: arteria.subs.Sub, conn: u64) -> bool {
+    for c in sub.consumer_ids() {
+        if consumer_conn(c) == conn { return true }
+    }
+    false
+}
+
+/// The peer link's own id for a peer consumer, `.None` for a plain one.
+pub fn peer_cid(consumer: u64) -> Option<u32> {
+    if consumer & PEER_CONSUMER == 0 { .None } else { .Some((consumer & 0xffff_ffff).to_u32()) }
+}
+
+/// Why `Broker.open` could not open the data directory.
+@derive(Eq, Show)
+pub struct OpenError {
+    pub text: str,
+}
+
+priv fn open_err(text: str) -> OpenError {
+    OpenError { text: text.clone() }
+}
+
+priv fn store_code(e: arteria.store.Error) -> arteria.wire.Code {
+    match e {
+        .Full => .Full,
+        .TooLarge => .TooLarge,
+        .Conflict(_) => .Conflict,
+        .Io(_) | .Corrupt(_) => .Internal,
+    }
+}
+

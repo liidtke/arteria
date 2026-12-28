@@ -10,7 +10,7 @@ priv fn config_path(args: [str]) -> str needs { std.sys.Env } {
     std.sys.Env.var("ARTERIA_CONFIG") ?? "arteria.toml"
 }
 
-priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Env, std.tasks.Tasks } {
+priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Env, std.tasks.Tasks, DiskFreeSys } {
     let loaded: Result<Config, ConfigError> = try Config.load(path)
     let cfg = match move loaded {
         .Ok(c) => move c,
@@ -74,39 +74,19 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         // Pool threads flush the files of one batch at once (`arteria.fsio.sync_all`).
         let path = config_path(args)
         let cluster_token = std.sys.Env.var("ARTERIA_CLUSTER_TOKEN")
-        return provide { std.tasks.PoolTasks } { run_serve(path, cluster_token) }
+        return provide { std.tasks.PoolTasks, DiskFreeSys } { run_serve(path, cluster_token) }
     }
     if args[0] == "hash-token" && args.len() == 2 {
         let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("${std.enc.hex_str(token_digest(args[1]))}\n"))
         return if written.is_ok() { 0 } else { 1 }
     }
     if args[0] == "ctl" {
-        return ctl(args[1..])
+        return arteria.cli.run_cli(args[1..])
     }
     if args[0] == "tui" {
-        return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { arteria.dashboard.tui(args[1..]) }
+        return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { arteria.dashboard.run_cli(args[1..]) }
     }
     std.sys.Stdio.eprintln(USAGE)
     2
 }
 
-priv fn ctl(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
-    let done: Result<arteria.cli.CtlReport, arteria.cli.CliError> = try {
-        let a = arteria.cli.parse_ctl(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))?
-        if a.command == "help" { fail arteria.cli.CliError { text: arteria.cli.CTL_USAGE } }
-        arteria.cli.run_ctl(a)?
-    }
-    match done {
-        .Ok(report) => {
-            let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(report.out))
-            for f in report.failed {
-                std.sys.Stdio.eprintln("arteria ctl: $f")
-            }
-            if written.is_ok() && report.failed.is_empty() { 0 } else { 1 }
-        },
-        .Err(e) => {
-            std.sys.Stdio.eprintln("arteria ctl: ${e.text}")
-            1
-        },
-    }
-}

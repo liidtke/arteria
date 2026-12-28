@@ -92,6 +92,71 @@ test "read_from stops at the record and byte limits" {
     }
 }
 
+test "recent_ids reads the newest records younger than a cutoff" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", small())?
+        // Timestamps are 1000 + i.
+        for i in 0..60 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        let young = log.recent_ids(1040, 1000)?
+        assert young.len() == 20 && young[0].offset == 40 && young[19].offset == 59
+        assert young[5].id == id_of(45) && young[5].timestamp_ms == 1045 && young[5].body.is_empty()
+        let capped = log.recent_ids(0, 7)?
+        assert capped.len() == 7 && capped[0].offset == 53
+        assert log.recent_ids(2000, 1000)?.is_empty()
+        assert log.recent_ids(0, 0)?.is_empty()
+        log.close()
+    }
+}
+
+test "a flush that ends after more appends makes only what it covered durable" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", Options {})?
+        assert log.flush_point().is_none()
+        for i in 0..3 {
+            let _ = put(mut log, i)?
+        }
+        // Appended records are written first, then a flush point covers them.
+        assert log.flush_point().is_none() && log.has_pending()
+        log.write_pending()?
+        let .Some(p) = log.flush_point() else { fail Error.Corrupt("no flush point") }
+        let _ = put(mut log, 3)?
+        arteria.fsio.sync(p.fd) ?? ()
+        log.flushed_to(p)
+        assert log.synced_next() == 3
+        // Offset 3 still waits for a flush.
+        log.write_pending()?
+        assert log.flush_point().is_some()
+        // A flush point from before does not move the durable end back.
+        log.sync()?
+        log.flushed_to(p)
+        assert log.synced_next() == 4 && log.flush_point().is_none()
+        log.close()
+    }
+}
+
+test "a flush point from before a roll leaves the roll's sync alone" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", small())?
+        let _ = put(mut log, 0)?
+        log.write_pending()?
+        let .Some(p) = log.flush_point() else { fail Error.Corrupt("no flush point") }
+        let rolled = loop (i: u64 = 1) {
+            let _ = put(mut log, i)?
+            if !log.still_last(p) { break i }
+            continue(i + 1)
+        }
+        // The roll synced the sealed segment; the new one holds the last record, unsynced.
+        assert log.synced_next() == rolled
+        log.flushed_to(p)
+        log.write_pending()?
+        assert log.synced_next() == rolled && log.flush_point().is_some()
+        log.close()
+    }
+}
+
 test "release and expiry delete whole sealed segments only" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let log = Log.open("/data/p0", small())?
@@ -168,7 +233,14 @@ test "a torn tail in the last segment is cut off" {
     }
 }
 
-test "a bad record in a sealed segment is refused" {
+priv fn is_corrupt<T>(r: Result<T, Error>) -> bool {
+    match r {
+        .Ok(_) => false,
+        .Err(e) => e is .Corrupt(_),
+    }
+}
+
+test "a bad record in a sealed segment fails its read, and open once its summary is gone" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let log = Log.open("/data/p0", small())?
         for i in 0..30 {
@@ -180,6 +252,12 @@ test "a bad record in a sealed segment is refused" {
         let raw = std.sys.Fs.read(path)?
         raw[SEGMENT_HEADER_LEN + 20] = raw[SEGMENT_HEADER_LEN + 20] ^ 0xff
         std.sys.Fs.write(path, raw)?
+        // The summary describes the segment, so open does not read it; the read finds the damage.
+        let again = Log.open("/data/p0", small())?
+        let read: Result<Vec<Record>, Error> = try again.read_from(0, 1, 0)
+        assert is_corrupt(read)
+        again.close()
+        std.sys.Fs.remove(std.path.join("/data/p0", seal_name(0)))?
         let opened: Result<Log, Error> = try Log.open("/data/p0", small())
         let refused = match move opened {
             .Ok(l) => {
@@ -189,6 +267,81 @@ test "a bad record in a sealed segment is refused" {
             .Err(e) => e is .Corrupt(_),
         }
         assert refused
+    }
+}
+
+test "sealed segments get summaries that open trusts only when they fit" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", small())?
+        for i in 0..60 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        let segments = segment_count(log)
+        log.close()
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("/data/p0")? {
+            names.push(e.name.clone())
+        }
+        // Every segment but the last has a summary.
+        let seals = names.filter { n => n.ends_with(".idx") }
+        assert seals.len() == segments - 1
+        let first = std.path.join("/data/p0", seal_name(0))
+        let good = std.sys.Fs.read(first)?
+        // A damaged summary is ignored, the segment is scanned and the summary written again.
+        let bad = good.clone()
+        bad[20] = bad[20] ^ 0x01
+        std.sys.Fs.write(first, bad)?
+        // A summary without its segment and an unfinished one are strays.
+        std.sys.Fs.write(std.path.join("/data/p0", seal_name(99999)), good)?
+        std.sys.Fs.write(std.path.join("/data/p0", "00000000000000000000.idx.tmp"), good)?
+        let again = Log.open("/data/p0", small())?
+        assert std.sys.Fs.read(first)? == good
+        assert !std.sys.Fs.exists(std.path.join("/data/p0", seal_name(99999)))?
+        assert !std.sys.Fs.exists(std.path.join("/data/p0", "00000000000000000000.idx.tmp"))?
+        assert again.next_offset() == 60
+        let back = again.read_from(0, 100, 0)?
+        assert back.len() == 60 && is_put(back[37], 37)
+        // Expiry by timestamp works from the summaries' newest timestamps.
+        let dropped = again.expire_before(1030)?
+        assert dropped > 0 && again.start() == dropped
+        assert !std.sys.Fs.exists(first)?
+        again.close()
+        let reopened = Log.open("/data/p0", small())?
+        assert reopened.start() == dropped && reopened.next_offset() == 60
+        assert put(mut reopened, 60)? == 60
+        reopened.close()
+    }
+}
+
+test "a summary left on the last segment by a crash during a roll is not trusted" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", small())?
+        for i in 0..30 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        let last_base = log.segments[log.segments.len() - 1].base
+        let before = log.segments[log.segments.len() - 2].base
+        let before_count = log.segments.len() - 1
+        log.close()
+        // The roll wrote the summary of `before`, then the crash lost the new segment: `before`
+        // is the last segment again and takes more records.
+        std.sys.Fs.remove(std.path.join("/data/p0", segment_name(last_base)))?
+        // Larger segments from now on, so the next record stays in `before`.
+        let roomy = Options { segment_bytes: 4096, index_every: 128 }
+        let again = Log.open("/data/p0", roomy)?
+        assert again.next_offset() == last_base
+        assert std.sys.Fs.exists(std.path.join("/data/p0", seal_name(before)))?
+        assert put(mut again, last_base)? == last_base
+        again.sync()?
+        again.close()
+        let third = Log.open("/data/p0", roomy)?
+        assert third.segments.len() == before_count
+        assert third.next_offset() == last_base + 1
+        let back = third.read_from(0, 100, 0)?
+        assert back.len() == last_base + 1 && is_put(back[last_base], last_base)
+        third.close()
     }
 }
 
@@ -251,35 +404,55 @@ priv fn crash_run(seed: u64, opts: Options) -> u64 needs { std.sim.TapeCtrl, std
     crashes
 }
 
+/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
+priv fn full_log_matrix() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ARTERIA_TEST_FULL") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}
+
+/// Seeds in each crash matrix in the default and full runs.
+priv const CRASH_SEEDS_FAST: u64 = 8
+priv const CRASH_SEEDS_FULL: u64 = 40
+priv const TAIL_SEEDS_FAST: u64 = 6
+priv const TAIL_SEEDS_FULL: u64 = 30
+
 test "crashes keep every synced record and nothing torn" {
     let crashes: u64 = 0
-    for seed in 0..40 {
+    let full = provide { std.sys.Host } { full_log_matrix() }
+    let seeds: u64 = if full { CRASH_SEEDS_FULL } else { CRASH_SEEDS_FAST }
+    for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
             crashes += crash_run(seed, Options {})?
         }
     }
-    assert crashes > 20
+    assert crashes > seeds / 2
 }
 
 test "crashes across segment rolls keep every synced record" {
     let crashes: u64 = 0
-    for seed in 0..40 {
+    let full = provide { std.sys.Host } { full_log_matrix() }
+    let seeds: u64 = if full { CRASH_SEEDS_FULL } else { CRASH_SEEDS_FAST }
+    for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
             crashes += crash_run(seed, Options { segment_bytes: 300, index_every: 64 })?
         }
     }
-    assert crashes > 20
+    assert crashes > seeds / 2
 }
 
 test "crashes with torn sectors keep every synced record" {
     let crashes: u64 = 0
-    for seed in 0..40 {
+    let full = provide { std.sys.Host } { full_log_matrix() }
+    let seeds: u64 = if full { CRASH_SEEDS_FULL } else { CRASH_SEEDS_FAST }
+    for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
             std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0, subsector_tear: true })
             crashes += crash_run(seed, Options { segment_bytes: 300, index_every: 64 })?
         }
     }
-    assert crashes > 20
+    assert crashes > seeds / 2
 }
 
 test "the log works on the real file system" {
@@ -300,4 +473,62 @@ test "the log works on the real file system" {
         assert again.start() > 0
         again.close()
     }
+}
+
+/// The same random appends, syncs, rollbacks and retention on a log without a tail cache and on
+/// one whose cache holds only a few records; every read must agree.
+priv fn tail_run(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sys.Fs } fails { Error } {
+    std.sim.TapeCtrl.seed(seed)
+    let plain = Log.open("/data/plain$seed", Options { segment_bytes: 600, index_every: 64, tail_bytes: 0 })?
+    let cached = Log.open("/data/cached$seed", Options { segment_bytes: 600, index_every: 64, tail_bytes: 300 })?
+    let next: u64 = 0
+    let reads: u64 = 0
+    for _ in 0..120 {
+        match std.sim.TapeCtrl.pick(12) {
+            0 => {
+                plain.sync()?
+                cached.sync()?
+            },
+            1 => {
+                plain.rollback()?
+                cached.rollback()?
+                next = plain.next_offset()
+            },
+            2 => {
+                let to = plain.start() + std.sim.TapeCtrl.pick(next - plain.start() + 1)
+                let _ = plain.release_before(to)?
+                let _ = cached.release_before(to)?
+            },
+            _ => {
+                assert put(mut plain, next)? == next
+                assert put(mut cached, next)? == next
+                next += 1
+            },
+        }
+        assert cached.next_offset() == plain.next_offset() && cached.start() == plain.start()
+        let from = plain.start() + std.sim.TapeCtrl.pick(next - plain.start() + 1)
+        let want = plain.read_from(from, 1000, 0)?
+        assert cached.read_from(from, 1000, 0)? == want
+        assert cached.read_from(from, 1, 0)? == plain.read_from(from, 1, 0)?
+        assert cached.recent_ids(0, 5)? == plain.recent_ids(0, 5)?
+        for r in want {
+            assert is_put(r, r.offset)
+        }
+        reads += want.len()
+    }
+    plain.close()
+    cached.close()
+    reads
+}
+
+test "the tail cache reads what the disk holds through rolls, rollbacks and retention" {
+    let reads: u64 = 0
+    let full = provide { std.sys.Host } { full_log_matrix() }
+    let seeds: u64 = if full { TAIL_SEEDS_FULL } else { TAIL_SEEDS_FAST }
+    for seed in 0..seeds {
+        provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
+            reads += tail_run(seed)?
+        }
+    }
+    assert reads > seeds * 10
 }

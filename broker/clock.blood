@@ -1,0 +1,37 @@
+/// The broker's clock: wall time read once at start, then advanced by the monotonic clock. Leases,
+/// retries, sync intervals, timeouts and the deduplication window all run on it, so a wall clock
+/// step (NTP, an operator) moves none of them while the broker runs; record timestamps and
+/// retry due times, which are persisted, still read as wall time. A restart anchors it to the
+/// wall clock again, so a step made while the broker runs shows up only then: in record
+/// timestamps from then on and in retry due times stored before (a retry comes that much
+/// earlier or later).
+namespace arteria
+
+/// Wall milliseconds at start and the monotonic reading at the same moment.
+@derive(Copy, Eq, Show)
+pub struct SteadyClock {
+    priv wall_ms: u64,
+    priv mono_ns: u64,
+}
+
+/// A clock anchored to the wall clock now.
+pub fn SteadyClock.start() -> SteadyClock needs { std.sys.Clock } {
+    let ns = std.time.wall_ns()
+    SteadyClock { wall_ms: if ns < 0 { 0 } else { ns.to_u64() / 1_000_000 }, mono_ns: std.sys.Clock.now() }
+}
+
+/// Milliseconds since 1970 on this clock.
+pub fn SteadyClock.now_ms(c: SteadyClock) -> u64 needs { std.sys.Clock } {
+    steady_ms(c, std.sys.Clock.now())
+}
+
+/// The clock's time at monotonic reading `mono_ns`. A reading before the anchor counts as the
+/// anchor, so the time never goes back.
+pub fn steady_ms(c: SteadyClock, mono_ns: u64) -> u64 {
+    c.wall_ms + (mono_ns - std.num.min(mono_ns, c.mono_ns)) / 1_000_000
+}
+
+/// Test hook: a clock anchored at `wall_ms` and monotonic reading `mono_ns`.
+priv fn clock_at(wall_ms: u64, mono_ns: u64) -> SteadyClock {
+    SteadyClock { wall_ms, mono_ns }
+}

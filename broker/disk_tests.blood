@@ -1,0 +1,8 @@
+namespace arteria
+
+test "the disk probe reports free bytes for an existing directory" {
+    if !(std.os.target() is .Linux | .MacOs) { return }
+    let got = provide { DiskFreeSys, std.mem.Arena } { disk_free_bytes("/") }
+    let .Some(free) = got else { assert false; return }
+    assert free > 0
+}

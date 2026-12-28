@@ -186,9 +186,14 @@ priv fn api(mut b: Broker, req: HttpRequest, now_ms: u64) -> HttpResponse needs 
 /// Answers one admin request. `connections` is the number of open client connections.
 pub fn Broker.http(mut b: Broker, req: HttpRequest, connections: u64, now_ms: u64) -> HttpResponse needs { std.sys.Fs } {
     if req.path == "/health" { return text(200, "ok") }
-    if req.path == "/ready" { return text(200, "ready") }
+    if req.path == "/ready" {
+        if b.disk_alarm() {
+            return text(503, "not ready: disk free ${b.disk_free_bytes} is below disk_free_limit ${b.cfg.disk_free_limit}")
+        }
+        return text(200, "ready")
+    }
     if req.path == "/metrics" {
-        return HttpResponse { status: 200, content_type: "text/plain; version=0.0.4; charset=utf-8", body: b.metrics(connections) }
+        return HttpResponse { status: 200, content_type: "text/plain; version=0.0.4; charset=utf-8", body: b.metrics(connections, now_ms) }
     }
     if !req.path.starts_with("/api/") { return text(404, "not found") }
     let allowed = if b.cfg.accepts(req.bearer) is .Some(i) { b.cfg.tokens[i].admin } else { false }
@@ -222,6 +227,7 @@ priv fn reason(status: u16) -> str {
         404 => "Not Found",
         409 => "Conflict",
         413 => "Payload Too Large",
+        503 => "Service Unavailable",
         507 => "Insufficient Storage",
         _ => "Internal Server Error",
     }

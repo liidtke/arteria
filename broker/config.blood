@@ -158,6 +158,13 @@ pub struct Config {
     /// The most credit a consumer gets: a larger `SUBSCRIBE` or `CREDIT` counts as this much,
     /// which bounds the leases and delivery frames one consumer can hold.
     pub max_credit: u32 = 1024,
+    /// High-water mark of a connection's or peer link's encoded outbox, in bytes. Past it, the
+    /// server pauses reading that socket (and local publishers while a peer link is full) until
+    /// the outbox drains below half; `0` disables the limit.
+    pub max_outbox_bytes: u64 = 8_388_608,
+    /// Refuse publishes with `Full` while the data directory's file system has less free space
+    /// than this; `0` disables the alarm. `/ready` reports it too.
+    pub disk_free_limit: u64 = 1_073_741_824,
     pub heartbeat_ms: u32 = 10_000,
     /// How long a connection may stay before `HELLO`.
     pub hello_timeout_ms: u32 = 5_000,
@@ -171,6 +178,8 @@ pub struct Config {
     pub max_bytes: u64 = 0,
     pub max_age_ms: u64 = 604_800_000,
     pub segment_bytes: u64 = 67_108_864,
+    /// Bytes of each partition's newest records kept in memory for deliveries.
+    pub tail_cache_bytes: u64 = 131_072,
     pub topics: Vec<TopicConfig> = [],
     pub subscriptions: Vec<SubscriptionConfig> = [],
     pub cluster: ClusterConfig = ClusterConfig {},
@@ -424,6 +433,8 @@ priv fn parse_limits(l: toml.Value, mut cfg: Config) fails { ConfigError } {
     cfg.max_frame = int_in(l, "max_frame", 65536, 67_108_864, cfg.max_frame.to_u64())?.to_u32()
     cfg.max_inflight = int_in(l, "max_inflight", 1, 1_000_000, cfg.max_inflight.to_u64())?.to_u32()
     cfg.max_credit = int_in(l, "max_credit", 1, 1_000_000, cfg.max_credit.to_u64())?.to_u32()
+    cfg.max_outbox_bytes = int_in(l, "max_outbox_bytes", 0, 1_073_741_824, cfg.max_outbox_bytes)?
+    cfg.disk_free_limit = int_in(l, "disk_free_limit", 0, std.i64.MAX.to_u64(), cfg.disk_free_limit)?
     cfg.heartbeat_ms = int_in(l, "heartbeat_ms", 100, 3_600_000, cfg.heartbeat_ms.to_u64())?.to_u32()
     cfg.hello_timeout_ms = int_in(l, "hello_timeout_ms", 100, 600_000, cfg.hello_timeout_ms.to_u64())?.to_u32()
     cfg.max_connections = int_in(l, "max_connections", 1, 1_000_000, cfg.max_connections)?
@@ -437,6 +448,7 @@ priv fn parse_defaults(d: toml.Value, mut cfg: Config) fails { ConfigError } {
     cfg.max_bytes = int_in(d, "max_bytes", 0, std.i64.MAX.to_u64(), cfg.max_bytes)?
     cfg.max_age_ms = int_in(d, "max_age_ms", 0, std.i64.MAX.to_u64(), cfg.max_age_ms)?
     cfg.segment_bytes = int_in(d, "segment_bytes", 1_048_576, 1_073_741_824, cfg.segment_bytes)?
+    cfg.tail_cache_bytes = int_in(d, "tail_cache_bytes", 0, 67_108_864, cfg.tail_cache_bytes)?
 }
 
 /// One `[[topic]]`.

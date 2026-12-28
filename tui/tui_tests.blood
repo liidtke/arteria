@@ -2,28 +2,28 @@ namespace arteria.dashboard
 
 priv fn sample_app() -> App {
     let u = App { admin: "127.0.0.1:5681", token: "ops", width: 110, height: 34, connected: true, last_sample_ns: 1 }
-    let t0: Vec<arteria.TopicInfo> = [
-        arteria.TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 100, expired: 0 },
-        arteria.TopicInfo { name: "$$dlq.workers", partitions: 1, messages: 0, bytes: 0, max_bytes: 0, max_age_ms: 0, published: 9, expired: 0 },
+    let t0: Vec<arteria.cli.TopicInfo> = [
+        arteria.cli.TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 100, expired: 0 },
+        arteria.cli.TopicInfo { name: "$$dlq.workers", partitions: 1, messages: 0, bytes: 0, max_bytes: 0, max_age_ms: 0, published: 9, expired: 0 },
     ]
     update_topics(mut u, t0.view_of(), 0)
-    let t1: Vec<arteria.TopicInfo> = [
-        arteria.TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 350, expired: 0 },
-        arteria.TopicInfo { name: "$$dlq.workers", partitions: 1, messages: 0, bytes: 0, max_bytes: 0, max_age_ms: 0, published: 9, expired: 0 },
+    let t1: Vec<arteria.cli.TopicInfo> = [
+        arteria.cli.TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 350, expired: 0 },
+        arteria.cli.TopicInfo { name: "$$dlq.workers", partitions: 1, messages: 0, bytes: 0, max_bytes: 0, max_age_ms: 0, published: 9, expired: 0 },
     ]
     update_topics(mut u, t1.view_of(), 1000)
-    let s0: Vec<arteria.SubscriptionInfo> = [
-        arteria.SubscriptionInfo { name: "workers", topics: ["Orders"], mode: "shared", max_attempts: 5, lag: 12, in_flight: 3, retrying: 1, consumers: 2, delivered: 50, dead_lettered: 0, dead_letters: 1 },
+    let s0: Vec<arteria.cli.SubscriptionInfo> = [
+        arteria.cli.SubscriptionInfo { name: "workers", topics: ["Orders"], mode: "shared", max_attempts: 5, lag: 12, in_flight: 3, retrying: 1, consumers: 2, delivered: 50, dead_lettered: 0, dead_letters: 1 },
     ]
     update_subs(mut u, s0.view_of(), 0)
-    let s1: Vec<arteria.SubscriptionInfo> = [
-        arteria.SubscriptionInfo { name: "workers", topics: ["Orders"], mode: "shared", max_attempts: 5, lag: 12, in_flight: 3, retrying: 1, consumers: 2, delivered: 150, dead_lettered: 0, dead_letters: 1 },
+    let s1: Vec<arteria.cli.SubscriptionInfo> = [
+        arteria.cli.SubscriptionInfo { name: "workers", topics: ["Orders"], mode: "shared", max_attempts: 5, lag: 12, in_flight: 3, retrying: 1, consumers: 2, delivered: 150, dead_lettered: 0, dead_letters: 1 },
     ]
     update_subs(mut u, s1.view_of(), 1000)
-    u.clients = [arteria.ClientInfo { id: 7, name: "works-app", token: "app", state: "ready", connected_ms: 5000, unconfirmed: 0, subscriptions: ["workers"] }]
+    u.clients = [arteria.cli.ClientInfo { id: 7, name: "works-app", token: "app", state: "ready", connected_ms: 5000, unconfirmed: 0, subscriptions: ["workers"] }]
     u.logs = [
-        arteria.LogEntry { seq: 1, ts_ms: 1000, level: "info", msg: "topic declared", line: "ts=2026-12-25T12:34:56Z level=info msg=\"topic declared\" topic=Orders" },
-        arteria.LogEntry { seq: 2, ts_ms: 2000, level: "warn", msg: "boom", line: "ts=2026-12-25T12:35:00Z level=warn msg=boom" },
+        arteria.cli.LogEntry { seq: 1, ts_ms: 1000, level: "info", msg: "topic declared", line: "ts=2026-12-25T12:34:56Z level=info msg=\"topic declared\" topic=Orders" },
+        arteria.cli.LogEntry { seq: 2, ts_ms: 2000, level: "warn", msg: "boom", line: "ts=2026-12-25T12:35:00Z level=warn msg=boom" },
     ]
     u
 }
@@ -63,7 +63,7 @@ test "tui rates come from cumulative counters and history is bounded" {
     assert u.topics.len() == 1 && u.topics[0].name == "Orders"
     assert u.topics[0].rate == 250 && u.pub_rate == 250
     assert u.subs.len() == 1 && u.subs[0].rate == 100 && u.del_rate == 100
-    let t: Vec<arteria.TopicInfo> = [arteria.TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 350, expired: 0 }]
+    let t: Vec<arteria.cli.TopicInfo> = [arteria.cli.TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 350, expired: 0 }]
     for _ in 0..100 {
         update_topics(mut u, t.view_of(), 1000)
     }
@@ -94,7 +94,7 @@ test "tui paints every view, including graphs and the virtual command line" {
 
 test "tui renders structured log entries when the line is JSON" {
     let u = sample_app()
-    u.logs = [arteria.LogEntry { seq: 1, ts_ms: 1000, level: "warn", msg: "dead-lettered", line: "{\"body\":\"dead-lettered\"}", event: "arteria.message.dead_lettered", severity_number: 13, fields: [arteria.LogField { key: "arteria.subscription.name", value: "works-a" }] }]
+    u.logs = [arteria.cli.LogEntry { seq: 1, ts_ms: 1000, level: "warn", msg: "dead-lettered", line: "{\"body\":\"dead-lettered\"}", event: "arteria.message.dead_lettered", severity_number: 13, fields: [arteria.cli.LogField { key: "arteria.subscription.name", value: "works-a" }] }]
     let logs = rendered(App { tab: .Logs, ..u }, 110, 34)
     assert logs.contains("dead-lettered") && logs.contains("arteria.subscription.name=works-a")
 }

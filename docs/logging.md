@@ -152,7 +152,9 @@ Trace fields are added as `"traceId"`, `"spanId"`, `"traceFlags"` when the event
 | `arteria.dead_letters.purged` | info | `dead letters purged` | `arteria.subscription.name`, `arteria.count`, plus admin trace context |
 | `arteria.snapshot.written` | info | `snapshot written` | `arteria.path`, `arteria.bytes`, plus admin trace context |
 | `arteria.admin.refused` | warn | `admin request refused` | `arteria.path`, plus admin request trace context |
-| `arteria.storage.fsync_failed` | error | `fsync failed` | `arteria.topic.name`, `error.message` |
+| `arteria.storage.fsync_failed` | error | `fsync failed` | `arteria.topic.name`, `arteria.partition.index`, `error.message` |
+| `arteria.storage.write_failed` | error | `write failed` | `arteria.topic.name`, `arteria.partition.index`, `error.message` |
+| `arteria.storage.write_failed` | error | `write failed` | `arteria.topic.name`, `arteria.partition.index`, `error.message` |
 | `arteria.storage.rollback_failed` | error | `rollback failed` | `arteria.topic.name`, `error.message` |
 | `arteria.storage.state_write_failed` | error | `state write failed` | `arteria.subscription.name`, `error.message` |
 | `arteria.storage.dead_letter_write_failed` | error | `dead letter write failed` | `arteria.subscription.name`, `error.message`, `arteria.rollback_error` |

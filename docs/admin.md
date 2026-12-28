@@ -4,12 +4,12 @@ Arteria exposes one loopback-bound admin HTTP listener (`admin_listen`, default 
 
 ## Admin HTTP API
 
-The server is a small GET/POST-only HTTP/1.1 handler in `broker/admin.blood`; it runs on the broker's poll loop, not on a second thread. `/health`, `/ready` and `/metrics` are open. Every `/api/*` route requires `Authorization: Bearer <token>` for a token with `admin = true`.
+The server is a small GET/POST-only HTTP/1.1 handler in `broker/admin.blood`; it runs on the broker's poll loop, not on a second thread. `/health`, `/ready` and `/metrics` are open. `/ready` answers `503` with the free bytes and `disk_free_limit` while the disk alarm is on. Every `/api/*` route requires `Authorization: Bearer <token>` for a token with `admin = true`.
 
 | Method and path | Auth | What it returns or does |
 | --- | --- | --- |
 | `GET /health` | open | `ok` while the broker is running |
-| `GET /ready` | open | `ready` once recovery has finished and the listeners are open |
+| `GET /ready` | open | `ready` once recovery has finished and the listeners are open; `503` while `[limits] disk_free_limit` is crossed |
 | `GET /metrics` | open | Prometheus text exposition (version 0.0.4) |
 | `GET /api/topics` | admin | `TopicInfo[]`: name, partitions, stored messages, bytes, limits, `published`, `expired` |
 | `GET /api/subscriptions` | admin | `SubscriptionInfo[]`: topics, mode, lag, in-flight, retrying, consumers, delivered, dead-lettered, pending dead letters |
@@ -21,7 +21,7 @@ The server is a small GET/POST-only HTTP/1.1 handler in `broker/admin.blood`; it
 | `POST /api/purge` | admin | Drop pending dead letters of `subscription`; returns `{ "count": N }` |
 | `POST /api/snapshot` | admin | Sync and copy `data_dir` to `backup_dir/arteria-<ms>`; returns `{ "path": "..." }` |
 
-Admin refusals are recorded in the same structured log as connection and broker events. The log history is in memory only, holds at most 2,000 lines, and is trimmed to its newest half when full, so `/api/logs` never grows without bound and resets on broker restart. `/metrics` also exposes `arteria_logs_emitted_total{level}` and, when `[log] otlp_endpoint` is set, `arteria_log_export_sent_total`, `arteria_log_export_failed_total`, `arteria_log_export_dropped_total`, `arteria_log_export_queue` and `arteria_log_export_last_success_timestamp_seconds`.
+Admin refusals are recorded in the same structured log as connection and broker events. The log history is in memory only, holds at most 2,000 lines, and is trimmed to its newest half when full, so `/api/logs` never grows without bound and resets on broker restart. `/metrics` also exposes `arteria_subscription_oldest_unfinished_seconds{subscription}` (age of the oldest stored message not yet acked or dead-lettered, read from its record on each scrape), `arteria_dedup_ids` (ids the deduplication window holds), the histograms `arteria_fsync_seconds` (each group of topic fsyncs on the flush thread) and `arteria_settle_seconds` (each broker settle on the poll loop), `arteria_logs_emitted_total{level}` and, when `[log] otlp_endpoint` is set, `arteria_log_export_sent_total`, `arteria_log_export_failed_total`, `arteria_log_export_dropped_total`, `arteria_log_export_queue` and `arteria_log_export_last_success_timestamp_seconds`.
 
 `GET /api/clients` also shows connections that have not completed `HELLO` yet (`state = "greeting"`) and connections closing after a refusal (`state = "closing"`). A connection's `subscriptions` are derived from the delivery state's active consumers.
 
@@ -134,4 +134,4 @@ Captured from a live broker with three topics, three subscriptions, four connect
 
 ## Tests
 
-`broker/admin_tests.blood` covers request parsing, open and protected routes, clients/logs reporting, log rotation/filtering, peek/redrive/purge, snapshots and `ctl` argument mapping. `broker/tui_tests.blood` covers argument parsing, rate sampling and history bounds, console quoting/wrapping, and headless rendering of every view, including charts and the virtual command line.
+`broker/admin_tests.blood` covers request parsing, open and protected routes, clients/logs reporting, log rotation/filtering, peek/redrive/purge, snapshots and the disk alarm. `ctl/ctl_tests.blood` covers `ctl` arguments, merging and the admin client; `tui/tui_tests.blood` covers argument parsing, rate sampling and history bounds, console quoting/wrapping, and headless rendering of every view, including charts and the virtual command line.

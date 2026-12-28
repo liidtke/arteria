@@ -38,6 +38,8 @@ pub struct Link {
     priv pinged_ns: u64 = 0,
     /// Why a frame could not be queued; `tick` then fails the link.
     priv broken: Option<str> = .None,
+    /// Outbox reached `max_outbox_bytes`: the server stops reading the link until half drains.
+    priv paused: bool = false,
 }
 
 /// What `receive` found in the inbox.
@@ -53,6 +55,25 @@ pub struct LinkInput {
 /// A link to node `node`, down and due for a first attempt.
 pub fn Link.new(node: u64) -> Link {
     Link { node, inbox: std.bytes.Bytes.with_capacity(4096), outbox: std.bytes.Bytes.with_capacity(4096) }
+}
+
+/// Whether the link's outbox is over the high-water mark and reads are paused.
+pub fn Link.outbox_paused(l: Link) -> bool {
+    l.paused
+}
+
+/// Updates the link's outbox high/low-water state after sending or flushing.
+pub fn Link.check_outbox(mut l: Link, cfg: arteria.Config) {
+    let limit = cfg.max_outbox_bytes
+    if limit == 0 {
+        l.paused = false
+        return
+    }
+    if !l.paused && l.outbox.len() >= limit {
+        l.paused = true
+    } else if l.paused && l.outbox.len() <= limit / 2 {
+        l.paused = false
+    }
 }
 
 /// Encodes `f` into the outbox; a frame that cannot be encoded fails the link at the next `tick`.
@@ -90,6 +111,7 @@ pub fn Link.reset(mut l: Link, now_ns: u64) {
     l.outbox.clear()
     l.pinged_ns = 0
     l.broken = .None
+    l.paused = false
     l.retry_ns = now_ns + arteria.ms_to_ns(l.backoff_ms)
     l.backoff_ms = std.num.min(l.backoff_ms * 2, LINK_BACKOFF_MAX_MS)
 }

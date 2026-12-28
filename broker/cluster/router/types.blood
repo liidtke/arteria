@@ -1,0 +1,313 @@
+/// Cluster routing without sockets (`docs/cluster.md`): the node a client is connected to (its
+/// entry node) forwards each publish to the partition's owner or the next reachable node, runs
+/// a peer consumer on every node for each client consumer, splits the client's credit across
+/// them, and forwards declares to every node.
+///
+/// The router talks to nodes only through link frames: `take_links` returns what to send to
+/// each node, and the driver hands back what comes from them with `on_link`. This node is one
+/// of the nodes too: its frames go to the local broker as connection `SELF_CONN` with a peer
+/// token, and the broker's frames for `SELF_CONN` come back through `on_link`. So the local
+/// node follows the same path as every peer, and tests run a whole cluster in one process.
+namespace arteria.cluster
+
+/// The connection id the local broker sees for this node's link to itself.
+pub const SELF_CONN: u64 = 0x7fff_fffe
+
+/// A frame for node `node`, which is this node when `node` is `Router.me`.
+@derive(Eq, Show)
+pub struct LinkOut {
+    pub node: u64,
+    pub frame: arteria.wire.Frame,
+}
+
+// ---- placement ----
+
+/// The rendezvous score of `node_id` for one partition.
+priv fn score(node_id: str, topic: str, partition: u64) -> u64 {
+    std.hash.xxh64(std.bytes.of_str("$node_id\n$topic\n$partition"), 0)
+}
+
+/// The order of nodes for `topic`/`partition`: every node that is not draining, highest score
+/// first. The first is the owner, the rest its fallbacks in turn.
+pub fn placement(nodes: [arteria.ClusterNode], topic: str, partition: u64) -> Vec<u64> {
+    let scored: Vec<(u64, u64)> = []
+    for i in 0..nodes.len() {
+        if !nodes[i].drain { scored.push((score(nodes[i].id, topic, partition), i)) }
+    }
+    scored.sort_by { a, b => if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) } }
+    [s.1 for s in scored]
+}
+
+// ---- state ----
+
+/// One node's part of a client consumer: the window granted there and what the client holds
+/// from it.
+@derive(Copy, Eq, Show)
+priv struct Win {
+    window: u32 = 0,
+    held: u32 = 0,
+    /// The node reported `PEER_BLOCKED` since its window last grew.
+    blocked: bool = false,
+    /// A lower window was sent; `window` stays the old one until the node's `OK`.
+    lowering: bool = false,
+    target: u32 = 0,
+    subscribed: bool = false,
+    /// When the window last grew: for a while the node is about to use it.
+    granted_ms: u64 = 0,
+}
+
+/// How long a grant counts as about to be used, before its unused window may be taken back.
+priv const FRESH_MS: u64 = 200
+
+/// The window a node may still use: deliveries it can send plus what the client holds from it.
+priv fn reserved(w: Win) -> u32 {
+    std.num.max(w.window, w.held)
+}
+
+/// A client's consumer of one subscription, run as peer consumer `cid` on every node.
+priv struct Consumer {
+    conn: u64,
+    sub: str,
+    credit: u32,
+    /// The subscription's lease, for tags whose lease ran out on their node.
+    lease_ms: u64,
+    wins: Vec<Win>,
+    /// Deliveries the client still holds from nodes whose link closed: they count against its
+    /// credit until it finishes them, though their node let them go.
+    lost: u32 = 0,
+}
+
+/// Where a client's delivery tag came from.
+@derive(Copy, Eq, Show)
+priv struct TagRef {
+    conn: u64,
+    node: u64,
+    remote: u64,
+    cid: u32,
+    /// When its lease ends on the node, as far as this node can tell.
+    deadline_ms: u64,
+    /// Its node's link closed since: the node released it, and finishing it does nothing.
+    lost: bool = false,
+}
+
+/// A client `PUBLISH` waiting for the nodes that store its messages.
+priv struct PubJob {
+    conn: u64,
+    corr: u32,
+    messages: Vec<arteria.wire.Message>,
+    outcomes: Vec<arteria.wire.Outcome>,
+    left: u64,
+}
+
+/// A client request answered once every node it went to has answered.
+priv struct ReplyJob {
+    conn: u64,
+    corr: u32,
+    left: u64,
+    /// Declares: a node that goes down counts as answered, since topology merges later.
+    declare: bool,
+    code: Option<arteria.wire.Code> = .None,
+    text: str = "",
+    from_self: bool = false,
+}
+
+/// What a request on a link was for.
+@derive(Eq, Show)
+priv enum Call {
+    Part { job: u64, idx: Vec<u64> }
+    Lower(u32)
+    Reply(u64)
+    Merge
+    Subscribe(u32)
+    Plain
+}
+
+priv struct Sent {
+    call: Call,
+    sent_ms: u64,
+}
+
+/// One node's cluster router: placement, forwarded publishes, peer consumers and their credit.
+pub struct Router {
+    priv cfg: arteria.Config,
+    /// This node's index in `cfg.cluster.nodes`.
+    pub me: u64,
+    /// The index of the first `peer = true` token in `cfg.tokens`.
+    priv peer_token: u64,
+    /// A direct call reached the local broker since the last `take_local`.
+    priv local_dirty: bool,
+    priv up: Vec<bool>,
+    priv next_corr: u32,
+    /// Requests sent on links, by `node << 32 | corr`.
+    priv calls: Map<u64, Sent>,
+    priv jobs: Map<u64, PubJob>,
+    priv replies: Map<u64, ReplyJob>,
+    priv next_job: u64,
+    priv consumers: Map<u32, Consumer>,
+    /// `"<conn>\n<subscription>"` to consumer id.
+    priv by_name: Map<str, u32>,
+    priv next_cid: u32,
+    priv tags: Map<u64, TagRef>,
+    priv next_tag: u64,
+    priv out: Vec<arteria.Out>,
+    priv links: Vec<LinkOut>,
+    priv closes: Vec<u64>,
+    priv events: Vec<arteria.LogEvent>,
+    priv now_ms: u64,
+    /// Per node: messages sent there from another node, and messages that skipped it as owner.
+    priv forwarded: Vec<u64>,
+    priv fallbacks: Vec<u64>,
+    priv conflicts: u64,
+    /// Per node: when its link last went up or down (when the router started, if never).
+    priv changed_ms: Vec<u64>,
+    /// Per node: publishes it confirmed, counted by how long the confirm took, in the buckets of
+    /// `arteria.FORWARD_BOUNDS_MS` plus one past the last; and the sum of those times.
+    priv forward_ms: Vec<Vec<u64>>,
+    priv forward_sum_ms: Vec<u64>,
+    /// `placement` by `"<topic>\n<partition>"`: the node list is fixed for a router's life.
+    priv orders: Map<str, Vec<u64>>,
+}
+
+/// A router for `cfg`, a clustered config, started at `now_ms`. Only this node's own link is up
+/// at first.
+pub fn Router.new(cfg: arteria.Config, now_ms: u64) -> Router {
+    let n = cfg.cluster.nodes.len()
+    let me = loop (i: u64 = 0) {
+        if i >= n || cfg.cluster.nodes[i].id == cfg.cluster.node { break i }
+        continue(i + 1)
+    }
+    let peer_token = loop (i: u64 = 0) {
+        if i >= cfg.tokens.len() || cfg.tokens[i].peer { break i }
+        continue(i + 1)
+    }
+    let zeros: Vec<u64> = [0 for _ in 0..n]
+    Router {
+        cfg: cfg.clone(),
+        me,
+        peer_token,
+        local_dirty: false,
+        up: [i == me for i in 0..n],
+        next_corr: 1,
+        calls: Map.new(),
+        jobs: Map.new(),
+        replies: Map.new(),
+        next_job: 1,
+        consumers: Map.new(),
+        by_name: Map.new(),
+        next_cid: 1,
+        tags: Map.new(),
+        next_tag: 1,
+        out: [],
+        links: [],
+        closes: [],
+        events: [],
+        now_ms,
+        forwarded: zeros.clone(),
+        fallbacks: zeros.clone(),
+        conflicts: 0,
+        changed_ms: [now_ms for _ in 0..n],
+        forward_ms: [[0 for _ in 0..arteria.FORWARD_BOUNDS_MS.len() + 1] for _ in 0..n],
+        forward_sum_ms: zeros,
+        orders: Map.new(),
+    }
+}
+
+// ---- output ----
+
+/// Frames for clients, as the broker's `settle` returns them.
+pub fn Router.take_out(mut r: Router) -> Vec<arteria.Out> {
+    std.mem.take(mut r.out)
+}
+
+/// Frames for remote nodes, in order. The local node is called directly in `send`.
+pub fn Router.take_links(mut r: Router) -> Vec<LinkOut> {
+    std.mem.take(mut r.links)
+}
+
+/// Whether a request reached the local broker directly since the last call.
+pub fn Router.take_local(mut r: Router) -> bool {
+    let was = r.local_dirty
+    r.local_dirty = false
+    was
+}
+
+/// Links the driver must close: their node stopped answering in time.
+pub fn Router.take_closes(mut r: Router) -> Vec<u64> {
+    std.mem.take(mut r.closes)
+}
+
+/// Log events since the last call: links, timeouts and refused merges.
+pub fn Router.take_events(mut r: Router) -> Vec<arteria.LogEvent> {
+    std.mem.take(mut r.events)
+}
+
+/// Requests sent to `node` and not answered yet.
+priv fn in_flight(r: Router, node: u64) -> u64 {
+    loop (k: u64 = 0, acc: u64 = 0) {
+        let keys = r.calls.keys_view()
+        if k == keys.len() { break acc }
+        continue(k + 1, acc + (if keys[k] >> 32 == node { 1 } else { 0 }))
+    }
+}
+
+/// This node's view of the cluster at `now_ms`, for the admin API and metrics.
+pub fn Router.info(r: Router, now_ms: u64) -> arteria.ClusterInfo {
+    let nodes: Vec<arteria.PeerInfo> = []
+    for i in 0..r.cfg.cluster.nodes.len() {
+        let n = r.cfg.cluster.nodes[i]
+        nodes.push(arteria.PeerInfo {
+            node: n.id.clone(),
+            addr: "${n.addr}:${n.port}",
+            me: i == r.me,
+            up: r.up[i],
+            drain: n.drain,
+            forwarded: r.forwarded[i],
+            fallbacks: r.fallbacks[i],
+            state_ms: now_ms - std.num.min(now_ms, r.changed_ms[i]),
+            in_flight: in_flight(r, i),
+            forward_ms: r.forward_ms[i].clone(),
+            forward_sum_ms: r.forward_sum_ms[i],
+        })
+    }
+    arteria.ClusterInfo { node: r.cfg.cluster.node.clone(), nodes, conflicts: r.conflicts, consumers: r.consumers.len() }
+}
+
+priv fn node_name(r: Router, node: u64) -> str {
+    r.cfg.cluster.nodes[node].id.clone()
+}
+
+priv fn log(mut r: Router, move e: arteria.LogEvent) {
+    r.events.push(e)
+}
+
+priv fn to_client(mut r: Router, conn: u64, corr: u32, move body: arteria.wire.Body) {
+    r.out.push(arteria.Out { conn, frame: .Some(arteria.wire.Frame { corr, body }) })
+}
+
+priv fn ok_client(mut r: Router, conn: u64, corr: u32) {
+    if corr != 0 { to_client(mut r, conn, corr, .Ok) }
+}
+
+priv fn deny_client(mut r: Router, conn: u64, corr: u32, code: arteria.wire.Code, text: str) {
+    to_client(mut r, conn, corr, .Error { code, text: text.clone() })
+}
+
+priv fn call_key(node: u64, corr: u32) -> u64 {
+    (node << 32) | corr.to_u64()
+}
+
+/// Sends `body` to `node` as a request and remembers what it was for. This node's broker is
+/// called directly; only remote nodes get a `LinkOut`.
+priv fn send(mut r: Router, mut b: arteria.Broker, node: u64, move body: arteria.wire.Body, move call: Call) needs { std.sys.Fs } {
+    let corr = r.next_corr
+    r.next_corr = if r.next_corr == std.u32.MAX { 1 } else { r.next_corr + 1 }
+    r.calls.insert(call_key(node, corr), Sent { call, sent_ms: r.now_ms })
+    let frame = arteria.wire.Frame { corr, body }
+    if node == r.me {
+        r.local_dirty = true
+        b.handle(SELF_CONN, r.peer_token, frame, r.now_ms)
+    } else {
+        r.links.push(LinkOut { node, frame })
+    }
+}
+

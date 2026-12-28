@@ -69,14 +69,14 @@ topic PaymentConfirmed
 - Each subscription picks a mode:
   - **`shared`** (default): any consumer gets any message, up to its credit. Retries are not ordered. Highest throughput. Fits every Works handler today.
   - **`ordered`**: each partition is owned by one consumer at a time with one message in flight. A retrying message blocks its partition until it succeeds or is dead-lettered; then the partition moves on. Use with `key = organizationId` when per-tenant order matters.
-- Partitions are assigned to consumers in `ordered` mode with sticky round-robin. A partition moves only after its in-flight message is acked, nacked or its lease expires.
+- Partitions are assigned to consumers in `ordered` mode with sticky round-robin: consumers that attach together get the round-robin split, and a consumer joining or leaving moves only the partitions needed to even out the counts (`rebalance` in `broker/subs/sub.blood`). A partition moves only after its in-flight message is acked, nacked or its lease expires.
 
 ### 3.3 Backpressure and flow control
 
 - **Consumers:** credit-based (like AMQP `qos` or AMQP 1.0 link credit). The broker never sends more than the granted credit of unacked deliveries. A slow consumer only grows its own subscription's lag; other subscriptions read the same log independently.
 - **Producers:** the broker advertises `max_inflight` publishes per connection in `WELCOME`. Past that, it stops reading the socket, so TCP pushes back on the producer. The clients enforce the same window locally.
 - **Disk limits:** each topic has `max_bytes`. A full topic rejects publishes with `Full`; it never deletes unacked data to make room. A global free-disk watermark (default 1 GiB) rejects all publishes with `Full` and is reported on `/ready`.
-- **Memory limits:** caps on frame size (default 1 MiB body), per-connection buffers, connections and in-flight deliveries. Every limit is a config key with a default; none grows without bound.
+- **Memory limits:** caps on frame size (default 1 MiB body), per-connection buffers, connections and in-flight deliveries, plus `max_outbox_bytes` (default 8 MiB) high/low-water marks that pause reading a connection or peer link whose outbox is full. Every limit is a config key with a default; none grows without bound.
 
 ### 3.4 Durability, replication and fault tolerance
 
@@ -91,7 +91,7 @@ data/
 ```
 
 - Record: `len u32 | crc32c u32 | offset u64 | timestamp u64 | id [16] | key | headers | body` (layout in `broker/store/record.blood`). Segments roll at 64 MiB. Each file starts with a magic and a format version.
-- Index: a sparse offset-to-position index per segment (one mark per `Options.index_every`, 1 KiB by default), kept in memory and rebuilt by scanning the segments at open. A persisted index file comes only if the restart target in 3.8 needs it.
+- Index: a sparse offset-to-position index per segment (one mark per `Options.index_every`, 1 KiB by default), kept in memory. When a segment seals, its marks, next offset, size and newest timestamp go to a `<base>.idx` summary (`broker/store/seal.blood`); open trusts a summary that matches its segment's size and scans only the last segment and segments without one, in 1 MiB chunks (`docs/performance-plan.md` 1.2).
 - **Sync policy** per broker (overridable per topic):
   - `group`: batch fsyncs, one per poll batch or every 5 ms, then send the confirms for that batch.
   - `interval` (default): fsync every N ms; confirms go out on write. A power loss can drop the last N ms.
@@ -143,9 +143,9 @@ Approach:
 
 - One I/O thread on one `std.sys.Poll` queue (epoll on Linux), following `examples/kqueue_server.blood`. All broker state lives on that thread: no locks, and a deterministic order that tests can replay.
 - Group commit amortizes fsync across a poll batch.
-- Recent tail of each partition kept in a bounded in-memory cache; older reads use `pread` on the segment.
+- Recent tail of each partition kept in a bounded in-memory cache (`tail_cache_bytes`, 128 KiB per partition by default); older reads use `pread` on the segment. Done after v1 (`docs/performance-plan.md` phase 3).
 - Batch frames: `PUBLISH` and `ACK` accept several items per frame.
-- Measure with `blood bench` and `blood profile` before optimizing. Move fsync to its own thread only if profiling shows the loop stalling on it.
+- Measure with `blood bench` and `blood profile` before optimizing. Move fsync to its own thread only if profiling shows the loop stalling on it. (Done after v1: topic fsyncs run on a flush thread, `docs/performance-plan.md` 2.2.)
 
 ### 3.9 Schema and evolution
 
@@ -191,15 +191,17 @@ arteria/
   broker/                        Blood package `arteria` (entry `arteria.main`)
     config.blood                 arteria.toml and token permissions
     topology.blood               topology.json: what clients declared
-    core.blood                   the broker without sockets: declares, publish, group commit, delivery, dead letters
+    core/                        the broker without sockets: types, open, declares, publish, consume, settle, inspect
     session.blood                one connection's protocol state, socket-free
     server.blood                 poll loop: accept, read, write, timers
-    main.blood                   `arteria serve`, `arteria hash-token`
+    main.blood                   `arteria serve`, `arteria hash-token`, dispatch to `ctl`/`tui`
     store/                       segments, index, recovery, retention
     subs/                        delivery state machine: leases, retry heap, DLQ, partition assignment
+    cluster/                     router (split in `cluster/router/`) and peer links
     admin.blood                  HTTP health, ready, metrics, API
-    ctl.blood                    `arteria ctl`
-    tui.blood                    `arteria tui` terminal dashboard
+    disk.blood                   free-space probe for the disk alarm
+  ctl/                           Blood package `arteria.cli`: `arteria ctl` and shared admin HTTP client
+  tui/                           Blood package `arteria.dashboard`: `arteria tui` terminal dashboard
   client/blood/                  Blood package `arteria.client`
   client/dotnet/
     Arteria.Client/              F# library (net10.0)
@@ -215,7 +217,7 @@ Each phase ends with `blood check`, `blood lint` and its tests passing (and `dot
 
 ### 6.0 Foundations
 
-- `workspace.blood` pinning toolchain `0.0.23`, `.gitignore` entries for `.blood/`.
+- `workspace.blood` pinning toolchain `0.0.25`, `.gitignore` entries for `.blood/`.
 - `docs/protocol.md` with the byte layout; `wire.blood` codec with golden byte tests in `testdata/frames/`.
 - Poll-loop skeleton: accept, `HELLO`/`WELCOME`, `PING`/`PONG`, frame-size limit.
 - Done when an F# console app and a Blood test both complete the handshake with a running broker.
@@ -253,13 +255,13 @@ Status: done. `broker/core.blood` joins the store and the subscription state beh
 
 - Config: `arteria serve [CONFIG]` reads `arteria.toml` (default path, or `$ARTERIA_CONFIG`); `deploy/arteria.toml` lists every key with its default. The `ARTERIA_ADDR`/`PORT`/`TOKENS` variables from phase 0 are gone.
 - Tokens: `[[token]]` with `publish` and `consume` glob lists and a `declare` flag for creating topics and subscriptions. Declares, publishes and subscribes outside them get `Denied`.
-- Deduplication: message ids per topic for `dedup_window_ms` (10 min) and at most `dedup_max` (100,000), in a `SecureMap` with a random key. It is in memory only, so a restart forgets it.
+- Deduplication: message ids per topic for `dedup_window_ms` (10 min) and at most `dedup_max` (100,000), in a `SecureMap` with a random key. It is kept in memory and rebuilt at open from the ids of the newest `dedup_max` records of each partition stored within the window (`recall_ids`, `docs/performance-plan.md` 1.1), so a resend after a restart is still recognized.
 - Backpressure: a connection with `max_inflight` unconfirmed messages is not read until its confirms go out.
 - Shutdown: SIGTERM or SIGINT stops accepting connections and handing out deliveries, runs the loop until every publish is confirmed and every reply written (at most 5 s), sends `CLOSE(ShuttingDown)` and waits up to 1 s for it to go out, then syncs and closes every file (a failed sync is logged) and exits 0 (checked by hand).
 - A broker failure that does not stop it (a journal write, a retention pass) is printed to stderr; structured logs come in 6.6.
 
 Not done, moved to later phases:
-- The free-disk watermark: Blood's `std` has no `statvfs` yet, so only `max_bytes` refuses with `Full`.
+- The free-disk watermark (done in performance phase 4: `[limits] disk_free_limit` with a POSIX `statvfs` probe).
 - Whole-broker tests on `std.sim.SimNet`: `broker/core_tests.blood` drives `Broker` directly (10 scenarios: confirm then deliver then ack, fanout and competing consumers, deduplication, permissions, declare conflicts and bad names, retry then dead letter, `corr` 0 publishes, disconnect and redelivery, restart, configured topology), and the live tests cover the socket loop.
 
 Measured on the development machine (release build, btrfs on NVMe, one client on loopback, 1 KiB messages): publishing one message per `PUBLISH` with two in flight confirms about 1,000 messages/s, because each batch waits for its own fsync; batches of 100 confirm 20,000 messages in 261 ms (about 76,000/s). Many publishers share one fsync per poll batch, so the single-message rate grows with concurrency; the F# client should batch (6.5).
@@ -268,7 +270,7 @@ Added after phase 6: the files a batch wrote are fsynced at the same time on poo
 
 ### 6.4 Blood client and `works.events`
 
-- Before this phase: bump `works/blood/workspace.blood` to toolchain `0.0.23` and fix what breaks (decision 3).
+- Before this phase: bump `works/blood/workspace.blood` to toolchain `0.0.25` and fix what breaks (decision 3).
 - `arteria.client`: connection, publish with confirms and local in-flight window, consumer loop with credit, ack/nack, reconnect with backoff.
 - In `works/blood/core/events`: add a `works.events.Arteria(cfg)` layer for the existing `Bus` service and an Arteria-backed `listen`. Slice code keeps calling `works.events.publish`; only the app's `provide` changes.
 - Done when the `live:` event round-trip tests in `works/blood` pass against Arteria (env var `WORKS_ARTERIA_TEST`).
@@ -310,12 +312,12 @@ Works integration (works commit "Switch integration events from RabbitMQ to Arte
 Status: done except benchmarks (written separately, `bench/`).
 
 - Logs: logfmt on stderr (`broker/log.blood`) for connections, refused clients, declares, dead letters, expiry, retention and state failures, snapshots and refused admin requests.
-- Admin HTTP on `admin_listen` (default `127.0.0.1:5681`, empty turns it off), served by the same poll loop: `/health`, `/ready`, `/metrics` open; `/api/topics`, `/api/subscriptions`, `/api/clients`, `/api/logs`, `/api/peek`, `POST /api/redrive`, `/api/purge`, `/api/snapshot` need a token with `admin = true`. It is a small GET/POST-only HTTP/1.1 handler with query parameters and no bodies, not `pkg/http`, so the broker keeps one thread and one loop. `/ready` is always ready once the broker listens, since recovery finishes before it does; the disk watermark it was meant to report is still missing (6.3). The broker keeps a bounded in-memory ring of recent logfmt entries for `/api/logs` (2,000 lines, trimmed to half when full) and tracks open sessions for `/api/clients` (`greeting`, `ready`, `closing`, plus attached subscriptions).
+- Admin HTTP on `admin_listen` (default `127.0.0.1:5681`, empty turns it off), served by the same poll loop: `/health`, `/ready`, `/metrics` open; `/api/topics`, `/api/subscriptions`, `/api/clients`, `/api/logs`, `/api/peek`, `POST /api/redrive`, `/api/purge`, `/api/snapshot` need a token with `admin = true`. It is a small GET/POST-only HTTP/1.1 handler with query parameters and no bodies, not `pkg/http`, so the broker keeps one thread and one loop. `/ready` is ready once recovery finishes and listens; it answers 503 while the disk-free alarm (`[limits] disk_free_limit`) is active (added in performance phase 4). The broker keeps a bounded in-memory ring of recent logfmt entries for `/api/logs` (2,000 lines, trimmed to half when full) and tracks open sessions for `/api/clients` (`greeting`, `ready`, `closing`, plus attached subscriptions).
 - Metrics: connections; per topic messages, bytes, published and expired; per subscription lag, in flight, retrying, consumers, delivered, dead-lettered and pending dead letters.
 - Dead letters: each subscription keeps a dead letter floor in `subs/<name>/dlq.floor`. Redrive copies pending dead letters (or one offset) to `$redrive.<name>`, which only that subscription reads, without the `x-` headers and with `x-original-topic` and `x-redriven-at`; purge moves the floor; retention deletes `$dlq` segments below it.
 - Snapshot: syncs every topic and journal, then copies `data_dir` to `backup_dir/arteria-<ms>` with each file fsynced. The loop does nothing else meanwhile, so the copy is consistent; a copy opens as a broker data directory.
-- `arteria ctl` (`broker/ctl.blood`): status table, topics, subscriptions, clients, logs, peek, dlq, redrive, purge, snapshot.
-- `arteria tui` (`broker/tui.blood`): full-screen terminal dashboard over the admin HTTP API, client-side like `ctl`, so it runs over SSH or against a published container admin port. Overview with published/delivered messages/s graphs, Topics and Queues tables with per-row sparklines and selected detail charts, Connected clients, Logs, and a virtual command line running `ctl` commands. It samples the admin API once per second, keeps 90 seconds of rate history, and renders headless-testable panels in `broker/tui_tests.blood`; key bindings, views, API fields and container usage are documented in `docs/admin.md`.
+- `arteria ctl` (`ctl/ctl.blood`, package `arteria.cli`): status table, topics, subscriptions, clients, logs, peek, dlq, redrive, purge, snapshot.
+- `arteria tui` (`tui/run.blood`, package `arteria.dashboard`): full-screen terminal dashboard over the admin HTTP API, client-side like `ctl`, so it runs over SSH or against a published container admin port. Overview with published/delivered messages/s graphs, Topics and Queues tables with per-row sparklines and selected detail charts, Connected clients, Logs, and a virtual command line running `ctl` commands. It samples the admin API once per second, keeps 90 seconds of rate history, and renders headless-testable panels in `broker/tui_tests.blood`; key bindings, views, API fields and container usage are documented in `docs/admin.md`.
 - Container: root `Dockerfile` builds the binary from source in an openSUSE Tumbleweed build stage and copies it into a minimal runtime stage (the binary needs glibc 2.42 for `cfgetispeed`); `deploy/Containerfile` keeps the local host-built flow (`blood build arteria.main -o deploy/arteria` first). Both run as a system user with `/data` as a volume and stop on SIGTERM; `deploy/container.toml` has no tokens and `ARTERIA_*` environment overrides configure it. Built and run once: health answered and the broker stopped cleanly with `podman stop`.
 - Tests: `broker/admin_tests.blood` (request parsing, open and protected routes, clients/logs endpoints and filters, peek/redrive/purge with the floor surviving a restart, snapshot that reopens as a broker, logfmt, ctl argument mapping) and `broker/tui_tests.blood` (arguments, rate sampling, console parsing, rendered views and graphs). Checked by hand against a running broker: `curl /metrics`, every `ctl` command, a refused token, and `arteria tui` driven in a pty (all tabs, console command execution, clean exit).
 
@@ -326,7 +328,7 @@ Replication or failover (draft plan for after v1: `docs/cluster.md`), native TLS
 ## 7. Risks
 
 - **Blood is pre-alpha with no back-compat.** Toolchain upgrades can break the broker. Pin the toolchain and upgrade on purpose. Arteria's own disk and wire formats are versioned independently of Blood.
-- **Single-threaded loop.** Fine for Works' request-driven volume; if profiling shows fsync stalls, move sync to a dedicated thread.
+- **Single-threaded loop.** Fine for Works' request-driven volume. Topic fsyncs moved to a flush thread after v1 (`broker/flusher.blood`); dead letter, journal, segment roll and snapshot fsyncs still run on the loop.
 - **Wolverine internals.** The transport depends on Wolverine 6.x transport APIs, which can change between minor versions. Pin Wolverine and run the transport tests on every Wolverine upgrade.
 - **Single node.** A dead disk loses unconsumed messages since the last backup. Accepted for v1; the outbox only covers broker downtime, not data loss on the broker.
 
@@ -336,6 +338,6 @@ Decided 2026-12-25:
 
 1. **Languages:** the broker is written in Blood. Clients exist for Blood (`arteria.client`) and F# (`Arteria.Client`).
 2. **Wolverine:** option A, a Wolverine transport (`Arteria.Wolverine`). The 6.5 spike checks that the transport API in Wolverine 6.63 supports it; it no longer chooses between A and B.
-3. **Toolchain:** Blood `0.0.23` for Arteria. `works/blood` moves from `0.0.19` to `0.0.23` before phase 6.4, as its own change, with its tests, `blood check` and `blood lint` passing.
+3. **Toolchain:** Blood `0.0.25` for Arteria. `works/blood` moves from `0.0.19` to `0.0.25` before phase 6.4, as its own change, with its tests, `blood check` and `blood lint` passing.
 4. **Single node** for v1.
 5. **No native TLS** in v1. Listen on localhost or a private network; use WireGuard or a TLS terminator for traffic across hosts.
