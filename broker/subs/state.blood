@@ -106,12 +106,22 @@ priv fn stream_key(topic: str, partition: u16) -> str {
     "$topic/$partition"
 }
 
-priv fn building(mut all: Map<str, Building>, topic: str, partition: u16) -> str {
+priv fn building(mut all: Vec<Building>, mut index: Map<str, u64>, topic: str, partition: u16) -> u64 {
     let k = stream_key(topic, partition)
-    if !all.contains(k) {
-        all.insert(k.clone(), Building { topic: topic.clone(), partition, floor: 0, done: RangeSet.new(), failed: Map.new() })
-    }
-    k
+    if index.lookup(k) is .Some(i) { return i }
+    let i = all.len()
+    all.push(Building { topic: topic.clone(), partition, floor: 0, done: RangeSet.new(), failed: Map.new() })
+    index.insert(k, i)
+    i
+}
+
+priv fn take_building(mut all: Vec<Building>, i: u64) -> Building {
+    let empty = Building { topic: "", partition: 0, floor: 0, done: RangeSet.new(), failed: Map.new() }
+    std.mem.replace(mut all[i], move empty)
+}
+
+priv fn put_building(mut all: Vec<Building>, i: u64, move b: Building) {
+    let _ = std.mem.replace(mut all[i], move b)
 }
 
 priv fn apply_done(mut b: Building, offset: u64) {
@@ -126,7 +136,7 @@ priv fn apply_failed(mut b: Building, f: FailState) {
     b.failed.insert(f.offset, f)
 }
 
-priv fn read_snapshot(path: str, mut all: Map<str, Building>) -> u64 needs { std.sys.Fs } fails { StateError } {
+priv fn read_snapshot(path: str, mut all: Vec<Building>, mut index: Map<str, u64>) -> u64 needs { std.sys.Fs } fails { StateError } {
     let raw = try { std.sys.Fs.read(path)? } catch { e => fail io(e) }
     if raw.len() < 22 { fail .Corrupt("state.snap: cut short") }
     let body = raw.view_of()[..raw.len() - 4]
@@ -142,8 +152,8 @@ priv fn read_snapshot(path: str, mut all: Map<str, Building>) -> u64 needs { std
     for _ in 0..streams {
         let topic = get_str(mut r, bad)?
         let partition = r.u16_be() ?? fail .Corrupt(bad)
-        let k = building(mut all, topic, partition)
-        let b = all.remove(k) ?? fail .Corrupt(bad)
+        let at = building(mut all, mut index, topic, partition)
+        let b = take_building(mut all, at)
         b.floor = r.u64_be() ?? fail .Corrupt(bad)
         let done = (r.u32_be() ?? fail .Corrupt(bad)).to_u64()
         let spans: Vec<Span> = []
@@ -162,7 +172,7 @@ priv fn read_snapshot(path: str, mut all: Map<str, Building>) -> u64 needs { std
             let dead = (r.u8() ?? fail .Corrupt(bad)) != 0
             b.failed.insert(offset, FailState { offset, attempts, due_ms, dead })
         }
-        all.insert(k, move b)
+        put_building(mut all, at, move b)
     }
     if !r.is_empty() { fail .Corrupt("state.snap: trailing bytes") }
     seq
@@ -179,7 +189,7 @@ priv fn journal_record(raw: [u8], at: u64) -> u64 {
 }
 
 /// Applies the journal over the snapshot. Returns the journal's valid length and its last seq.
-priv fn replay_journal(raw: [u8], snap_seq: u64, mut all: Map<str, Building>) -> (u64, u64) fails { StateError } {
+priv fn replay_journal(raw: [u8], snap_seq: u64, mut all: Vec<Building>, mut index: Map<str, u64>) -> (u64, u64) fails { StateError } {
     if raw.len() < JOURNAL_HEADER_LEN || std.bytes.load_u32_be(raw, 0) != JOURNAL_MAGIC { fail .Corrupt("state.log: not an Arteria journal") }
     let version = std.bytes.load_u16_be(raw, 4)
     if version != STATE_VERSION { fail .Corrupt("state.log: format $version, this broker reads $STATE_VERSION") }
@@ -194,8 +204,8 @@ priv fn replay_journal(raw: [u8], snap_seq: u64, mut all: Map<str, Building>) ->
         let partition = r.u16_be() ?? fail .Corrupt(bad)
         let offset = r.u64_be() ?? fail .Corrupt(bad)
         if seq > snap_seq {
-            let k = building(mut all, topic, partition)
-            let b = all.remove(k) ?? fail .Corrupt(bad)
+            let at = building(mut all, mut index, topic, partition)
+            let b = take_building(mut all, at)
             if kind == KIND_DONE {
                 apply_done(mut b, offset)
             } else if kind == KIND_FAILED {
@@ -206,26 +216,24 @@ priv fn replay_journal(raw: [u8], snap_seq: u64, mut all: Map<str, Building>) ->
             } else {
                 fail .Corrupt("state.log: unknown record kind $kind")
             }
-            all.insert(k, move b)
+            put_building(mut all, at, move b)
         }
         continue(at + size, std.num.max(last, seq))
     }
 }
 
-priv fn finished(move all: Map<str, Building>) -> Vec<StreamState> {
+priv fn finished(move all: Vec<Building>) -> Vec<StreamState> {
     let out: Vec<StreamState> = []
-    let keys: Vec<str> = all.keys_view().to_vec()
-    keys.sort()
-    for k in keys {
-        let .Some(b) = all.lookup(k) else { continue }
+    for b in move all {
         let done: Vec<Span> = b.done.spans_view().to_vec()
         let failed: Vec<FailState> = []
         for o in b.failed.keys_view() {
             if b.failed.lookup(o) is .Some(f) { failed.push(f) }
         }
         failed.sort_by { x, y => x.offset.cmp(y.offset) }
-        out.push(StreamState { topic: b.topic.clone(), partition: b.partition, floor: b.floor, done, failed })
+        out.push(StreamState { topic: b.topic, partition: b.partition, floor: b.floor, done, failed })
     }
+    out.sort_by { a, b => if a.topic != b.topic { a.topic.cmp(b.topic) } else { "${a.partition}".cmp("${b.partition}") } }
     out
 }
 
@@ -241,13 +249,14 @@ pub fn State.open(dir: str) -> Opened needs { std.sys.Fs } fails { StateError } 
     try { std.sys.Fs.make_dir_all(dir)? } catch { e => fail io(e) }
     let snap = std.path.join(dir, "state.snap")
     let journal = std.path.join(dir, "state.log")
-    let all: Map<str, Building> = Map.new()
+    let all: Vec<Building> = []
+    let index: Map<str, u64> = Map.new()
     let has_snap = try { std.sys.Fs.exists(snap)? } catch { e => fail io(e) }
-    let snap_seq = if has_snap { read_snapshot(snap, mut all)? } else { 0 }
+    let snap_seq = if has_snap { read_snapshot(snap, mut all, mut index)? } else { 0 }
     let has_journal = try { std.sys.Fs.exists(journal)? } catch { e => fail io(e) }
     let raw: Vec<u8> = if has_journal { try { std.sys.Fs.read(journal)? } catch { e => fail io(e) } } else { [] }
     let fresh = raw.len() < JOURNAL_HEADER_LEN
-    let (size, seq) = if fresh { (JOURNAL_HEADER_LEN, snap_seq) } else { replay_journal(raw, snap_seq, mut all)? }
+    let (size, seq) = if fresh { (JOURNAL_HEADER_LEN, snap_seq) } else { replay_journal(raw, snap_seq, mut all, mut index)? }
     let how: std.sys.OpenHow = if has_journal { .ReadWrite } else { .ReadWriteCreateNew }
     let fd = try { arteria.fsio.open(journal, how)? } catch { e => fail io(e) }
     let ready: Result<(), StateError> = try {
@@ -271,7 +280,7 @@ pub fn State.open(dir: str) -> Opened needs { std.sys.Fs } fails { StateError } 
         arteria.fsio.close(fd)
         fail e
     }
-    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, scratch: std.bytes.Bytes.with_capacity(4096), names: [] }
+    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, scratch: std.bytes.Bytes.new(), names: [] }
     Opened { state, streams: finished(move all) }
 }
 

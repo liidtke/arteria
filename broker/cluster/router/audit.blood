@@ -5,8 +5,8 @@ namespace arteria.cluster
 /// Test hook: what breaks the credit rule, or `""`: for every client consumer, the windows and what the
 /// client holds stay within its credit. Tests run it after every step.
 priv fn router_audit(r: Router) -> str {
-    for cid in r.consumers.keys_view() {
-        let c = r.consumers.get_view(cid) ?? continue
+    for cid in r.consumer_slots.keys_view() {
+        let c = consumer_view(r, cid) ?? continue
         let used = loop (i: u64 = 0, acc: u64 = c.lost.to_u64()) {
             if i == c.wins.len() { break acc }
             continue(i + 1, acc + reserved(c.wins[i]).to_u64())

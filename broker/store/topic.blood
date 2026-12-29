@@ -183,6 +183,13 @@ pub fn Topic.read_one(t: Topic, partition: u16, offset: u64) -> Option<Record> n
     t.logs[p].read_one(offset)?
 }
 
+/// The timestamp of `partition`'s record at `offset`, or `.None` outside the stored range.
+pub fn Topic.timestamp_at(t: Topic, partition: u16, offset: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    let p = partition.to_u64()
+    if p >= t.logs.len() { return .None }
+    t.logs[p].timestamp_at(offset)?
+}
+
 /// `Log.recent_ids` on one partition.
 pub fn Topic.recent_ids(t: Topic, partition: u16, cutoff_ms: u64, max: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
     let p = partition.to_u64()

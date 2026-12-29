@@ -60,6 +60,7 @@ priv fn open_topic(mut b: Broker, spec: TopicSpec) needs { std.sys.Fs } fails { 
     b.topic_specs.push(spec.clone())
     b.published.push(0)
     b.expired.push(0)
+    b.topic_head.push(0)
 }
 
 /// The topic `name`, opening a broker topic (`$dlq.x`, `$redrive.x`) with one partition.
@@ -106,8 +107,27 @@ priv fn open_sub(mut b: Broker, spec: SubSpec) needs { std.sys.Fs } fails { Open
         std.sys.IoError { kind, path } => fail open_err("subscription ${spec.name}: cannot read $path: ${std.text.show(kind)}"),
         std.Malformed { .. } => fail open_err("subscription ${spec.name}: dlq.floor is damaged"),
     }
-    b.sub_index.insert(spec.name.clone(), b.subs.len())
+    let si = b.subs.len()
+    b.sub_index.insert(spec.name.clone(), si)
+    for i in 0..stream_topics.len() {
+        let ti = stream_topics[i]
+        let head = b.topic_head[ti]
+        let node = head
+        let seen = loop {
+            if node == 0 { break false }
+            let link = b.topic_links[node - 1]
+            if link.1 == si { break true }
+            node = link.2
+        }
+        if !seen {
+            b.topic_links.push((ti, si, head))
+            b.topic_head[ti] = b.topic_links.len()
+        }
+    }
     b.subs.push(SubEntry { spec: spec.clone(), sub, state, stream_topics, dlq_floor: floor })
+    b.sub_scheduled.push(std.u64.MAX)
+    b.sub_dirty.push(false)
+    mark_sub_dirty(mut b, si)
 }
 
 /// Merges the config file's topics and subscriptions into the stored topology; a definition
@@ -196,11 +216,20 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey, now_ms: u64) -> Broker n
         topic_index: Map.new(),
         subs: [],
         sub_index: Map.new(),
+        peer_consumer_sub: Map.new(),
         dedup: std.SecureMap.with_key<DedupKey, Remembered>(key),
         dedup_order: std.VecDeque.new<DedupSlot>(),
         next_tag: 1,
         pending: [],
         dirty: [],
+        sub_dirty: [],
+        dirty_subs: [],
+        topic_head: [],
+        topic_links: [],
+        state_pending: [],
+        sub_timers: std.BinaryHeap.new<std.Reverse<(u64, u64)>>(),
+        sub_scheduled: [],
+        active_subs: [],
         out: [],
         last_state_sync_ms: 0,
         last_log_sync_ms: 0,

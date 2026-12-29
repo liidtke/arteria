@@ -115,6 +115,7 @@ priv fn finish_flush(mut b: Broker, move done: FlushDone) needs { std.sys.Fs } {
         let failure: Option<str> = if k < done.failures.len() { done.failures[k].clone() } else { .Some("no answer from the flusher") }
         let .Some(why) = failure else {
             b.topics[part.topic].flushed_to(part.partition, part.point)
+            mark_topic_dirty(mut b, part.topic)
             continue
         }
         let name = b.topic_specs[part.topic].name.clone()
@@ -267,10 +268,37 @@ pub fn Broker.stop_delivering(mut b: Broker) {
     b.draining = true
 }
 
+/// Subscriptions due for settle work: marked dirty or with a timer deadline due now.
+priv fn due_subs(mut b: Broker, now_ms: u64) -> Vec<u64> {
+    let active = std.mem.take(mut b.active_subs)
+    active.clear()
+    for k in 0..b.dirty_subs.len() {
+        let si = b.dirty_subs[k]
+        b.sub_dirty[si] = false
+        active.push(si)
+    }
+    b.dirty_subs.clear()
+    loop {
+        let .Some(top) = b.sub_timers.peek_cloned() else { break }
+        let (when, si) = top.value
+        if when > now_ms { break }
+        let _ = b.sub_timers.pop()
+        if si < b.subs.len() && b.sub_scheduled[si] == when {
+            b.sub_scheduled[si] = std.u64.MAX
+            active.push(si)
+        }
+        continue
+    }
+    active.sort()
+    active.dedup()
+    active
+}
+
 /// Hands out what consumers have credit for.
-priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
+priv fn deliver(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } {
     if b.draining { return }
-    for si in 0..b.subs.len() {
+    for ai in 0..active.len() {
+        let si = active[ai]
         b.subs[si].sub.tick(now_ms)
         let counter = (si << TAG_BITS) | b.next_tag
         let start = counter
@@ -301,8 +329,9 @@ priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
 
 /// Tells each peer link once about a consumer that has no window left while a message waits
 /// for it (`PEER_BLOCKED`), so its entry node can move credit there.
-priv fn report_blocked(mut b: Broker) {
-    for si in 0..b.subs.len() {
+priv fn report_blocked(mut b: Broker, active: [u64]) {
+    for ai in 0..active.len() {
+        let si = active[ai]
         for c in b.subs[si].sub.consumer_ids_view() {
             let .Some(cid) = peer_cid(c) else { continue }
             if b.blocked.contains(c) || !b.subs[si].sub.starved(c) { continue }
@@ -324,11 +353,15 @@ priv fn dead_headers(d: arteria.subs.Dead, r: arteria.store.Record, now_ms: u64)
 }
 
 /// Copies dead letters into each subscription's `$dlq` topic, syncs it, then marks them done.
-priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
-    for si in 0..b.subs.len() {
+priv fn bury(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } {
+    for ai in 0..active.len() {
+        let si = active[ai]
         let dead = b.subs[si].sub.take_dead()
         if dead.is_empty() { continue }
-        let dlq = b.topic_index.lookup(dlq_name(b.subs[si].spec.name)) ?? continue
+        let .Some(dlq) = b.topic_index.lookup(dlq_name(b.subs[si].spec.name)) else {
+            mark_sub_dirty(mut b, si)
+            continue
+        }
         let written: Vec<(arteria.subs.Dead, TraceContext)> = []
         for letter in move dead {
             let ti = b.topic_index.lookup(letter.topic) ?? continue
@@ -374,52 +407,71 @@ priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
                 b.subs[si].sub.restore_dead(letter)
             }
         }
+        if b.subs[si].sub.has_dead() { mark_sub_dirty(mut b, si) }
     }
 }
 
 /// Journals each subscription's changes; syncs the journals at most every 200 ms, since a lost
 /// ack only means a redelivery, all at once like `commit`.
-priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs, std.tasks.Tasks } {
     let due = now_ms - std.num.min(now_ms, b.last_state_sync_ms) >= JOURNAL_SYNC_MS
     let problems: Vec<LogEvent> = []
-    let appended: Vec<bool> = []
-    for e in mut b.subs {
+    for ai in 0..active.len() {
+        let si = active[ai]
+        if b.subs[si].sub.changes_view().is_empty() { continue }
         let fresh: arteria.subs.State = std.Default.default()
-        let st: arteria.subs.State = std.mem.replace(mut e.state, fresh)
-        let put: Result<(), arteria.subs.StateError> = try st.append(e.sub.changes_view())
+        let st: arteria.subs.State = std.mem.replace(mut b.subs[si].state, fresh)
+        let put: Result<(), arteria.subs.StateError> = try st.append(b.subs[si].sub.changes_view())
         if put is .Err(err) {
             // Kept for the next batch: a lost change would bring back a finished message.
-            problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", e.spec.name.clone()), ("error.message", std.text.show(err))]))
+            problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err))]))
+            mark_sub_dirty(mut b, si)
         } else {
-            e.sub.clear_changes()
+            b.subs[si].sub.clear_changes()
+            mark_state_pending(mut b, si)
         }
-        let _ = std.mem.replace(mut e.state, st)
-        appended.push(put.is_ok())
+        let _ = std.mem.replace(mut b.subs[si].state, st)
     }
     if due && b.cfg.sync != .Off {
         let fds: Vec<i32> = []
         let owners: Vec<u64> = []
-        for i in 0..b.subs.len() {
-            if appended[i] && b.subs[i].state.unsynced() is .Some(fd) {
+        for k in 0..b.state_pending.len() {
+            let si = b.state_pending[k]
+            if b.subs[si].state.unsynced() is .Some(fd) {
                 fds.push(fd)
-                owners.push(i)
+                owners.push(si)
             }
         }
         let results = arteria.fsio.sync_all(fds)
         for k in 0..results.len() {
-            let i = owners[k]
+            let si = owners[k]
             match results[k] {
-                .None => b.subs[i].state.mark_synced(),
-                .Some(err) => problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[i].spec.name.clone()), ("error.message", std.text.show(err))])),
+                .None => b.subs[si].state.mark_synced(),
+                .Some(err) => problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err))])),
             }
         }
     }
-    for i in 0..b.subs.len() {
-        if !appended[i] || !b.subs[i].state.should_checkpoint() { continue }
-        let snap = b.subs[i].sub.snapshot()
-        let put: Result<(), arteria.subs.StateError> = try b.subs[i].state.checkpoint(snap)
-        if put is .Err(err) { problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[i].spec.name.clone()), ("error.message", std.text.show(err))])) }
+    let check: Vec<u64> = []
+    for k in 0..b.state_pending.len() {
+        let si = b.state_pending[k]
+        if b.subs[si].state.should_checkpoint() { check.push(si) }
     }
+    for si in check {
+        let snap = b.subs[si].sub.snapshot()
+        let put: Result<(), arteria.subs.StateError> = try b.subs[si].state.checkpoint(snap)
+        if put is .Err(err) {
+            problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err))]))
+        }
+    }
+    let write: u64 = 0
+    for k in 0..b.state_pending.len() {
+        let si = b.state_pending[k]
+        if !(b.subs[si].state.unsynced() is .None && !b.subs[si].state.should_checkpoint()) {
+            b.state_pending[write] = si
+            write += 1
+        }
+    }
+    b.state_pending.truncate(write)
     for p in move problems {
         b.events.push(p)
     }
@@ -511,20 +563,27 @@ pub fn Broker.observe_settle(mut b: Broker, us: u64) {
 }
 
 priv fn settle_rest(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, std.tasks.Tasks } {
+    let active = due_subs(mut b, now_ms)
     // Under group commit subscriptions only see records an fsync made durable.
     let durable = b.cfg.sync == .Group
-    for e in mut b.subs {
-        for i in 0..e.sub.stream_count() {
-            let ti = e.stream_topics[i]
-            let p = e.sub.partition(i)
-            e.sub.set_end(i, if durable { b.topics[ti].synced_next(p) } else { b.topics[ti].next_offset(p) })
+    for ai in 0..active.len() {
+        let si = active[ai]
+        for i in 0..b.subs[si].sub.stream_count() {
+            let ti = b.subs[si].stream_topics[i]
+            let p = b.subs[si].sub.partition(i)
+            let end = if durable { b.topics[ti].synced_next(p) } else { b.topics[ti].next_offset(p) }
+            b.subs[si].sub.set_end(i, end)
         }
     }
-    deliver(mut b, now_ms)
-    report_blocked(mut b)
-    bury(mut b, now_ms)
-    journal(mut b, now_ms)
+    deliver(mut b, now_ms, active.view_of())
+    report_blocked(mut b, active.view_of())
+    bury(mut b, now_ms, active.view_of())
+    journal(mut b, now_ms, active.view_of())
     retain(mut b, now_ms)
+    for si in active {
+        sync_sub_timer(mut b, si)
+    }
+    b.active_subs = active
     std.mem.take(mut b.out)
 }
 

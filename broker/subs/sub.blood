@@ -23,15 +23,90 @@ pub struct Stream {
     priv failures: Map<u64, u16>,
     /// Retry offsets and when they are due (wall-clock ms).
     priv waiting: Map<u64, u64>,
-    /// Retries that are due, oldest first.
-    priv ready: Vec<u64>,
+    /// Retries that are due, oldest first; allocated on first use.
+    priv ready: Option<std.Box<std.VecDeque<u64>>>,
     priv dying: Set<u64>,
     /// In ordered mode, the consumer that owns the partition (`rebalance`).
     priv owner: Option<u64>,
 }
 
 priv fn Stream.new(topic: str, partition: u16) -> Stream {
-    Stream { topic: topic.clone(), partition, floor: 0, cursor: 0, end: 0, done: RangeSet.new(), inflight: [], failures: Map.new(), waiting: Map.new(), ready: [], dying: [], owner: .None }
+    Stream { topic: topic.clone(), partition, floor: 0, cursor: 0, end: 0, done: RangeSet.new(), inflight: [], failures: Map.new(), waiting: Map.new(), ready: .None, dying: [], owner: .None }
+}
+
+// ---- ready queue ----
+
+priv fn Stream.ready_len(s: Stream) -> u64 {
+    if s.ready is .Some(b) { return std.Box.view(b).len() }
+    0
+}
+
+priv fn Stream.ready_has(s: Stream, o: u64) -> bool {
+    if s.ready is .Some(b) {
+        let q = std.Box.view(b)
+        for i in 0..q.len() {
+            if q.get(i) is .Some(v) && v.to_owned() == o { return true }
+        }
+    }
+    false
+}
+
+priv fn Stream.ready_offsets(s: Stream) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if s.ready is .Some(b) {
+        let q = std.Box.view(b)
+        for i in 0..q.len() {
+            if q.get(i) is .Some(v) { out.push(v.to_owned()) }
+        }
+    }
+    out
+}
+
+priv fn Stream.ready_push(mut s: Stream, o: u64) {
+    let cur = std.mem.replace(mut s.ready, .None)
+    match move cur {
+        .Some(b) => {
+            let q = std.Box.view_of_mut(mut b)
+            q[0].push_back(o)
+            s.ready = .Some(b)
+        },
+        .None => {
+            let b = std.Box.new(std.VecDeque.new<u64>())
+            let q = std.Box.view_of_mut(mut b)
+            q[0].push_back(o)
+            s.ready = .Some(b)
+        },
+    }
+}
+
+priv fn Stream.ready_pop(mut s: Stream) -> Option<u64> {
+    let cur = std.mem.replace(mut s.ready, .None)
+    match move cur {
+        .Some(b) => {
+            let q = std.Box.view_of_mut(mut b)
+            let got = q[0].pop_front()
+            s.ready = .Some(b)
+            got
+        },
+        .None => .None,
+    }
+}
+
+priv fn Stream.ready_keep_from(mut s: Stream, start: u64) {
+    let cur = std.mem.replace(mut s.ready, .None)
+    match move cur {
+        .Some(b) => {
+            let left = std.Box.take(mut b)
+            let kept = std.VecDeque.new<u64>()
+            while left.len() > 0 {
+                let .Some(o) = left.pop_front() else { break }
+                if o >= start { kept.push_back(o) }
+            }
+            std.Box.set(mut b, move kept)
+            s.ready = .Some(b)
+        },
+        .None => {},
+    }
 }
 
 /// A delivery `pump` decided on: the broker reads the record and sends `DELIVER`.
@@ -101,6 +176,16 @@ pub struct Sub {
     priv rr: u64,
     priv dead: Vec<Dead>,
     priv changes: Vec<Change>,
+    /// Attached consumer ids in ascending order, kept current by attach/detach.
+    priv sorted_ids: Vec<u64>,
+    /// Ordered ownership must be recomputed before the next pump.
+    priv needs_rebalance: bool = true,
+    /// Earliest lease deadline across `leases`, or `std.u64.MAX` when none; a lower bound
+    /// until the next `tick` recomputes it.
+    priv earliest_lease_ms: u64 = std.u64.MAX,
+    /// Earliest retry due time across `waiting`, or `std.u64.MAX` when none; a lower bound
+    /// until the next due `promote` recomputes it.
+    priv earliest_wait_ms: u64 = std.u64.MAX,
 }
 
 /// A subscription reading `streams` (topic, partition), each starting at offset 0 until
@@ -110,7 +195,7 @@ pub fn Sub.new(name: str, mode: arteria.wire.Mode, policy: Policy, streams: [(st
     for s in streams {
         ss.push(Stream.new(s.0, s.1))
     }
-    Sub { name: name.clone(), mode, policy, streams: ss, consumers: Map.new(), leases: Map.new(), rr: 0, dead: [], changes: [] }
+    Sub { name: name.clone(), mode, policy, streams: ss, consumers: Map.new(), leases: Map.new(), rr: 0, dead: [], changes: [], sorted_ids: [], needs_rebalance: true, earliest_lease_ms: std.u64.MAX, earliest_wait_ms: std.u64.MAX }
 }
 
 /// How many streams (topic partitions) the subscription reads.
@@ -156,7 +241,7 @@ pub fn Sub.in_flight(sub: Sub) -> u64 {
 pub fn Sub.retrying(sub: Sub) -> u64 {
     loop (i: u64 = 0, acc: u64 = 0) {
         if i == sub.streams.len() { break acc }
-        continue(i + 1, acc + sub.streams[i].waiting.len() + sub.streams[i].ready.len())
+        continue(i + 1, acc + sub.streams[i].waiting.len() + sub.streams[i].ready_len())
     }
 }
 
@@ -186,6 +271,16 @@ pub fn Sub.holder(sub: Sub, tag: u64) -> Option<u64> {
     .Some(l.consumer)
 }
 
+/// The earliest lease or retry deadline of the subscription, or `u64.MAX` when idle.
+pub fn Sub.next_deadline_ms(sub: Sub) -> u64 {
+    std.num.min(sub.earliest_lease_ms, sub.earliest_wait_ms)
+}
+
+/// Whether dead letters are waiting for the broker to copy them.
+pub fn Sub.has_dead(sub: Sub) -> bool {
+    !sub.dead.is_empty()
+}
+
 // ---- log shape ----
 
 /// The partition behind `stream` now ends at `end`.
@@ -212,7 +307,7 @@ pub fn Sub.set_start(mut sub: Sub, stream: u64, start: u64) {
         let _ = sub.streams[stream].waiting.remove(o)
         let _ = sub.streams[stream].dying.remove(o)
     }
-    sub.streams[stream].ready = sub.streams[stream].ready.filter { o => o >= start }
+    sub.streams[stream].ready_keep_from(start)
     sub.streams[stream].floor = start
     advance_floor(mut sub.streams[stream])
 }
@@ -242,13 +337,19 @@ pub fn Sub.restore(mut sub: Sub, stream: u64, floor: u64, done: [Span], failed: 
     }
     advance_floor(mut s)
     sub.streams[stream] = s
+    sub.earliest_wait_ms = min_wait_ms(sub)
 }
 
 // ---- consumers ----
 
 /// Adds `consumer` with `credit`.
 pub fn Sub.attach(mut sub: Sub, consumer: u64, credit: u32) {
+    if sub.consumers.lookup(consumer) is .None {
+        sub.sorted_ids.push(consumer)
+        sub.sorted_ids.sort()
+    }
     sub.consumers.insert(consumer, Consumer { credit, held: 0 })
+    if sub.mode == .Ordered { sub.needs_rebalance = true }
 }
 
 /// Changes an attached consumer's credit; `false` when it is not attached.
@@ -261,6 +362,8 @@ pub fn Sub.set_credit(mut sub: Sub, consumer: u64, credit: u32) -> bool {
 /// The consumer left: every delivery it held counts as failed.
 pub fn Sub.detach(mut sub: Sub, consumer: u64, now_ms: u64) {
     let _ = sub.consumers.remove(consumer)
+    sub.sorted_ids.retain { c => c != consumer }
+    if sub.mode == .Ordered { sub.needs_rebalance = true }
     let tags: Vec<u64> = []
     for t in sub.leases.keys_view() {
         if sub.leases.lookup(t) is .Some(l) && l.consumer == consumer { tags.push(t) }
@@ -270,6 +373,7 @@ pub fn Sub.detach(mut sub: Sub, consumer: u64, now_ms: u64) {
         let _ = sub.streams[l.stream].inflight.remove(l.offset)
         record_failure(mut sub, l.stream, l.offset, now_ms, .Later(.None), "consumer disconnected")
     }
+    sub.earliest_lease_ms = if sub.leases.is_empty() { std.u64.MAX } else { min_lease_ms(sub) }
 }
 
 // ---- outcomes ----
@@ -310,6 +414,7 @@ priv fn record_failure(mut sub: Sub, stream: u64, offset: u64, now_ms: u64, then
         let wait = asked ?? sub.policy.delay_ms(failures, offset ^ (stream << 48))
         let due = now_ms + wait
         sub.streams[stream].waiting.insert(offset, due)
+        if due < sub.earliest_wait_ms { sub.earliest_wait_ms = due }
         sub.changes.push(.Failed { stream, offset, attempts: failures, due_ms: due, dead: false })
     }
 }
@@ -318,7 +423,9 @@ priv fn take_lease(mut sub: Sub, tag: u64, consumer: u64) -> Option<Lease> {
     let .Some(l) = sub.leases.lookup(tag) else { return .None }
     if l.consumer != consumer { return .None }
     let _ = sub.leases.remove(tag)
+    if sub.leases.is_empty() { sub.earliest_lease_ms = std.u64.MAX }
     let _ = sub.streams[l.stream].inflight.remove(l.offset)
+    if sub.mode == .Ordered { sub.needs_rebalance = true }
     if sub.consumers.lookup(consumer) is .Some(c) {
         sub.consumers.insert(consumer, Consumer { credit: c.credit, held: c.held - 1 })
     }
@@ -345,12 +452,19 @@ pub fn Sub.extend(mut sub: Sub, tag: u64, consumer: u64, lease_ms: u32, now_ms: 
     let .Some(l) = sub.leases.lookup(tag) else { return false }
     if l.consumer != consumer { return false }
     let ms = if lease_ms == 0 { sub.policy.lease_ms } else { lease_ms }
-    sub.leases.insert(tag, Lease { deadline_ms: now_ms + ms.to_u64(), ..l })
+    let deadline = now_ms + ms.to_u64()
+    sub.leases.insert(tag, Lease { deadline_ms: deadline, ..l })
+    if deadline < sub.earliest_lease_ms { sub.earliest_lease_ms = deadline }
     true
 }
 
 /// Expires leases past their deadline, each a failed delivery.
 pub fn Sub.tick(mut sub: Sub, now_ms: u64) {
+    if sub.leases.is_empty() {
+        sub.earliest_lease_ms = std.u64.MAX
+        return
+    }
+    if now_ms < sub.earliest_lease_ms { return }
     let expired: Vec<u64> = []
     for t in sub.leases.keys_view() {
         if sub.leases.lookup(t) is .Some(l) && l.deadline_ms <= now_ms { expired.push(t) }
@@ -361,6 +475,7 @@ pub fn Sub.tick(mut sub: Sub, now_ms: u64) {
         let _ = take_lease(mut sub, t, l.consumer)
         record_failure(mut sub, l.stream, l.offset, now_ms, .Later(.None), "lease expired")
     }
+    sub.earliest_lease_ms = if sub.leases.is_empty() { std.u64.MAX } else { min_lease_ms(sub) }
 }
 
 /// Dead letters decided since the last call.
@@ -414,12 +529,31 @@ priv fn promote(mut s: Stream, now_ms: u64) {
     due.sort()
     for o in due {
         let _ = s.waiting.remove(o)
-        s.ready.push(o)
+        s.ready_push(o)
     }
 }
 
+priv fn min_lease_ms(sub: Sub) -> u64 {
+    let best: u64 = std.u64.MAX
+    for t in sub.leases.keys_view() {
+        if sub.leases.lookup(t) is .Some(l) && l.deadline_ms < best { best = l.deadline_ms }
+    }
+    best
+}
+
+priv fn min_wait_ms(sub: Sub) -> u64 {
+    let best: u64 = std.u64.MAX
+    for i in 0..sub.streams.len() {
+        let s = sub.streams.get_view(i) ?? continue
+        for o in s.waiting.keys_view() {
+            if s.waiting.lookup(o) is .Some(at) && at < best { best = at }
+        }
+    }
+    best
+}
+
 priv fn is_pending(s: Stream, o: u64) -> bool {
-    s.done.contains(o) || s.inflight.contains(o) || s.waiting.contains(o) || s.dying.contains(o) || s.ready.contains(o)
+    s.done.contains(o) || s.inflight.contains(o) || s.waiting.contains(o) || s.dying.contains(o) || s.ready_has(o)
 }
 
 /// Moves the cursor past offsets that are already somewhere, after a restart.
@@ -431,8 +565,8 @@ priv fn skip_taken(mut s: Stream) {
 
 /// The next offset `stream` can hand out in shared mode, taken out of `ready` or the cursor.
 priv fn next_shared(mut s: Stream) -> Option<u64> {
-    if !s.ready.is_empty() {
-        return .Some(s.ready.remove(0) ?? return .None)
+    if s.ready_len() > 0 {
+        return s.ready_pop()
     }
     skip_taken(mut s)
     if s.cursor >= s.end { return .None }
@@ -452,8 +586,10 @@ priv fn lease(mut sub: Sub, consumer: u64, stream: u64, offset: u64, now_ms: u64
     let tag = next_tag
     next_tag += 1
     let attempt = (sub.streams[stream].failures.lookup(offset) ?? 0) + 1
+    let deadline = now_ms + sub.policy.lease_ms.to_u64()
     let _ = sub.streams[stream].inflight.insert(offset)
-    sub.leases.insert(tag, Lease { stream, offset, consumer, deadline_ms: now_ms + sub.policy.lease_ms.to_u64(), attempt })
+    sub.leases.insert(tag, Lease { stream, offset, consumer, deadline_ms: deadline, attempt })
+    if deadline < sub.earliest_lease_ms { sub.earliest_lease_ms = deadline }
     if sub.consumers.lookup(consumer) is .Some(c) {
         sub.consumers.insert(consumer, Consumer { credit: c.credit, held: c.held + 1 })
     }
@@ -464,27 +600,13 @@ priv fn has_room(sub: Sub, consumer: u64) -> bool {
     if sub.consumers.lookup(consumer) is .Some(c) { c.held < c.credit } else { false }
 }
 
-priv fn sorted_consumers(sub: Sub) -> Vec<u64> {
-    let ids: Vec<u64> = sub.consumers.keys_view().to_vec()
-    ids.sort()
-    ids
-}
-
 /// Whether `s` has a message `next_shared` would hand out, without taking it.
 priv fn has_next(s: Stream) -> bool {
-    if !s.ready.is_empty() { return true }
+    if s.ready_len() > 0 { return true }
     loop (o: u64 = s.cursor) {
         if o >= s.end { break false }
         if !is_pending(s, o) { break true }
         continue(o + 1)
-    }
-}
-
-/// How many streams `consumer` owns.
-priv fn owned_by(sub: Sub, consumer: u64) -> u64 {
-    loop (i: u64 = 0, acc: u64 = 0) {
-        if i == sub.streams.len() { break acc }
-        continue(i + 1, if sub.streams[i].owner == .Some(consumer) { acc + 1 } else { acc })
     }
 }
 
@@ -497,48 +619,66 @@ priv fn owned_by(sub: Sub, consumer: u64) -> u64 {
 /// among unowned ones, each goes to that consumer when it has room, else to the one with the
 /// fewest. So consumers that attach together get the round-robin split.
 priv fn rebalance(mut sub: Sub) {
-    let ids = sorted_consumers(sub)
+    let m = sub.sorted_ids.len()
     let n = sub.streams.len()
     for i in 0..n {
         let gone = if sub.streams[i].owner is .Some(o) { !sub.consumers.contains(o) } else { false }
         if gone { sub.streams[i].owner = .None }
     }
-    if ids.is_empty() { return }
-    let order = ids.clone()
-    order.sort_by { a, b => if owned_by(sub, a) != owned_by(sub, b) { owned_by(sub, b).cmp(owned_by(sub, a)) } else { a.cmp(b) } }
-    let quota: Map<u64, u64> = Map.new()
-    for k in 0..order.len() {
-        quota.insert(order[k], n / ids.len() + (if k < n % ids.len() { 1 } else { 0 }))
+    if m == 0 { return }
+    let ids: Vec<u64> = sub.sorted_ids.clone()
+    let owned: Vec<u64> = [0 for _ in 0..m]
+    for i in 0..n {
+        if sub.streams[i].owner is .Some(o) {
+            let at = loop (k: u64 = 0) {
+                if k == m || ids[k] >= o { break k }
+                continue(k + 1)
+            }
+            if at < m && ids[at] == o { owned[at] += 1 }
+        }
+    }
+    let order: Vec<u64> = [k for k in 0..m]
+    order.sort_by { a, b => if owned[a] != owned[b] { owned[b].cmp(owned[a]) } else { ids[a].cmp(ids[b]) } }
+    let quota: Vec<u64> = [0 for _ in 0..m]
+    for k in 0..m {
+        let at = order[k]
+        quota[at] = n / m + (if k < n % m { 1 } else { 0 })
     }
     // Release what is over quota: partitions a fresh round-robin would give elsewhere first,
     // the highest index first, skipping any with a message in flight.
-    for c in ids {
-        let excess = owned_by(sub, c) - std.num.min(owned_by(sub, c), quota.lookup(c) ?? 0)
+    for ci in 0..m {
+        let c = ids[ci]
+        let excess = owned[ci] - std.num.min(owned[ci], quota[ci])
         let left = excess
         for pass in 0..2 {
             for j in 0..n {
                 if left == 0 { break }
                 let i = n - 1 - j
-                let natural = ids[i % ids.len()] == c
+                let natural = ids[i % m] == c
                 if sub.streams[i].owner != .Some(c) || !sub.streams[i].inflight.is_empty() || (pass == 0 && natural) { continue }
                 sub.streams[i].owner = .None
+                owned[ci] -= 1
                 left -= 1
             }
         }
     }
     for i in 0..n {
         if sub.streams[i].owner.is_some() { continue }
-        let natural = ids[i % ids.len()]
-        let pick: Option<u64> = if owned_by(sub, natural) < (quota.lookup(natural) ?? 0) { .Some(natural) } else {
+        let natural = i % m
+        let pick: Option<u64> = if owned[natural] < quota[natural] {
+            .Some(natural)
+        } else {
             loop (k: u64 = 0, best: Option<u64> = .None) {
-                if k == ids.len() { break best }
-                let c = ids[k]
-                let room = owned_by(sub, c) < (quota.lookup(c) ?? 0)
-                let better = if best is .Some(b) { owned_by(sub, c) < owned_by(sub, b) } else { true }
-                continue(k + 1, if room && better { .Some(c) } else { best })
+                if k == m { break best }
+                let room = owned[k] < quota[k]
+                let better = if best is .Some(b) { owned[k] < owned[b] } else { true }
+                continue(k + 1, if room && better { .Some(k) } else { best })
             }
         }
-        sub.streams[i].owner = pick
+        if pick is .Some(pi) {
+            sub.streams[i].owner = .Some(ids[pi])
+            owned[pi] += 1
+        }
     }
 }
 
@@ -582,11 +722,11 @@ pub fn Sub.pump(mut sub: Sub, now_ms: u64, mut next_tag: u64) -> Vec<Assign> {
 /// their credit waits for the outbox to drain.
 pub fn Sub.pump_blocked(mut sub: Sub, now_ms: u64, mut next_tag: u64, blocked: [u64]) -> Vec<Assign> {
     let out: Vec<Assign> = []
-    let ids = sorted_consumers(sub)
-    if ids.is_empty() || sub.streams.is_empty() { return out }
+    let m = sub.sorted_ids.len()
+    if m == 0 || sub.streams.is_empty() { return out }
     let room: u64 = loop (i: u64 = 0, acc: u64 = 0) {
-        if i == ids.len() { break acc }
-        let c = ids[i]
+        if i == m { break acc }
+        let c = sub.sorted_ids[i]
         let free = if blocked_by(blocked, c) {
             0
         } else if sub.consumers.lookup(c) is .Some(info) {
@@ -600,19 +740,25 @@ pub fn Sub.pump_blocked(mut sub: Sub, now_ms: u64, mut next_tag: u64, blocked: [
         loop (i: u64 = 0, acc: u64 = 0) {
             if i == sub.streams.len() { break acc }
             let st = sub.streams.get_view(i) ?? break acc
-            let waiting = st.ready.len() + (if st.end > st.cursor { st.end - st.cursor } else { 0 })
+            let waiting = st.ready_len() + (if st.end > st.cursor { st.end - st.cursor } else { 0 })
             continue(i + 1, acc + waiting)
         }
     } else {
         sub.streams.len()
     }
     out.reserve(std.num.min(room, available))
-    for s in mut sub.streams {
-        promote(mut s, now_ms)
+    if now_ms >= sub.earliest_wait_ms {
+        for s in mut sub.streams {
+            promote(mut s, now_ms)
+        }
+        sub.earliest_wait_ms = min_wait_ms(sub)
     }
     match sub.mode {
         .Ordered => {
-            rebalance(mut sub)
+            if sub.needs_rebalance {
+                rebalance(mut sub)
+                sub.needs_rebalance = false
+            }
             for i in 0..sub.streams.len() {
                 let .Some(owner) = sub.streams[i].owner else { continue }
                 if blocked_by(blocked, owner) { continue }
@@ -624,23 +770,54 @@ pub fn Sub.pump_blocked(mut sub: Sub, now_ms: u64, mut next_tag: u64, blocked: [
         },
         .Shared => {
             let n = sub.streams.len()
-            // One message per consumer per round, so the work spreads evenly.
-            loop {
-                let gave = false
-                for ci in 0..ids.len() {
-                    let c = ids[(ci + sub.rr) % ids.len()]
-                    if blocked_by(blocked, c) || !has_room(sub, c) { continue }
-                    for k in 0..n {
-                        let si = (k + sub.rr) % n
-                        if next_shared(mut sub.streams[si]) is .Some(o) {
-                            out.push(lease(mut sub, c, si, o, now_ms, mut next_tag))
-                            gave = true
-                            break
+            if n <= 64 {
+                let active = if n == 64 { std.u64.MAX } else { (1u64 << n) - 1 }
+                // One message per consumer per round, so the work spreads evenly.
+                loop {
+                    let gave = false
+                    for ci in 0..m {
+                        let c = sub.sorted_ids[(ci + sub.rr) % m]
+                        if blocked_by(blocked, c) || !has_room(sub, c) { continue }
+                        let bits = active
+                        while bits != 0 {
+                            let pos = bits.trailing_zeros()
+                            let si = (pos + sub.rr) % n
+                            if next_shared(mut sub.streams[si]) is .Some(o) {
+                                out.push(lease(mut sub, c, si, o, now_ms, mut next_tag))
+                                gave = true
+                                break
+                            }
+                            active &= ~(1u64 << pos)
+                            bits = active
                         }
                     }
+                    if !gave { break }
+                    continue
                 }
-                if !gave { break }
-                continue
+            } else {
+                let active: Vec<u64> = Vec.with_capacity(n)
+                for k in 0..n {
+                    active.push((k + sub.rr) % n)
+                }
+                loop {
+                    let gave = false
+                    for ci in 0..m {
+                        let c = sub.sorted_ids[(ci + sub.rr) % m]
+                        if blocked_by(blocked, c) || !has_room(sub, c) { continue }
+                        let at: u64 = 0
+                        while at < active.len() {
+                            let si = active[at]
+                            if next_shared(mut sub.streams[si]) is .Some(o) {
+                                out.push(lease(mut sub, c, si, o, now_ms, mut next_tag))
+                                gave = true
+                                break
+                            }
+                            let _ = active.try_remove(at)
+                        }
+                    }
+                    if !gave { break }
+                    continue
+                }
             }
             sub.rr += 1
         },
@@ -688,7 +865,7 @@ priv fn audit(sub: Sub) -> str {
         if s.floor > s.cursor || s.cursor > s.end { return "stream $i: floor ${s.floor}, cursor ${s.cursor}, end ${s.end} out of order" }
         if s.done.contains(s.floor) { return "stream $i: the floor is done" }
         let places: Map<u64, u64> = Map.new()
-        let sets: Vec<Vec<u64>> = [range_offsets(s.done), s.inflight.items_view().to_vec(), s.waiting.keys_view().to_vec(), s.ready.clone(), s.dying.items_view().to_vec()]
+        let sets: Vec<Vec<u64>> = [range_offsets(s.done), s.inflight.items_view().to_vec(), s.waiting.keys_view().to_vec(), s.ready_offsets(), s.dying.items_view().to_vec()]
         for set in sets {
             for o in set {
                 if o < s.floor || o >= s.end { return "stream $i: offset $o outside ${s.floor}..${s.end}" }
@@ -733,5 +910,7 @@ priv fn audit(sub: Sub) -> str {
         }
         if held != info.held { return "consumer $c: holds $held, counted ${info.held}" }
     }
+    if !sub.leases.is_empty() && sub.earliest_lease_ms > min_lease_ms(sub) { return "earliest lease deadline is past the real one" }
+    if sub.earliest_wait_ms > min_wait_ms(sub) { return "earliest retry deadline is past the real one" }
     ""
 }

@@ -69,7 +69,17 @@ pub fn Broker.declares(b: Broker) -> Vec<arteria.wire.Body> {
 
 /// Pauses or resumes deliveries to connection `conn` (its session outbox is full).
 pub fn Broker.set_conn_paused(mut b: Broker, conn: u64, paused: bool) {
-    if paused { let _ = b.paused_conns.insert(conn) } else { let _ = b.paused_conns.remove(conn) }
+    if paused {
+        let _ = b.paused_conns.insert(conn)
+    } else {
+        let _ = b.paused_conns.remove(conn)
+        for si in 0..b.subs.len() {
+            let hit = for c in b.subs[si].sub.consumer_ids_view() {
+                if consumer_conn(c) == conn { break true }
+            } else { false }
+            if hit { mark_sub_dirty(mut b, si) }
+        }
+    }
 }
 
 /// Records the latest free bytes on the data directory's file system.

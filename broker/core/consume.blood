@@ -12,6 +12,7 @@ priv fn on_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str,
     if !tok.can_consume(name) { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not consume $name") }
     let .Some(i) = b.sub_index.lookup(name) else { return deny(mut b, conn, corr, .UnknownSubscription, "no subscription $name") }
     if !b.subs[i].sub.set_credit(conn, credit) { b.subs[i].sub.attach(conn, credit) }
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
@@ -19,12 +20,14 @@ priv fn on_set_credit(mut b: Broker, conn: u64, corr: u32, name: str, asked: u32
     let credit = capped(b, asked)
     let .Some(i) = b.sub_index.lookup(name) else { return deny(mut b, conn, corr, .UnknownSubscription, "no subscription $name") }
     if !b.subs[i].sub.set_credit(conn, credit) { return deny(mut b, conn, corr, .UnknownSubscription, "not subscribed to $name") }
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
 priv fn on_unsubscribe(mut b: Broker, conn: u64, corr: u32, name: str, now_ms: u64) {
     let .Some(i) = b.sub_index.lookup(name) else { return deny(mut b, conn, corr, .UnknownSubscription, "no subscription $name") }
     b.subs[i].sub.detach(conn, now_ms)
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
@@ -44,22 +47,31 @@ priv fn holder_on(b: Broker, conn: u64, tag: u64) -> Option<(u64, u64)> {
 priv fn on_ack(mut b: Broker, conn: u64, corr: u32, tags: [u64]) {
     let unknown: u64 = 0
     for t in tags {
-        let done = if holder_on(b, conn, t) is .Some((i, c)) { b.subs[i].sub.ack(t, c) } else { false }
-        if !done { unknown += 1 }
+        let .Some((i, c)) = holder_on(b, conn, t) else {
+            unknown += 1
+            continue
+        }
+        if b.subs[i].sub.ack(t, c) {
+            mark_sub_dirty(mut b, i)
+        } else {
+            unknown += 1
+        }
     }
     if unknown > 0 { return deny(mut b, conn, corr, .UnknownTag, "$unknown tags are not in flight on this connection") }
     accept(mut b, conn, corr)
 }
 
 priv fn on_nack(mut b: Broker, conn: u64, corr: u32, tag: u64, action: arteria.wire.Action, delay_ms: u32, reason: str, now_ms: u64) {
-    let done = if holder_on(b, conn, tag) is .Some((i, c)) { b.subs[i].sub.nack(tag, c, action, delay_ms, reason, now_ms) } else { false }
-    if !done { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
+    let .Some((i, c)) = holder_on(b, conn, tag) else { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
+    if !b.subs[i].sub.nack(tag, c, action, delay_ms, reason, now_ms) { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
 priv fn on_extend(mut b: Broker, conn: u64, corr: u32, tag: u64, lease_ms: u32, now_ms: u64) {
-    let done = if holder_on(b, conn, tag) is .Some((i, c)) { b.subs[i].sub.extend(tag, c, lease_ms, now_ms) } else { false }
-    if !done { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
+    let .Some((i, c)) = holder_on(b, conn, tag) else { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
+    if !b.subs[i].sub.extend(tag, c, lease_ms, now_ms) { return deny(mut b, conn, corr, .UnknownTag, "tag $tag is not in flight on this connection") }
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
@@ -67,10 +79,7 @@ priv fn on_extend(mut b: Broker, conn: u64, corr: u32, tag: u64, lease_ms: u32, 
 
 /// The subscription peer consumer `id` is attached to.
 priv fn sub_of_consumer(b: Broker, id: u64) -> Option<u64> {
-    for i in 0..b.subs.len() {
-        if b.subs[i].sub.has_consumer(id) { return .Some(i) }
-    }
-    .None
+    b.peer_consumer_sub.lookup(id)
 }
 
 /// A peer link's id must fit in the bits `peer_consumer` gives it.
@@ -93,7 +102,9 @@ priv fn on_peer_subscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: 
     let id = peer_consumer(conn, cid)
     if sub_of_consumer(b, id) is .Some(other) && other != i { return deny(mut b, conn, corr, .Invalid, "consumer $cid belongs to ${b.subs[other].spec.name}") }
     if !b.subs[i].sub.set_credit(id, credit) { b.subs[i].sub.attach(id, credit) }
+    b.peer_consumer_sub.insert(id, i)
     let _ = b.blocked.remove(id)
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
@@ -104,6 +115,7 @@ priv fn on_peer_credit(mut b: Broker, conn: u64, corr: u32, tok: Token, cid: u32
     let .Some(i) = sub_of_consumer(b, id) else { return deny(mut b, conn, corr, .UnknownSubscription, "no consumer $cid on this link") }
     let _ = b.subs[i].sub.set_credit(id, credit)
     let _ = b.blocked.remove(id)
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
@@ -112,7 +124,9 @@ priv fn on_peer_unsubscribe(mut b: Broker, conn: u64, corr: u32, tok: Token, cid
     let id = peer_consumer(conn, cid)
     let .Some(i) = sub_of_consumer(b, id) else { return deny(mut b, conn, corr, .UnknownSubscription, "no consumer $cid on this link") }
     b.subs[i].sub.detach(id, now_ms)
+    let _ = b.peer_consumer_sub.remove(id)
     let _ = b.blocked.remove(id)
+    mark_sub_dirty(mut b, i)
     accept(mut b, conn, corr)
 }
 
@@ -141,13 +155,17 @@ pub fn Broker.handle(mut b: Broker, conn: u64, token: u64, f: arteria.wire.Frame
 /// Connection `conn` closed: what it held, and what every peer consumer on it held, goes back
 /// as failed deliveries.
 pub fn Broker.disconnect(mut b: Broker, conn: u64, now_ms: u64) {
-    for e in mut b.subs {
-        for c in e.sub.consumer_ids() {
+    for si in 0..b.subs.len() {
+        let changed = false
+        for c in b.subs[si].sub.consumer_ids() {
             if consumer_conn(c) == conn {
-                e.sub.detach(c, now_ms)
+                b.subs[si].sub.detach(c, now_ms)
+                let _ = b.peer_consumer_sub.remove(c)
                 let _ = b.blocked.remove(c)
+                changed = true
             }
         }
+        if changed { mark_sub_dirty(mut b, si) }
     }
     let _ = b.clients.remove(conn)
     let _ = b.paused_conns.remove(conn)
@@ -205,10 +223,18 @@ pub fn Broker.push_log(mut b: Broker, now_ms: u64, e: LogEvent, line: str) {
             b.log_bytes += log_entry_bytes(kept)
         }
     }
-    while b.logs.len() > 1 && b.log_bytes > LOG_HISTORY_BYTES {
-        let dropped = b.logs[0].clone()
-        b.logs = b.logs.slice(1, b.logs.len())
-        b.log_bytes -= std.num.min(b.log_bytes, log_entry_bytes(dropped))
+    if b.logs.len() > 1 && b.log_bytes > LOG_HISTORY_BYTES {
+        let drop: u64 = 0
+        let bytes = b.log_bytes
+        while drop + 1 < b.logs.len() && bytes > LOG_HISTORY_BYTES {
+            let old = b.logs.get_view(drop) ?? break
+            bytes -= std.num.min(bytes, log_entry_bytes(old))
+            drop += 1
+        }
+        if drop > 0 {
+            b.logs = b.logs.slice(drop, b.logs.len())
+            b.log_bytes = bytes
+        }
     }
 }
 

@@ -15,6 +15,9 @@ priv const FLUSHER: u64 = 9223372036854775806
 /// How long one `wait` may block, so timers run at least this often.
 priv const TICK_NS: u64 = 50_000_000
 
+/// How often the periodic sweeps run, in milliseconds.
+priv const TICK_MS: u64 = 50
+
 /// Bytes read from a socket per readiness event.
 priv const READ_CHUNK: u64 = 262_144
 
@@ -24,7 +27,11 @@ pub struct Server {
     priv log: LogSettings,
     priv log_sink: Option<LogExportSink>,
     priv broker: Broker,
-    priv conns: Map<i32, Session>,
+    /// Sessions by slot; `conn_slots` maps descriptor to slot, `free_conn_slots` reuses holes.
+    priv conns: Vec<Option<Session>>,
+    priv conn_slots: Map<i32, u64>,
+    priv free_conn_slots: Vec<u64>,
+    priv conn_count: u64,
     /// Session id to descriptor.
     priv fds: Map<u64, i32>,
     priv next_id: u64,
@@ -43,6 +50,8 @@ pub struct Server {
     priv clock: SteadyClock,
     /// When the disk-free probe last ran, in clock milliseconds (`0`: run on the next settle).
     priv last_disk_check_ms: u64,
+    /// When the periodic sweeps last ran, in clock milliseconds; `u64.MAX` before the first.
+    priv last_tick_ms: u64,
 }
 
 priv struct AdminConn {
@@ -51,6 +60,37 @@ priv struct AdminConn {
     answered: bool,
     /// When it was accepted, in clock nanoseconds.
     opened_ns: u64,
+}
+
+priv fn session_slot(srv: Server, fd: i32) -> Option<u64> {
+    srv.conn_slots.lookup(fd)
+}
+
+priv fn session_take(mut srv: Server, slot: u64) -> Option<Session> {
+    std.mem.replace(mut srv.conns[slot], .None)
+}
+
+priv fn session_put(mut srv: Server, slot: u64, move s: Session) {
+    let _ = std.mem.replace(mut srv.conns[slot], .Some(s))
+}
+
+priv fn session_add(mut srv: Server, fd: i32, move s: Session) {
+    let slot = if srv.free_conn_slots.is_empty() {
+        let at = srv.conns.len()
+        srv.conns.push(.None)
+        at
+    } else {
+        srv.free_conn_slots.try_pop() ?? 0
+    }
+    srv.conn_slots.insert(fd, slot)
+    let _ = std.mem.replace(mut srv.conns[slot], .Some(s))
+    srv.conn_count += 1
+}
+
+priv fn session_release(mut srv: Server, fd: i32, slot: u64) {
+    let _ = srv.conn_slots.remove(fd)
+    srv.free_conn_slots.push(slot)
+    srv.conn_count -= 1
 }
 
 /// Admin connections open at once; more are closed at accept.
@@ -191,13 +231,13 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) nee
         let _ = std.os.into_raw(move l)
         let .Some(client) = next else { break }
         let fd = std.os.into_raw(move client)
-        if srv.conns.len() >= srv.cfg.max_connections {
+        if srv.conn_count >= srv.cfg.max_connections {
             close_fd(fd)
         } else if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
             let id = srv.next_id
             srv.next_id += 1
             srv.fds.insert(id, fd)
-            srv.conns.insert(fd, Session.new(id, std.sys.Clock.now()))
+            session_add(mut srv, fd, Session.new(id, std.sys.Clock.now()))
             srv.broker.client_opened(id, srv.clock.now_ms())
         } else {
             close_fd(fd)
@@ -253,8 +293,10 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
 }
 
 priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
-    let .Some(s) = srv.conns.remove(fd) else { return }
+    let .Some(slot) = session_slot(srv, fd) else { return }
+    let .Some(s) = session_take(mut srv, slot) else { return }
     if ev.error {
+        session_release(mut srv, fd, slot)
         hang_up(mut srv, mut poll, fd, s.id)
         return
     }
@@ -265,6 +307,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
             .Moved(_) => take_requests(mut srv, mut s),
             .Blocked => {},
             _ => {
+                session_release(mut srv, fd, slot)
                 hang_up(mut srv, mut poll, fd, s.id)
                 return
             },
@@ -272,8 +315,9 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
     }
     if flush(mut poll, fd, mut s) {
         note_outbox(mut srv, mut s)
-        srv.conns.insert(fd, move s)
+        session_put(mut srv, slot, move s)
     } else {
+        session_release(mut srv, fd, slot)
         hang_up(mut srv, mut poll, fd, s.id)
     }
 }
@@ -325,7 +369,7 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
             .Some(.Ok(req)) => {
                 if srv.clustered { srv.broker.set_cluster(srv.router.info(srv.clock.now_ms())) }
                 if srv.log_sink is .Some(h) { srv.broker.set_log_export_metrics(h.metrics()) }
-                c.outbox = srv.broker.http(req, srv.conns.len(), srv.clock.now_ms()).render()
+                c.outbox = srv.broker.http(req, srv.conn_count, srv.clock.now_ms()).render()
                 c.answered = true
             },
             .Some(.Err(why)) => {
@@ -353,21 +397,30 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
 
 /// Queues frames for their sessions; in a cluster, the local broker's frames for `SELF_CONN`
 /// go to the router.
-priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock, std.sys.Fs } {
+priv fn to_sessions(mut srv: Server, mut poll: std.sys.Poller, move outs: Vec<Out>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     for o in move outs {
         if srv.clustered && o.conn == arteria.cluster.SELF_CONN {
             if move o.frame is .Some(f) { srv.router.on_link(mut srv.broker, srv.router.me, move f, srv.clock.now_ms()) }
             continue
         }
         let .Some(fd) = srv.fds.lookup(o.conn) else { continue }
-        let .Some(s) = srv.conns.remove(fd) else { continue }
+        let .Some(slot) = session_slot(srv, fd) else { continue }
+        let .Some(s) = session_take(mut srv, slot) else { continue }
         s.unconfirmed -= std.num.min(s.unconfirmed, o.released)
         // Confirms that come later (from other nodes) let a session that stopped at
         // `max_inflight` go on with the frames still in its inbox.
         if o.released > 0 && !s.inbox.is_empty() && s.phase == .Ready && !s.outbox_paused() && !links_paused(srv) && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() { srv.backlog = true }
         if o.frame is .Some(f) { s.send(f) }
         note_outbox(mut srv, mut s)
-        srv.conns.insert(fd, move s)
+        srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
+        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
+        if open {
+            note_outbox(mut srv, mut s)
+            session_put(mut srv, slot, move s)
+        } else {
+            session_release(mut srv, fd, slot)
+            hang_up(mut srv, mut poll, fd, s.id)
+        }
     }
 }
 
@@ -380,7 +433,6 @@ priv fn log_events(mut srv: Server, move events: Vec<LogEvent>) needs { std.sys.
         if srv.log_sink is .Some(h) { h.record(at, e) }
         srv.broker.push_log(at, e, line)
     }
-    if srv.log_sink is .Some(h) { srv.broker.set_log_export_metrics(h.metrics()) }
 }
 
 /// Hands the router's frames on: this node's to the broker, the others' to their links.
@@ -396,7 +448,7 @@ priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { s
         close_link(mut srv, mut poll, node, "peer did not answer in time")
     }
     let outs = srv.router.take_out()
-    to_sessions(mut srv, outs)
+    to_sessions(mut srv, mut poll, outs)
     for n in 0..srv.links.len() {
         if !srv.links[n].outbox.is_empty() && !flush_link(mut srv, mut poll, n) { close_link(mut srv, mut poll, n, "write failed") }
     }
@@ -407,13 +459,14 @@ priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { s
 /// runs too, and the batch settles again while the router has frames for this node's broker.
 priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
     let at = srv.clock.now_ms()
+    let periodic = srv.last_tick_ms == std.u64.MAX || at - std.num.min(at, srv.last_tick_ms) >= TICK_MS
     if srv.cfg.disk_free_limit > 0 && (srv.last_disk_check_ms == 0 || at - std.num.min(at, srv.last_disk_check_ms) >= 1000) {
         srv.last_disk_check_ms = at
         if probe_disk_free(srv.cfg.data_dir) is .Some(free) { srv.broker.set_disk_free(free) }
     }
     if srv.clustered {
         tick_links(mut srv, mut poll)
-        srv.router.tick(mut srv.broker, srv.clock.now_ms())
+        if periodic { srv.router.tick(mut srv.broker, srv.clock.now_ms()) }
         let _ = route_links(mut srv, mut poll)
     }
     for _ in 0..4 {
@@ -424,32 +477,39 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
         if job is .Some(j) { hand_off(mut srv, flusher, j) }
         let events = srv.broker.take_events()
         log_events(mut srv, events)
-        to_sessions(mut srv, outs)
+        to_sessions(mut srv, mut poll, outs)
         if !srv.clustered { break }
         let more = route_links(mut srv, mut poll)
         let routed = srv.router.take_events()
         log_events(mut srv, routed)
         if !more { break }
     }
-    let now = std.sys.Clock.now()
-    let fds: Vec<i32> = srv.conns.keys_view().to_vec()
-    for fd in fds {
-        let .Some(s) = srv.conns.remove(fd) else { continue }
-        s.tick(srv.cfg, now)
-        srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
-        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
-        if open {
-            note_outbox(mut srv, mut s)
-            srv.conns.insert(fd, move s)
-        } else {
-            hang_up(mut srv, mut poll, fd, s.id)
+    if periodic {
+        srv.last_tick_ms = at
+        let now = std.sys.Clock.now()
+        let fds: Vec<i32> = srv.conn_slots.keys_view().to_vec()
+        for fd in fds {
+            let .Some(slot) = session_slot(srv, fd) else { continue }
+            let .Some(s) = session_take(mut srv, slot) else { continue }
+            s.tick(srv.cfg, now)
+            srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
+            let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
+            if open {
+                note_outbox(mut srv, mut s)
+                session_put(mut srv, slot, move s)
+            } else {
+                session_release(mut srv, fd, slot)
+                hang_up(mut srv, mut poll, fd, s.id)
+            }
         }
-    }
-    for fd in srv.admin.keys_view().to_vec() {
-        let late = if srv.admin.get_view(fd) is .Some(c) { now - std.num.min(now, c.opened_ns) >= ADMIN_TIMEOUT_NS } else { false }
-        if late {
-            let _ = srv.admin.remove(fd)
-            close_admin(mut poll, fd)
+        if !srv.admin.is_empty() {
+            for fd in srv.admin.keys_view().to_vec() {
+                let late = if srv.admin.get_view(fd) is .Some(c) { now - std.num.min(now, c.opened_ns) >= ADMIN_TIMEOUT_NS } else { false }
+                if late {
+                    let _ = srv.admin.remove(fd)
+                    close_admin(mut poll, fd)
+                }
+            }
         }
     }
 }
@@ -476,9 +536,18 @@ priv fn flush_link(mut srv: Server, mut poll: std.sys.Poller, node: u64) -> bool
     let was = srv.links[node].outbox_paused()
     srv.links[node].check_outbox(srv.cfg)
     if was && !srv.links[node].outbox_paused() { srv.backlog = true }
-    let interest = if srv.links[node].outbox.is_empty() {
-        if srv.links[node].phase == .Connecting { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let mode: u8 = if srv.links[node].outbox.is_empty() {
+        if srv.links[node].phase == .Connecting { 2 } else { 0 }
     } else if srv.links[node].outbox_paused() {
+        2
+    } else {
+        1
+    }
+    if mode == srv.links[node].interest { return true }
+    srv.links[node].interest = mode
+    let interest = if mode == 0 {
+        std.sys.Interest.of(.Readable)
+    } else if mode == 2 {
         std.sys.Interest.of(.Writable)
     } else {
         std.sys.Interest.of(.Readable).with(.Writable)
@@ -576,17 +645,25 @@ priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: 
 }
 
 /// Sessions that stopped at `max_inflight` with frames left go on now that confirms are out.
-priv fn drain_backlog(mut srv: Server) needs { std.sys.Fs, std.sys.Clock } {
+priv fn drain_backlog(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
     if !srv.backlog { return }
     if links_paused(srv) { return }
     srv.backlog = false
-    let fds: Vec<i32> = srv.conns.keys_view().to_vec()
+    let fds: Vec<i32> = srv.conn_slots.keys_view().to_vec()
     for fd in fds {
-        let .Some(s) = srv.conns.remove(fd) else { continue }
+        let .Some(slot) = session_slot(srv, fd) else { continue }
+        let .Some(s) = session_take(mut srv, slot) else { continue }
         if s.phase == .Ready && !s.inbox.is_empty() && !s.outbox_paused() && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
             take_requests(mut srv, mut s)
         }
-        srv.conns.insert(fd, move s)
+        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
+        if open {
+            note_outbox(mut srv, mut s)
+            session_put(mut srv, slot, move s)
+        } else {
+            session_release(mut srv, fd, slot)
+            hang_up(mut srv, mut poll, fd, s.id)
+        }
     }
 }
 
@@ -602,7 +679,7 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
     loop {
         if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break .None }
         let timeout = if srv.backlog && !links_paused(srv) { 0 } else { TICK_NS }
-        drain_backlog(mut srv)
+        drain_backlog(mut srv, mut poll)
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout))?
             for ev in ready {
@@ -636,8 +713,13 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
 /// Whether a flush runs, or a session still waits for confirms or has bytes to write.
 priv fn busy(srv: Server) -> bool {
     if srv.broker.flushing() { return true }
-    for fd in srv.conns.keys_view() {
-        if srv.conns.get_view(fd) is .Some(s) && (s.unconfirmed > 0 || !s.outbox.is_empty()) { return true }
+    for fd in srv.conn_slots.keys_view() {
+        let .Some(slot) = srv.conn_slots.lookup(fd) else { continue }
+        let .Some(entry) = srv.conns.get_view(slot) else { continue }
+        match entry {
+            .Some(s) => if s.unconfirmed > 0 || !s.outbox.is_empty() { return true },
+            .None => {},
+        }
     }
     false
 }
@@ -651,7 +733,7 @@ priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32,
     let until = std.sys.Clock.now() + SHUTDOWN_NS
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
-        drain_backlog(mut srv)
+        drain_backlog(mut srv, mut poll)
         take_flushes(mut srv, flusher)
         settle(mut srv, mut poll, flusher)
         if !busy(srv) || std.sys.Clock.now() >= until { break }
@@ -664,7 +746,7 @@ priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32,
                 on_admin(mut srv, mut poll, fd, ev)
             } else if srv.link_fds.lookup(fd) is .Some(node) {
                 on_link_event(mut srv, mut poll, node, ev)
-            } else if srv.conns.contains(fd) {
+            } else if srv.conn_slots.contains(fd) {
                 on_client(mut srv, mut poll, fd, ev)
             }
         }
@@ -684,36 +766,42 @@ priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
             srv.links[n].reset(std.sys.Clock.now())
         }
     }
-    let fds: Vec<i32> = srv.conns.keys_view().to_vec()
+    let fds: Vec<i32> = srv.conn_slots.keys_view().to_vec()
     for fd in fds {
-        let .Some(s) = srv.conns.remove(fd) else { continue }
+        let .Some(slot) = session_slot(srv, fd) else { continue }
+        let .Some(s) = session_take(mut srv, slot) else { continue }
         s.send(arteria.wire.Frame { corr: 0, body: .Close { code: arteria.wire.Code.ShuttingDown.to_u16(), text: "broker stopping" } })
         if flush(mut poll, fd, mut s) && !s.outbox.is_empty() {
-            srv.conns.insert(fd, move s)
+            session_put(mut srv, slot, move s)
         } else {
+            session_release(mut srv, fd, slot)
             hang_up(mut srv, mut poll, fd, s.id)
         }
     }
     let until = std.sys.Clock.now() + CLOSE_FLUSH_NS
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
     loop {
-        if srv.conns.is_empty() || std.sys.Clock.now() >= until { break }
+        if srv.conn_count == 0 || std.sys.Clock.now() >= until { break }
         let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(STOP_POLL_NS))
         if waited.is_err() { break }
         for ev in ready {
             if ev.token.raw == FLUSHER { continue }
             let fd = (ev.token.raw - 1).to_i32()
-            let .Some(s) = srv.conns.remove(fd) else { continue }
+            let .Some(slot) = session_slot(srv, fd) else { continue }
+            let .Some(s) = session_take(mut srv, slot) else { continue }
             if !ev.error && flush(mut poll, fd, mut s) && !s.outbox.is_empty() {
-                srv.conns.insert(fd, move s)
+                session_put(mut srv, slot, move s)
             } else {
+                session_release(mut srv, fd, slot)
                 hang_up(mut srv, mut poll, fd, s.id)
             }
         }
         continue
     }
-    for fd in srv.conns.keys_view().to_vec() {
-        let .Some(s) = srv.conns.remove(fd) else { continue }
+    for fd in srv.conn_slots.keys_view().to_vec() {
+        let .Some(slot) = session_slot(srv, fd) else { continue }
+        let .Some(s) = session_take(mut srv, slot) else { continue }
+        session_release(mut srv, fd, slot)
         hang_up(mut srv, mut poll, fd, s.id)
     }
 }
@@ -739,7 +827,10 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move 
         log: log.clone(),
         log_sink: export_sink,
         broker,
-        conns: Map.new(),
+        conns: [],
+        conn_slots: Map.new(),
+        free_conn_slots: [],
+        conn_count: 0,
         fds: Map.new(),
         next_id: 1,
         backlog: false,
@@ -750,6 +841,7 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move 
         link_fds: Map.new(),
         clock,
         last_disk_check_ms: 0,
+        last_tick_ms: std.u64.MAX,
     }
     let listening = LogEvent.info(EVENT_SERVE_LISTENING, "listening", [("arteria.addr", "${cfg.addr}:${cfg.port}"), ("arteria.admin.addr", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("arteria.data_dir", cfg.data_dir.clone())])
     log_events(mut srv, [listening])

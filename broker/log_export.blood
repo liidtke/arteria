@@ -144,15 +144,13 @@ pub struct LogExportRecord {
     pub event: LogEvent,
 }
 
-/// Exporter counters; guarded by a mutex shared by the broker and worker.
-@derive(Eq, Show)
+/// Exporter counters, shared by the broker and worker without locking.
 pub struct LogExportStats {
-    pub sent: u64 = 0,
-    pub failed: u64 = 0,
-    pub dropped: u64 = 0,
-    pub queued: u64 = 0,
-    pub last_success_seconds: u64 = 0,
-    pub last_error: str = "",
+    pub sent: std.sync.Atomic<u64>,
+    pub failed: std.sync.Atomic<u64>,
+    pub dropped: std.sync.Atomic<u64>,
+    pub queued: std.sync.Atomic<u64>,
+    pub last_success_seconds: std.sync.Atomic<u64>,
 }
 
 /// Copyable exporter gauges/counters for `/metrics`.
@@ -169,20 +167,30 @@ pub struct LogExportMetrics {
 /// Bounded export queue owned by the broker side of `serve`; the worker borrows it.
 pub struct LogExportQueue {
     priv ch: std.sync.Channel<LogExportRecord>,
-    priv stats: std.sync.Shared<std.sync.Mutex<LogExportStats>>,
+    priv stats: std.sync.Shared<LogExportStats>,
+    /// Last export error; only the worker touches it.
+    priv last_error: std.sync.Shared<std.sync.Mutex<str>>,
 }
 
 /// Queue producer handle kept by the server; shares the channel and stats with the queue.
 pub struct LogExportSink {
     priv sink: std.sync.Sink<LogExportRecord>,
-    priv stats: std.sync.Shared<std.sync.Mutex<LogExportStats>>,
+    priv stats: std.sync.Shared<LogExportStats>,
 }
 
 pub fn LogExportQueue.new(capacity: u64) -> LogExportQueue {
     let cap = if capacity == 0 { 1 } else { capacity }
+    let stats = LogExportStats {
+        sent: std.sync.Atomic.new<u64>(0),
+        failed: std.sync.Atomic.new<u64>(0),
+        dropped: std.sync.Atomic.new<u64>(0),
+        queued: std.sync.Atomic.new<u64>(0),
+        last_success_seconds: std.sync.Atomic.new<u64>(0),
+    }
     LogExportQueue {
         ch: std.sync.Channel.new<LogExportRecord>(cap),
-        stats: std.sync.Shared.new_mutex<LogExportStats>(LogExportStats {}),
+        stats: std.sync.Shared.new<LogExportStats>(stats),
+        last_error: std.sync.Shared.new_mutex<str>(""),
     }
 }
 
@@ -194,54 +202,68 @@ pub fn LogExportQueue.sink(q: LogExportQueue) -> LogExportSink {
 pub fn LogExportQueue.is_closed(q: LogExportQueue) -> bool { q.ch.is_closed() }
 
 pub fn LogExportQueue.close(move q: LogExportQueue) {
-    let LogExportQueue { ch, stats, .. } = move q
+    let LogExportQueue { ch, stats, last_error } = move q
     std.sync.Channel.release<LogExportRecord>(move ch)
-    std.sync.Shared.release_mutex<LogExportStats>(move stats)
+    std.sync.Shared.release<LogExportStats>(move stats)
+    std.sync.Shared.release_mutex<str>(move last_error)
 }
 
 /// Closes the channel so the worker drains and exits, and releases the handles.
 pub fn LogExportSink.close(move h: LogExportSink) {
     std.sync.Sink.close(h.sink)
     std.sync.Sink.release(move h.sink)
-    std.sync.Shared.release_mutex<LogExportStats>(move h.stats)
+    std.sync.Shared.release<LogExportStats>(move h.stats)
 }
 
 /// Queues `e` for export if the queue has room; count is kept even when the exporter is off.
 pub fn LogExportSink.record(h: LogExportSink, ts_ms: u64, e: LogEvent) {
     let rec = LogExportRecord { ts_ms, event: e.clone() }
     match std.sync.Sink.try_send(h.sink, move rec) {
-        .Ok(_) => std.sync.Shared.with_mutex<LogExportStats, ()>(h.stats, |mut st: LogExportStats| -> () { st.queued += 1 }),
-        .Err(_) => std.sync.Shared.with_mutex<LogExportStats, ()>(h.stats, |mut st: LogExportStats| -> () { st.dropped += 1 }),
+        .Ok(_) => h.stats.with { s => let _ = s.queued.fetch_add(1, std.sync.Ordering.Relaxed) },
+        .Err(_) => h.stats.with { s => let _ = s.dropped.fetch_add(1, std.sync.Ordering.Relaxed) },
     }
 }
 
 /// A snapshot of the exporter counters for `/metrics`.
 pub fn LogExportSink.metrics(h: LogExportSink) -> LogExportMetrics {
-    std.sync.Shared.with_mutex<LogExportStats, LogExportMetrics>(h.stats, |mut st: LogExportStats| -> LogExportMetrics {
-        LogExportMetrics { enabled: true, sent: st.sent, failed: st.failed, dropped: st.dropped, queued: st.queued, last_success_seconds: st.last_success_seconds }
-    })
+    h.stats.with { s => LogExportMetrics {
+        enabled: true,
+        sent: s.sent.load(std.sync.Ordering.Relaxed),
+        failed: s.failed.load(std.sync.Ordering.Relaxed),
+        dropped: s.dropped.load(std.sync.Ordering.Relaxed),
+        queued: s.queued.load(std.sync.Ordering.Relaxed),
+        last_success_seconds: s.last_success_seconds.load(std.sync.Ordering.Relaxed),
+    } }
+}
+
+priv fn queued_sub(s: LogExportStats, count: u64) {
+    loop {
+        let cur = s.queued.load(std.sync.Ordering.Acquire)
+        let next = if cur >= count { cur - count } else { 0 }
+        let (_, ok) = s.queued.compare_exchange(cur, next, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        if ok { break }
+    }
 }
 
 priv fn stats_failure(q: LogExportQueue, count: u64, message: str) {
-    let owned = message.clone()
-    std.sync.Shared.with_mutex<LogExportStats, ()>(q.stats, |mut st: LogExportStats| -> () {
-        st.failed += count
-        st.last_error = owned.clone()
-        if st.queued >= count { st.queued -= count } else { st.queued = 0 }
-    })
+    q.stats.with { s =>
+        let _ = s.failed.fetch_add(count, std.sync.Ordering.Relaxed)
+        queued_sub(s, count)
+    }
+    q.last_error.with_mutex { mut st: str => st = message.clone() }
 }
 
 priv fn stats_success(q: LogExportQueue, count: u64, seconds: u64) {
-    std.sync.Shared.with_mutex<LogExportStats, ()>(q.stats, |mut st: LogExportStats| -> () {
-        st.sent += count
-        st.last_success_seconds = seconds
-        st.last_error = ""
-        if st.queued >= count { st.queued -= count } else { st.queued = 0 }
-    })
+    q.stats.with { s =>
+        let _ = s.sent.fetch_add(count, std.sync.Ordering.Relaxed)
+        s.last_success_seconds.store(seconds, std.sync.Ordering.Relaxed)
+        queued_sub(s, count)
+    }
+    q.last_error.with_mutex { mut st: str => st = "" }
 }
 
 priv fn stats_last_error(q: LogExportQueue) -> str {
-    std.sync.Shared.with_mutex<LogExportStats, str>(q.stats, |mut st: LogExportStats| -> str { st.last_error.clone() })
+    std.sync.Shared.with_mutex<str, str>(q.last_error, |mut st: str| -> str { st.clone() })
 }
 
 priv fn queue_take(q: LogExportQueue) -> Option<LogExportRecord> {
@@ -370,10 +392,10 @@ priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, writable: bool) -> bool need
 
 priv fn wait_io(mut poll: std.sys.Poller, fd: i32, writable: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
     if !watch_fd(mut poll, fd, writable) { return false }
+    let ready = Vec.with_capacity(1)
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline_ns { return false }
-        let ready = Vec.with_capacity(1)
         let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(deadline_ns - now))
         if got is .Err(_) { return false }
         for ev in ready {
@@ -422,12 +444,13 @@ pub fn post_otlp_logs(ep: OtlpEndpoint, headers: [ExportHeader], payload: str, g
     let body: Vec<u8> = if gzip {
         std.compress.gzip.compress(std.bytes.of_str(payload))
     } else {
-        std.bytes.of_str(payload)
+        []
     }
-    let head = "POST ${ep.path} HTTP/1.1\r\nHost: ${ep.authority}\r\nContent-Type: application/json\r\n${if gzip { "Content-Encoding: gzip\r\n" } else { "" }}Content-Length: ${body.len()}\r\nConnection: close\r\n$header_text\r\n"
+    let body_len = if gzip { body.len() } else { payload.len() }
+    let head = "POST ${ep.path} HTTP/1.1\r\nHost: ${ep.authority}\r\nContent-Type: application/json\r\n${if gzip { "Content-Encoding: gzip\r\n" } else { "" }}Content-Length: $body_len\r\nConnection: close\r\n$header_text\r\n"
     let req = std.bytes.Bytes.new()
     req.push_str(head)
-    req.push_bytes(body.view_of())
+    if gzip { req.push_bytes(body.view_of()) } else { req.push_str(payload) }
     let timeout_ns = std.u64.saturating_mul(std.num.min(timeout_ms, 600_000), 1_000_000)
     let deadline = std.u64.saturating_add(std.sys.Clock.now(), timeout_ns)
     let sec = timeout_ms / 1000

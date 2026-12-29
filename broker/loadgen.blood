@@ -1,11 +1,12 @@
 /// A socket-free load generator for profiling the broker core: `blood profile arteria.loadgen.main
-/// --lines -- [rounds] [sync]`. It drives `Broker` the way the poll loop does, with the message
-/// mix of `bench/Bench/Mixed.fs` (six topics, two subscriptions, bodies from a few bytes to
-/// 4 KB, six headers each), two consumers per subscription that ack everything after each
-/// settle, and every frame the broker returns encoded as it would go out. Data goes to
+/// --lines -- [rounds] [sync] [idle]`. It drives `Broker` the way the poll loop does, with the
+/// message mix of `bench/Bench/Mixed.fs` (six topics, two subscriptions, bodies from a few
+/// bytes to 4 KB, six headers each), two consumers per subscription that ack everything after
+/// each settle, and every frame the broker returns encoded as it would go out. Data goes to
 /// `$ARTERIA_LOADGEN_DIR` (default `/tmp/arteria-loadgen`), wiped first. `sync` is `off`
-/// (default: CPU only), `group` or `interval`; fsyncs run in place. Prints the deliveries on
-/// stdout, so runs can be compared, and the time per message on stderr.
+/// (default: CPU only), `group` or `interval`; fsyncs run in place. `idle` adds that many
+/// subscriptions on an unused topic, to profile settle cost with many idle subscriptions.
+/// Prints the deliveries on stdout, so runs can be compared, and the time per message on stderr.
 namespace arteria.loadgen
 
 /// Publishes per round and per settle.
@@ -88,6 +89,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
     let args = std.os.args()
     let rounds: u64 = if args.len() > 0 { std.num.parse_u64(args[0]) ?? 3000 } else { 3000 }
     let sync = sync_of(if args.len() > 1 { args[1].clone() } else { "off" })
+    let idle: u64 = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 0 } else { 0 }
     let dir = std.sys.Env.var("ARTERIA_LOADGEN_DIR") ?? "/tmp/arteria-loadgen"
     let ran: Result<u64, arteria.OpenError> = try {
         let found = try { std.sys.Fs.exists(dir)? } catch { e => fail arteria.OpenError { text: "cannot read $dir: ${std.text.show(e.kind)}" } }
@@ -106,6 +108,13 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let consumers: Vec<(u64, str)> = [(10, "sub-a"), (11, "sub-a"), (12, "sub-b"), (13, "sub-b")]
         for c in consumers {
             request(mut b, c.0, 1, .Subscribe { subscription: c.1.clone(), credit: CREDIT }, 0)
+        }
+        if idle > 0 {
+            request(mut b, 1, 2, .DeclareTopic { name: "evt-idle", partitions: 1, max_bytes: 0, max_age_ms: 0 }, 0)
+            let idle_topics: Vec<str> = ["evt-idle"]
+            for n in 0..idle {
+                request(mut b, 1, 2, .DeclareSubscription { name: "idle-$n", topics: idle_topics.clone(), mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+            }
         }
         let _ = settle(mut b, 0)
         let wire = std.bytes.Bytes.with_capacity(1 << 20)

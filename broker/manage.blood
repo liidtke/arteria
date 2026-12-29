@@ -204,16 +204,20 @@ pub fn Broker.client_infos(b: Broker, now_ms: u64) -> Vec<ClientInfo> {
 /// Recent log entries, oldest first, filtered by exact level, event and trace id and a
 /// substring, at most `f.count`.
 pub fn Broker.log_entries(b: Broker, f: LogFilter) -> Vec<LogEntry> {
-    let matched: Vec<LogEntry> = []
-    for e in b.logs {
+    let out: Vec<LogEntry> = []
+    if f.count == 0 || b.logs.is_empty() { return out }
+    let i = b.logs.len()
+    while i > 0 && out.len() < f.count {
+        i -= 1
+        let e = b.logs.get_view(i) ?? continue
         if !f.level.is_empty() && e.level != f.level { continue }
         if !f.event.is_empty() && e.event != f.event { continue }
         if !f.trace_id.is_empty() && e.trace_id != f.trace_id { continue }
         if !f.grep.is_empty() && !e.line.contains(f.grep) && !e.msg.contains(f.grep) { continue }
-        matched.push(e.clone())
+        out.push(e.to_owned())
     }
-    let n = std.num.min(f.count, matched.len())
-    matched.slice(matched.len() - n, matched.len())
+    out.reverse()
+    out
 }
 
 priv fn record_info(partition: u16, r: arteria.store.Record) -> RecordInfo {
@@ -296,16 +300,22 @@ pub fn Broker.redrive(mut b: Broker, subscription: str, offset: Option<u64>, now
             .Err(e) => break (at, n, std.text.show(e)),
         }
         if records.is_empty() { break (upto, n, "") }
-        let next = loop (k: u64 = 0, last: u64 = at, count: u64 = n) {
-            if k == records.len() || records[k].offset >= upto { break (last, count, "") }
-            let record = records.get_cloned(k) ?? break (last, count, "")
+        let last = at
+        let count = n
+        let stopped = ""
+        for record in move records {
+            if record.offset >= upto { break }
             let copy = arteria.wire.Message { topic: redrive_name(subscription), key: record.key.clone(), id: record.id, headers: redriven_headers(record, now_ms), body: record.body.clone() }
             let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[target].append(now_ms, copy)
-            if put is .Err(err) { break (last, count, "cannot write the redrive topic: ${std.text.show(err)}") }
-            continue(k + 1, record.offset + 1, count + 1)
+            if put is .Err(err) {
+                stopped = "cannot write the redrive topic: ${std.text.show(err)}"
+                break
+            }
+            last = record.offset + 1
+            count += 1
         }
-        if !next.2.is_empty() { break next }
-        continue(next.0, next.1)
+        if !stopped.is_empty() { break (last, count, stopped) }
+        continue(last, count)
     }
     let synced: Result<(), arteria.store.Error> = try b.topics[target].sync()
     if synced is .Err(e) {
@@ -314,6 +324,7 @@ pub fn Broker.redrive(mut b: Broker, subscription: str, offset: Option<u64>, now
         let also = if rolled is .Err(re) { "; dropping the copies failed too: ${std.text.show(re)}" } else { "" }
         fail admin_err(500, "cannot sync the redrive topic: ${std.text.show(e)}$also")
     }
+    if copied > 0 { mark_topic_dirty(mut b, target) }
     // The floor moves past what was copied, also when the copy stopped early, so a retry
     // starts where this one stopped instead of copying the same messages again.
     if offset.is_none() && reached > floor { set_dlq_floor(mut b, si, std.num.min(reached, end))? }
@@ -342,6 +353,9 @@ pub fn Broker.purge(mut b: Broker, subscription: str) -> u64 needs { std.sys.Fs 
     pending
 }
 
+/// Bytes copied at a time when snapshotting a file.
+priv const COPY_CHUNK: u64 = 1_048_576
+
 priv fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(to)?
     let entries = std.sys.Fs.list(from)?
@@ -355,15 +369,28 @@ priv fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sy
         } else if e.name.ends_with(".tmp") {
             0
         } else {
-            let bytes = std.sys.Fs.read(src)?
-            let fd = arteria.fsio.open(dst, .ReadWriteCreateTrunc)?
-            let wrote: Result<(), std.sys.IoError> = try {
-                arteria.fsio.write_all_at(fd, 0, bytes)?
-                arteria.fsio.sync(fd)?
+            let sfd = arteria.fsio.open(src, .Read)?
+            let dfd = arteria.fsio.open(dst, .ReadWriteCreateTrunc)?
+            let wrote: Result<u64, std.sys.IoError> = try {
+                let total = arteria.fsio.size(sfd)?
+                let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+                let at: u64 = 0
+                while at < total {
+                    chunk.clear()
+                    let n = arteria.fsio.read_at(sfd, at, std.num.min(COPY_CHUNK, total - at), mut chunk)?
+                    if n == 0 { break }
+                    arteria.fsio.write_all_at(dfd, at, chunk.view_of())?
+                    at += n
+                }
+                arteria.fsio.sync(dfd)?
+                total
             }
-            arteria.fsio.close(fd)
-            if wrote is .Err(err) { fail err }
-            bytes.len()
+            arteria.fsio.close(sfd)
+            arteria.fsio.close(dfd)
+            match wrote {
+                .Ok(n) => n,
+                .Err(err) => fail err,
+            }
         }
         continue(i + 1, acc + n)
     }
@@ -408,29 +435,43 @@ pub fn Broker.snapshot(mut b: Broker, now_ms: u64) -> str needs { std.sys.Fs } f
 
 // ---- metrics ----
 
-priv fn label(v: str) -> str {
-    v.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")
-}
-
-priv fn metric(mut out: str, name: str, kind: str, help: str) {
-    out.push("# HELP $name $help\n# TYPE $name $kind\n")
-}
-
-/// A metric with one value per `key` label.
-priv struct Series {
-    name: str,
-    /// `gauge` or `counter`.
-    kind: str,
-    help: str,
-    key: str,
-}
-
-/// `m` with `rows`: each label value and its number.
-priv fn series(mut out: str, m: Series, rows: Vec<(str, u64)>) {
-    metric(mut out, m.name, m.kind, m.help)
-    for r in rows {
-        out.push("${m.name}{${m.key}=\"${label(r.0)}\"} ${r.1}\n")
+priv fn label_into(mut out: std.bytes.Bytes, v: str) {
+    for i in 0..v.len() {
+        let c = v.byte(i)
+        if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else {
+            out.push_byte(c)
+        }
     }
+}
+
+priv fn metric(mut out: std.bytes.Bytes, name: str, kind: str, help: str) {
+    out.push_str("# HELP ")
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_str(help)
+    out.push_str("\n# TYPE ")
+    out.push_str(name)
+    out.push_byte(' ')
+    out.push_str(kind)
+    out.push_byte('\n')
+}
+
+/// One labeled sample line: `name{key="value"} n`.
+priv fn labeled(mut out: std.bytes.Bytes, name: str, key: str, value: str, n: u64) {
+    out.push_str(name)
+    out.push_byte('{')
+    out.push_str(key)
+    out.push_str("=\"")
+    label_into(mut out, value)
+    out.push_str("\"} ")
+    out.push_u64(n)
+    out.push_byte('\n')
 }
 
 /// `ms` as seconds in decimal: `1500` is `1.5`, `5` is `0.005`.
@@ -458,18 +499,39 @@ pub fn micros_as_seconds(us: u64) -> str {
 }
 
 /// A histogram without labels in the buckets of `LATENCY_BOUNDS_US`.
-priv fn latency(mut out: str, name: str, help: str, h: Histogram) {
+priv fn latency(mut out: std.bytes.Bytes, name: str, help: str, h: Histogram) {
     metric(mut out, name, "histogram", help)
     let total = loop (k: u64 = 0, acc: u64 = 0) {
         if k == LATENCY_BOUNDS_US.len() { break acc }
         let n = h.counts[k]
-        out.push("${name}_bucket{le=\"${micros_as_seconds(LATENCY_BOUNDS_US[k])}\"} ${acc + n}\n")
+        out.push_str(name)
+        out.push_str("_bucket{le=\"")
+        out.push_str(micros_as_seconds(LATENCY_BOUNDS_US[k]))
+        out.push_str("\"} ")
+        out.push_u64(acc + n)
+        out.push_byte('\n')
         continue(k + 1, acc + n)
     }
     let all = total + h.counts[LATENCY_BOUNDS_US.len()]
-    out.push("${name}_bucket{le=\"+Inf\"} $all\n")
-    out.push("${name}_sum ${micros_as_seconds(h.sum_us)}\n")
-    out.push("${name}_count $all\n")
+    out.push_str(name)
+    out.push_str("_bucket{le=\"+Inf\"} ")
+    out.push_u64(all)
+    out.push_byte('\n')
+    out.push_str(name)
+    out.push_str("_sum ")
+    out.push_str(micros_as_seconds(h.sum_us))
+    out.push_byte('\n')
+    out.push_str(name)
+    out.push_str("_count ")
+    out.push_u64(all)
+    out.push_byte('\n')
+}
+
+priv fn sub_lag(b: Broker, si: u64) -> u64 {
+    loop (k: u64 = 0, acc: u64 = 0) {
+        if k == b.subs[si].sub.stream_count() { break acc }
+        continue(k + 1, acc + b.subs[si].sub.lag(k))
+    }
 }
 
 /// How long ago, in ms, the oldest message subscription `si` has not finished was stored, or
@@ -480,10 +542,10 @@ priv fn oldest_unfinished_ms(b: Broker, si: u64, now_ms: u64) -> u64 needs { std
         if i == e.sub.stream_count() { break oldest }
         if e.sub.lag(i) == 0 { continue(i + 1, oldest) }
         let floor = e.sub.floor(i)
-        let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[e.stream_topics[i]].read_from(e.sub.partition(i), floor, 1, 0)
+        let got: Result<Option<u64>, arteria.store.Error> = try b.topics[e.stream_topics[i]].timestamp_at(e.sub.partition(i), floor)
         let age = match got {
-            .Ok(rs) => if rs.len() == 1 && rs[0].offset == floor { now_ms - std.num.min(now_ms, rs[0].timestamp_ms) } else { 0 },
-            .Err(_) => 0,
+            .Ok(.Some(ts)) => now_ms - std.num.min(now_ms, ts),
+            _ => 0,
         }
         continue(i + 1, std.num.max(oldest, age))
     }
@@ -492,68 +554,169 @@ priv fn oldest_unfinished_ms(b: Broker, si: u64, now_ms: u64) -> u64 needs { std
 /// Prometheus text exposition (version 0.0.4) of the broker's counters and gauges, as of
 /// `now_ms`.
 pub fn Broker.metrics(b: Broker, connections: u64, now_ms: u64) -> str needs { std.sys.Fs } {
-    let out = ""
+    let out = std.bytes.Bytes.with_capacity(4096)
     metric(mut out, "arteria_connections", "gauge", "Open client connections.")
-    out.push("arteria_connections $connections\n")
-    let topics = b.topic_infos()
-    series(mut out, Series { name: "arteria_topic_messages", kind: "gauge", help: "Records stored per topic.", key: "topic" }, [(t.name.clone(), t.messages) for t in topics])
-    series(mut out, Series { name: "arteria_topic_bytes", kind: "gauge", help: "Record bytes stored per topic.", key: "topic" }, [(t.name.clone(), t.bytes) for t in topics])
-    series(mut out, Series { name: "arteria_published_total", kind: "counter", help: "Messages accepted per topic since start.", key: "topic" }, [(t.name.clone(), t.published) for t in topics])
-    series(mut out, Series { name: "arteria_expired_total", kind: "counter", help: "Records deleted by max_age since start, acked or not.", key: "topic" }, [(t.name.clone(), t.expired) for t in topics])
-    let subs = b.subscription_infos()
-    series(mut out, Series { name: "arteria_subscription_lag", kind: "gauge", help: "Messages stored and not done per subscription.", key: "subscription" }, [(s.name.clone(), s.lag) for s in subs])
-    series(mut out, Series { name: "arteria_subscription_in_flight", kind: "gauge", help: "Deliveries leased to consumers.", key: "subscription" }, [(s.name.clone(), s.in_flight) for s in subs])
-    series(mut out, Series { name: "arteria_subscription_retrying", kind: "gauge", help: "Messages waiting for a retry.", key: "subscription" }, [(s.name.clone(), s.retrying) for s in subs])
-    series(mut out, Series { name: "arteria_subscription_consumers", kind: "gauge", help: "Connected consumers.", key: "subscription" }, [(s.name.clone(), s.consumers) for s in subs])
-    series(mut out, Series { name: "arteria_delivered_total", kind: "counter", help: "Deliveries since start, retries included.", key: "subscription" }, [(s.name.clone(), s.delivered) for s in subs])
-    series(mut out, Series { name: "arteria_dead_lettered_total", kind: "counter", help: "Messages dead-lettered since start.", key: "subscription" }, [(s.name.clone(), s.dead_lettered) for s in subs])
-    series(mut out, Series { name: "arteria_dead_letters", kind: "gauge", help: "Dead letters not redriven or purged.", key: "subscription" }, [(s.name.clone(), s.dead_letters) for s in subs])
+    out.push_str("arteria_connections ")
+    out.push_u64(connections)
+    out.push_byte('\n')
+
+    metric(mut out, "arteria_topic_messages", "gauge", "Records stored per topic.")
+    for i in 0..b.topics.len() {
+        let s = b.topic_specs.get_view(i) ?? continue
+        labeled(mut out, "arteria_topic_messages", "topic", s.name, b.stored(s.name))
+    }
+    metric(mut out, "arteria_topic_bytes", "gauge", "Record bytes stored per topic.")
+    for i in 0..b.topics.len() {
+        let s = b.topic_specs.get_view(i) ?? continue
+        labeled(mut out, "arteria_topic_bytes", "topic", s.name, b.topics[i].bytes())
+    }
+    metric(mut out, "arteria_published_total", "counter", "Messages accepted per topic since start.")
+    for i in 0..b.topics.len() {
+        let s = b.topic_specs.get_view(i) ?? continue
+        labeled(mut out, "arteria_published_total", "topic", s.name, b.published[i])
+    }
+    metric(mut out, "arteria_expired_total", "counter", "Records deleted by max_age since start, acked or not.")
+    for i in 0..b.topics.len() {
+        let s = b.topic_specs.get_view(i) ?? continue
+        labeled(mut out, "arteria_expired_total", "topic", s.name, b.expired[i])
+    }
+
+    metric(mut out, "arteria_subscription_lag", "gauge", "Messages stored and not done per subscription.")
+    for si in 0..b.subs.len() {
+        let s = b.subs.get_view(si) ?? continue
+        labeled(mut out, "arteria_subscription_lag", "subscription", s.spec.name, sub_lag(b, si))
+    }
+    metric(mut out, "arteria_subscription_in_flight", "gauge", "Deliveries leased to consumers.")
+    for si in 0..b.subs.len() {
+        let s = b.subs.get_view(si) ?? continue
+        labeled(mut out, "arteria_subscription_in_flight", "subscription", s.spec.name, s.sub.in_flight())
+    }
+    metric(mut out, "arteria_subscription_retrying", "gauge", "Messages waiting for a retry.")
+    for si in 0..b.subs.len() {
+        let s = b.subs.get_view(si) ?? continue
+        labeled(mut out, "arteria_subscription_retrying", "subscription", s.spec.name, s.sub.retrying())
+    }
+    metric(mut out, "arteria_subscription_consumers", "gauge", "Connected consumers.")
+    for si in 0..b.subs.len() {
+        let s = b.subs.get_view(si) ?? continue
+        labeled(mut out, "arteria_subscription_consumers", "subscription", s.spec.name, s.sub.consumer_count())
+    }
+    metric(mut out, "arteria_delivered_total", "counter", "Deliveries since start, retries included.")
+    for si in 0..b.subs.len() {
+        let s = b.subs.get_view(si) ?? continue
+        labeled(mut out, "arteria_delivered_total", "subscription", s.spec.name, s.delivered)
+    }
+    metric(mut out, "arteria_dead_lettered_total", "counter", "Messages dead-lettered since start.")
+    for si in 0..b.subs.len() {
+        let s = b.subs.get_view(si) ?? continue
+        labeled(mut out, "arteria_dead_lettered_total", "subscription", s.spec.name, s.dead)
+    }
+    metric(mut out, "arteria_dead_letters", "gauge", "Dead letters not redriven or purged.")
+    for si in 0..b.subs.len() {
+        let s = b.subs.get_view(si) ?? continue
+        labeled(mut out, "arteria_dead_letters", "subscription", s.spec.name, dlq_pending(b, si))
+    }
     metric(mut out, "arteria_subscription_oldest_unfinished_seconds", "gauge", "Age of the oldest stored message the subscription has not acked or dead-lettered; 0 when it has none.")
     for si in 0..b.subs.len() {
-        out.push("arteria_subscription_oldest_unfinished_seconds{subscription=\"${label(b.subs[si].spec.name)}\"} ${seconds(oldest_unfinished_ms(b, si, now_ms))}\n")
+        let s = b.subs.get_view(si) ?? continue
+        out.push_str("arteria_subscription_oldest_unfinished_seconds{subscription=\"")
+        label_into(mut out, s.spec.name)
+        out.push_str("\"} ")
+        out.push_str(seconds(oldest_unfinished_ms(b, si, now_ms)))
+        out.push_byte('\n')
     }
     metric(mut out, "arteria_dedup_ids", "gauge", "Message ids the deduplication window remembers.")
-    out.push("arteria_dedup_ids ${b.dedup.len()}\n")
+    out.push_str("arteria_dedup_ids ")
+    out.push_u64(b.dedup.len())
+    out.push_byte('\n')
     latency(mut out, "arteria_fsync_seconds", "Time the flusher thread took per group of topic fsyncs.", b.fsync_micros)
     latency(mut out, "arteria_settle_seconds", "Time the poll loop spent per broker settle: confirms, deliveries, dead letters, journals, retention.", b.settle_micros)
-    series(mut out, Series { name: "arteria_logs_emitted_total", kind: "counter", help: "Log entries emitted per level since start.", key: "level" }, [("debug", b.log_emitted_debug), ("info", b.log_emitted_info), ("warn", b.log_emitted_warn), ("error", b.log_emitted_error)])
+    metric(mut out, "arteria_logs_emitted_total", "counter", "Log entries emitted per level since start.")
+    labeled(mut out, "arteria_logs_emitted_total", "level", "debug", b.log_emitted_debug)
+    labeled(mut out, "arteria_logs_emitted_total", "level", "info", b.log_emitted_info)
+    labeled(mut out, "arteria_logs_emitted_total", "level", "warn", b.log_emitted_warn)
+    labeled(mut out, "arteria_logs_emitted_total", "level", "error", b.log_emitted_error)
     if b.log_export_metrics.enabled {
         metric(mut out, "arteria_log_export_sent_total", "counter", "Log records exported to OTLP since start.")
-        out.push("arteria_log_export_sent_total ${b.log_export_metrics.sent}\n")
+        out.push_str("arteria_log_export_sent_total ")
+        out.push_u64(b.log_export_metrics.sent)
+        out.push_byte('\n')
         metric(mut out, "arteria_log_export_failed_total", "counter", "Log records whose OTLP export failed after retries.")
-        out.push("arteria_log_export_failed_total ${b.log_export_metrics.failed}\n")
+        out.push_str("arteria_log_export_failed_total ")
+        out.push_u64(b.log_export_metrics.failed)
+        out.push_byte('\n')
         metric(mut out, "arteria_log_export_dropped_total", "counter", "Log records dropped because the export queue was full or closed.")
-        out.push("arteria_log_export_dropped_total ${b.log_export_metrics.dropped}\n")
+        out.push_str("arteria_log_export_dropped_total ")
+        out.push_u64(b.log_export_metrics.dropped)
+        out.push_byte('\n')
         metric(mut out, "arteria_log_export_queue", "gauge", "Log records waiting in the OTLP export queue.")
-        out.push("arteria_log_export_queue ${b.log_export_metrics.queued}\n")
+        out.push_str("arteria_log_export_queue ")
+        out.push_u64(b.log_export_metrics.queued)
+        out.push_byte('\n')
         metric(mut out, "arteria_log_export_last_success_timestamp_seconds", "gauge", "Unix time of the last successful OTLP log export.")
-        out.push("arteria_log_export_last_success_timestamp_seconds ${b.log_export_metrics.last_success_seconds}\n")
+        out.push_str("arteria_log_export_last_success_timestamp_seconds ")
+        out.push_u64(b.log_export_metrics.last_success_seconds)
+        out.push_byte('\n')
     }
     if !b.cluster.nodes.is_empty() {
-        let peers = b.cluster.nodes.filter { n => !n.me }
-        series(mut out, Series { name: "arteria_cluster_link_up", kind: "gauge", help: "Whether the link to a peer is open.", key: "peer" }, [(n.node.clone(), if n.up { 1 } else { 0 }) for n in peers])
-        series(mut out, Series { name: "arteria_cluster_forwarded_total", kind: "counter", help: "Messages this node sent to a peer as entry node.", key: "peer" }, [(n.node.clone(), n.forwarded) for n in peers])
+        metric(mut out, "arteria_cluster_link_up", "gauge", "Whether the link to a peer is open.")
+        for i in 0..b.cluster.nodes.len() {
+            let n = b.cluster.nodes.get_view(i) ?? continue
+            if !n.me { labeled(mut out, "arteria_cluster_link_up", "peer", n.node, if n.up { 1 } else { 0 }) }
+        }
+        metric(mut out, "arteria_cluster_forwarded_total", "counter", "Messages this node sent to a peer as entry node.")
+        for i in 0..b.cluster.nodes.len() {
+            let n = b.cluster.nodes.get_view(i) ?? continue
+            if !n.me { labeled(mut out, "arteria_cluster_forwarded_total", "peer", n.node, n.forwarded) }
+        }
         metric(mut out, "arteria_cluster_forward_seconds", "histogram", "Time from forwarding a publish to a peer to its confirm, per forwarded request.")
-        for n in peers {
-            let peer = label(n.node)
+        for i in 0..b.cluster.nodes.len() {
+            let n = b.cluster.nodes.get_view(i) ?? continue
+            if n.me { continue }
             let total = loop (k: u64 = 0, acc: u64 = 0) {
                 if k >= n.forward_ms.len() { break acc }
                 if k < FORWARD_BOUNDS_MS.len() {
-                    out.push("arteria_cluster_forward_seconds_bucket{peer=\"$peer\",le=\"${seconds(FORWARD_BOUNDS_MS[k])}\"} ${acc + n.forward_ms[k]}\n")
+                    out.push_str("arteria_cluster_forward_seconds_bucket{peer=\"")
+                    label_into(mut out, n.node)
+                    out.push_str("\",le=\"")
+                    out.push_str(seconds(FORWARD_BOUNDS_MS[k]))
+                    out.push_str("\"} ")
+                    out.push_u64(acc + n.forward_ms[k])
+                    out.push_byte('\n')
                 }
                 continue(k + 1, acc + n.forward_ms[k])
             }
-            out.push("arteria_cluster_forward_seconds_bucket{peer=\"$peer\",le=\"+Inf\"} $total\n")
-            out.push("arteria_cluster_forward_seconds_sum{peer=\"$peer\"} ${seconds(n.forward_sum_ms)}\n")
-            out.push("arteria_cluster_forward_seconds_count{peer=\"$peer\"} $total\n")
+            out.push_str("arteria_cluster_forward_seconds_bucket{peer=\"")
+            label_into(mut out, n.node)
+            out.push_str("\",le=\"+Inf\"} ")
+            out.push_u64(total)
+            out.push_byte('\n')
+            out.push_str("arteria_cluster_forward_seconds_sum{peer=\"")
+            label_into(mut out, n.node)
+            out.push_str("\"} ")
+            out.push_str(seconds(n.forward_sum_ms))
+            out.push_byte('\n')
+            out.push_str("arteria_cluster_forward_seconds_count{peer=\"")
+            label_into(mut out, n.node)
+            out.push_str("\"} ")
+            out.push_u64(total)
+            out.push_byte('\n')
         }
-        series(mut out, Series { name: "arteria_cluster_fallback_total", kind: "counter", help: "Messages that skipped a node as owner because it was unreachable.", key: "node" }, [(n.node.clone(), n.fallbacks) for n in b.cluster.nodes])
+        metric(mut out, "arteria_cluster_fallback_total", "counter", "Messages that skipped a node as owner because it was unreachable.")
+        for i in 0..b.cluster.nodes.len() {
+            let n = b.cluster.nodes.get_view(i) ?? continue
+            labeled(mut out, "arteria_cluster_fallback_total", "node", n.node, n.fallbacks)
+        }
         metric(mut out, "arteria_cluster_conflicts_total", "counter", "Declares a peer refused during topology merge.")
-        out.push("arteria_cluster_conflicts_total ${b.cluster.conflicts}\n")
+        out.push_str("arteria_cluster_conflicts_total ")
+        out.push_u64(b.cluster.conflicts)
+        out.push_byte('\n')
         metric(mut out, "arteria_cluster_consumers", "gauge", "Client consumers this node runs on the cluster.")
-        out.push("arteria_cluster_consumers ${b.cluster.consumers}\n")
+        out.push_str("arteria_cluster_consumers ")
+        out.push_u64(b.cluster.consumers)
+        out.push_byte('\n')
     }
-    out
+    out.into_str_lossy()
 }
 
 /// The cluster view the admin API and metrics show; the server sets it before each request.

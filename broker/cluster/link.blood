@@ -40,6 +40,8 @@ pub struct Link {
     priv broken: Option<str> = .None,
     /// Outbox reached `max_outbox_bytes`: the server stops reading the link until half drains.
     priv paused: bool = false,
+    /// Registered readiness last set by the server (0 readable, 1 both, 2 writable, 255 unknown).
+    pub interest: u8 = 255,
 }
 
 /// What `receive` found in the inbox.
@@ -92,6 +94,7 @@ pub fn Link.opened(mut l: Link, fd: i32, connected: bool, me: str, token: str, n
     l.pinged_ns = 0
     l.inbox.clear()
     l.outbox.clear()
+    l.interest = 255
     l.phase = .Connecting
     if connected { l.connected(me, token) }
 }
@@ -112,6 +115,7 @@ pub fn Link.reset(mut l: Link, now_ns: u64) {
     l.pinged_ns = 0
     l.broken = .None
     l.paused = false
+    l.interest = 255
     l.retry_ns = now_ns + arteria.ms_to_ns(l.backoff_ms)
     l.backoff_ms = std.num.min(l.backoff_ms * 2, LINK_BACKOFF_MAX_MS)
 }

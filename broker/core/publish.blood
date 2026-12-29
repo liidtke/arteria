@@ -38,6 +38,7 @@ priv fn publish_one(mut b: Broker, tok: Token, m: arteria.wire.Message, now_ms: 
     }
     let _ = b.dirty.insert(ti)
     b.published[ti] += 1
+    mark_topic_dirty(mut b, ti)
     if key is .Some(k) {
         b.dedup.insert(k, Remembered { outcome, at_ms: now_ms })
         b.dedup_order.push_back(DedupSlot { key: k, at_ms: now_ms })

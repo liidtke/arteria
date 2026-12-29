@@ -150,7 +150,9 @@ pub struct Router {
     priv jobs: Map<u64, PubJob>,
     priv replies: Map<u64, ReplyJob>,
     priv next_job: u64,
-    priv consumers: Map<u32, Consumer>,
+    priv consumers: Vec<Option<Consumer>>,
+    priv consumer_slots: Map<u32, u64>,
+    priv free_consumer_slots: Vec<u64>,
     /// `"<conn>\n<subscription>"` to consumer id.
     priv by_name: Map<str, u32>,
     priv next_cid: u32,
@@ -199,7 +201,9 @@ pub fn Router.new(cfg: arteria.Config, now_ms: u64) -> Router {
         jobs: Map.new(),
         replies: Map.new(),
         next_job: 1,
-        consumers: Map.new(),
+        consumers: [],
+        consumer_slots: Map.new(),
+        free_consumer_slots: [],
         by_name: Map.new(),
         next_cid: 1,
         tags: Map.new(),
@@ -216,6 +220,47 @@ pub fn Router.new(cfg: arteria.Config, now_ms: u64) -> Router {
         forward_ms: [[0 for _ in 0..arteria.FORWARD_BOUNDS_MS.len() + 1] for _ in 0..n],
         forward_sum_ms: zeros,
         orders: Map.new(),
+    }
+}
+
+// ---- consumer slots ----
+
+/// Takes consumer `cid` out of its slot for mutation, leaving the slot empty until `consumer_put`.
+priv fn consumer_take(mut r: Router, cid: u32) -> Option<(u64, Consumer)> {
+    let .Some(slot) = r.consumer_slots.lookup(cid) else { return .None }
+    let .Some(c) = std.mem.replace(mut r.consumers[slot], .None) else { return .None }
+    .Some((slot, c))
+}
+
+priv fn consumer_put(mut r: Router, slot: u64, move c: Consumer) {
+    let _ = std.mem.replace(mut r.consumers[slot], .Some(c))
+}
+
+priv fn consumer_add(mut r: Router, cid: u32, move c: Consumer) {
+    let slot = if r.free_consumer_slots.is_empty() {
+        let at = r.consumers.len()
+        r.consumers.push(.None)
+        at
+    } else {
+        r.free_consumer_slots.try_pop() ?? 0
+    }
+    r.consumer_slots.insert(cid, slot)
+    let _ = std.mem.replace(mut r.consumers[slot], .Some(c))
+}
+
+priv fn consumer_remove(mut r: Router, cid: u32) -> Option<Consumer> {
+    let .Some(slot) = r.consumer_slots.remove(cid) else { return .None }
+    let old = std.mem.replace(mut r.consumers[slot], .None)
+    r.free_consumer_slots.push(slot)
+    old
+}
+
+priv fn consumer_view(r: Router, cid: u32) -> Option<view Consumer> {
+    let .Some(slot) = r.consumer_slots.lookup(cid) else { return .None }
+    let .Some(entry) = r.consumers.get_view(slot) else { return .None }
+    match entry {
+        .Some(c) => .Some(c),
+        .None => .None,
     }
 }
 
@@ -276,7 +321,7 @@ pub fn Router.info(r: Router, now_ms: u64) -> arteria.ClusterInfo {
             forward_sum_ms: r.forward_sum_ms[i],
         })
     }
-    arteria.ClusterInfo { node: r.cfg.cluster.node.clone(), nodes, conflicts: r.conflicts, consumers: r.consumers.len() }
+    arteria.ClusterInfo { node: r.cfg.cluster.node.clone(), nodes, conflicts: r.conflicts, consumers: r.consumer_slots.len() }
 }
 
 priv fn node_name(r: Router, node: u64) -> str {

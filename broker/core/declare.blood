@@ -47,6 +47,7 @@ priv fn drop_last_topic(mut b: Broker) needs { std.sys.Fs } {
     b.topic_specs = without_last(b.topic_specs)
     b.published = without_last(b.published)
     b.expired = without_last(b.expired)
+    if !b.topic_head.is_empty() { b.topic_head.truncate(b.topic_head.len() - 1) }
 }
 
 priv fn without_last<T: Clone>(v: [T]) -> Vec<T> {
@@ -72,7 +73,15 @@ priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token,
     if saved.is_err() {
         b.topology.subscriptions = without_last(b.topology.subscriptions)
         if (try b.subs.pop()) is .Ok(e) {
+            let si = b.subs.len()
             let _ = b.sub_index.remove(e.spec.name)
+            while !b.topic_links.is_empty() && b.topic_links[b.topic_links.len() - 1].1 == si {
+                let link = b.topic_links.pop() ?? (0, 0, 0)
+                b.topic_head[link.0] = link.2
+            }
+            if b.sub_dirty.len() > si { b.sub_dirty.truncate(si) }
+            b.dirty_subs.retain { s => s != si }
+            if b.sub_scheduled.len() > si { b.sub_scheduled.truncate(si) }
             let SubEntry { state, .. } = move e
             state.close()
         }

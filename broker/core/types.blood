@@ -188,6 +188,43 @@ priv struct ClientEntry {
 /// How many log entries the admin log history keeps; it is trimmed to half when full.
 pub const LOG_HISTORY: u64 = 2000
 
+/// Marks subscription `si` for the next settle.
+priv fn mark_sub_dirty(mut b: Broker, si: u64) {
+    if si < b.sub_dirty.len() && !b.sub_dirty[si] {
+        b.sub_dirty[si] = true
+        b.dirty_subs.push(si)
+    }
+}
+
+/// Marks every subscription reading topic `ti` for the next settle.
+priv fn mark_topic_dirty(mut b: Broker, ti: u64) {
+    let node = b.topic_head[ti]
+    while node != 0 {
+        let link = b.topic_links[node - 1]
+        mark_sub_dirty(mut b, link.1)
+        node = link.2
+    }
+}
+
+/// Records that subscription `si` has journal changes waiting for sync or checkpoint.
+priv fn mark_state_pending(mut b: Broker, si: u64) {
+    for k in 0..b.state_pending.len() {
+        if b.state_pending[k] == si { return }
+    }
+    b.state_pending.push(si)
+}
+
+/// Schedules subscription `si`'s current earliest deadline if it changed.
+priv fn sync_sub_timer(mut b: Broker, si: u64) {
+    let d = b.subs[si].sub.next_deadline_ms()
+    if d != b.sub_scheduled[si] {
+        b.sub_scheduled[si] = d
+        if d != std.u64.MAX {
+            b.sub_timers.push(std.Reverse.new((d, si)))
+        }
+    }
+}
+
 /// The broker without sockets: topics, subscriptions, deduplication and group commit (`handle`,
 /// then `settle`).
 pub struct Broker {
@@ -198,6 +235,8 @@ pub struct Broker {
     priv topic_index: Map<str, u64>,
     priv subs: Vec<SubEntry>,
     priv sub_index: Map<str, u64>,
+    /// Peer consumer id to the subscription it consumes.
+    priv peer_consumer_sub: Map<u64, u64>,
     priv dedup: std.SecureMap<DedupKey, Remembered>,
     /// Remembered ids oldest first.
     priv dedup_order: std.VecDeque<DedupSlot>,
@@ -205,6 +244,20 @@ pub struct Broker {
     priv next_tag: u64,
     priv pending: Vec<Pending>,
     priv dirty: Set<u64>,
+    /// Per-subscription dirty flags with the queue of indices needing settle work, and the
+    /// subscriptions reading each topic (linked lists into `topic_links`).
+    priv sub_dirty: Vec<bool>,
+    priv dirty_subs: Vec<u64>,
+    priv topic_head: Vec<u64>,
+    priv topic_links: Vec<(u64, u64, u64)>,
+    /// Subscriptions with journal changes not synced/checkpointed yet.
+    priv state_pending: Vec<u64>,
+    /// Timers ordered by `(deadline_ms, subscription index)`; stale entries are skipped.
+    priv sub_timers: std.BinaryHeap<std.Reverse<(u64, u64)>>,
+    /// Last deadline scheduled per subscription, `std.u64.MAX` when none.
+    priv sub_scheduled: Vec<u64>,
+    /// Reused list of subscriptions due in a settle.
+    priv active_subs: Vec<u64>,
     priv out: Vec<Out>,
     priv last_state_sync_ms: u64,
     /// When `sync = "interval"` last fsynced the written topics.

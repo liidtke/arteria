@@ -589,7 +589,7 @@ pub fn Log.read_one(log: Log, offset: u64) -> Option<Record> needs { std.sys.Fs 
     if s.next == s.base { return .None }
     let pos = mark_for(s, offset)
     let end = if si + 1 == log.segments.len() && log.has_pending() { log.pending_pos } else { s.size }
-    let read_size: u64 = 8192
+    let read_size: u64 = 1024
     let buf = std.bytes.Bytes.with_capacity(read_size)
     let file_at = pos
     let at: u64 = 0
@@ -612,6 +612,47 @@ pub fn Log.read_one(log: Log, offset: u64) -> Option<Record> needs { std.sys.Fs 
         }
         let .Valid { offset: got, size, .. } = scan(buf, at) else { fail .Corrupt("${s.path}: bad record at byte ${file_at + at}") }
         if got == offset { return .Some(decode_record(buf, at)?) }
+        if got > offset { return .None }
+        at += size
+    }
+    .None
+}
+
+/// The timestamp of record `offset`; reads and checks the record but decodes no strings or body.
+pub fn Log.timestamp_at(log: Log, offset: u64) -> Option<u64> needs { std.sys.Fs } fails { Error } {
+    if offset < log.start() || offset >= log.next_offset() { return .None }
+    if offset >= log.tail_base && !log.tail_pos.is_empty() {
+        let k = offset - log.tail_base
+        if k < log.tail_pos.len() { return .Some(id_record(log.tail, log.tail_pos[k]).timestamp_ms) }
+    }
+    let si = segment_for(log, offset)
+    let s = log.segments.get_view(si) ?? return .None
+    if s.next == s.base { return .None }
+    let pos = mark_for(s, offset)
+    let end = if si + 1 == log.segments.len() && log.has_pending() { log.pending_pos } else { s.size }
+    let read_size: u64 = 1024
+    let buf = std.bytes.Bytes.with_capacity(read_size)
+    let file_at = pos
+    let at: u64 = 0
+    while file_at + at < end {
+        if buf.len() - at < RECORD_HEADER_LEN {
+            buf.consume(at)
+            file_at += at
+            at = 0
+            let _ = read_at(s.fd, file_at + buf.len(), read_size, mut buf)?
+            if buf.len() - at < RECORD_HEADER_LEN { fail .Corrupt("${s.path}: record header past the end of the file") }
+        }
+        let len = std.bytes.load_u32_be(buf, at).to_u64()
+        if buf.len() - at < RECORD_HEADER_LEN + len {
+            buf.consume(at)
+            file_at += at
+            at = 0
+            let need = RECORD_HEADER_LEN + len - buf.len()
+            let _ = read_at(s.fd, file_at + buf.len(), std.num.max(read_size, need), mut buf)?
+            if buf.len() < RECORD_HEADER_LEN + len { fail .Corrupt("${s.path}: record past the end of the file") }
+        }
+        let .Valid { offset: got, size, .. } = scan(buf, at) else { fail .Corrupt("${s.path}: bad record at byte ${file_at + at}") }
+        if got == offset { return .Some(id_record(buf, at).timestamp_ms) }
         if got > offset { return .None }
         at += size
     }
@@ -656,7 +697,7 @@ priv fn read_records(log: Log, from: u64, max_records: u64, max_bytes: u64, ids_
     if from < log.start() || from >= log.next_offset() || max_records == 0 { return out }
     if from >= log.tail_base && !log.tail_pos.is_empty() { return read_tail(log, from, max_records, max_bytes, ids_only, 0, move out)? }
     // A single-record delivery reads only a small chunk around its mark instead of 64 KiB.
-    let read_size = if max_records == 1 { 8192 } else if ids_only { SCAN_CHUNK } else { 65536 }
+    let read_size = if max_records == 1 { 1024 } else if ids_only { SCAN_CHUNK } else { 65536 }
     let buf = std.bytes.Bytes.with_capacity(read_size)
     let body_bytes: u64 = 0
     let want = from
