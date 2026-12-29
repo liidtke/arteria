@@ -211,7 +211,7 @@ arteria ctl purge works-accounting          # drop pending dead letters
 arteria ctl snapshot                        # copy data_dir to backup_dir/arteria-<ms>, consistent
 ```
 
-`arteria tui` is a full-screen terminal dashboard in the same binary (from the `tui/` package): overview with message-rate graphs, topics and queues with sparklines, connected clients, logs, and a command line that runs the `ctl` commands above (`Enter` runs, `Esc` leaves the console, `q` quits). It is a client of the admin API, so it works over SSH or against a container's published admin port:
+`arteria tui` is a full-screen terminal dashboard in the same binary (from the `tui/` package): overview with message-rate graphs, topics and queues with sparklines, connected clients, logs, and a command line that runs the `ctl` commands above (`Enter` runs, `Esc` leaves the console, `q` quits). Its one-second admin polling runs on a background worker, so keyboard input stays responsive while the broker answers slowly. It is a client of the admin API, so it works over SSH or against a container's published admin port:
 
 ```sh
 ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=<admin token> ./arteria tui

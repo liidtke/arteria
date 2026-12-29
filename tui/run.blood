@@ -58,7 +58,47 @@ priv struct TuiSession {
     rt: tui.Runtime<u64>,
     app: App,
     dirty: bool,
-    next_refresh: u64,
+}
+
+priv fn drain_refresh(mut s: TuiSession, results: std.sync.Channel<Result<RefreshSnapshot, str>>) {
+    let any: bool = false
+    loop {
+        match results.try_recv() {
+            .Ok(outcome) => {
+                apply_refresh(mut s.app, move outcome)
+                any = true
+            },
+            .Err(_) => break,
+        }
+    }
+    if any { s.dirty = true }
+}
+
+/// Polls the admin API in the background: never blocks terminal input, refreshes every second,
+/// and wakes the UI through `waker` after queueing a result. `commands` carries manual refreshes;
+/// closing it stops the loop after any request already in flight.
+priv fn refresh_worker(
+    auth_ch: std.sync.Channel<arteria.cli.AdminAuth>,
+    commands: std.sync.Channel<u8>,
+    results: std.sync.Channel<Result<RefreshSnapshot, str>>,
+    stop: std.sync.Atomic<bool>,
+    waker: terminal.Waker,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.TermWakeSys } {
+    let auth: arteria.cli.AdminAuth = try { auth_ch.recv()? } catch { std.sync.ChannelClosed {} => return }
+    loop {
+        match fetch_snapshot(auth, stop) {
+            .None => break,
+            .Some(outcome) => match results.try_send(move outcome) {
+                .Ok(_) => { let _ = waker.wake() },
+                .Err(_) => break,
+            },
+        }
+        match commands.recv_timeout(REFRESH_NS) {
+            .Ok(_) => continue,
+            .Err(std.sync.RecvTimeoutError.Timeout) => continue,
+            .Err(std.sync.RecvTimeoutError.Closed) => break,
+        }
+    }
 }
 
 priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
@@ -82,7 +122,7 @@ priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs {
     false
 }
 
-priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     let cfg = tui.RunConfig { alt_screen: true, mouse: false, kitty: false, probes: true, title: "arteria admin" }
     let host: terminal.Host = tui.open_host(cfg)
     if !host.is_tty() {
@@ -90,50 +130,88 @@ priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll,
         std.sys.Stdio.eprintln("arteria tui: needs a terminal (use ssh -t, or run it from a pty)")
         return 2
     }
+    let wch = terminal.WakeChannel.open()
+    if !wch.is_open() {
+        let status = terminal.WakeChannel.status(wch)
+        terminal.WakeChannel.close(move wch)
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("arteria tui: cannot open the terminal wake channel: $status")
+        return 1
+    }
     let ws = host.size()
     let caps = terminal.caps_from_env()
     let rt = tui.Runtime.new<u64>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
     rt.note_host_size(ws)
     let app = App { admin: admin.clone(), token: token.clone(), width: rt.cols.to_u64(), height: rt.rows.to_u64() }
     append_console_text(mut app, "Arteria admin console. Type help, or any ctl command (status, clients, logs, peek, dlq, redrive, purge, snapshot).", .Info)
-    app.refresh()
-    let s = TuiSession { rt, app, dirty: true, next_refresh: std.u64.saturating_add(host.now(), REFRESH_NS) }
-    let buf: [u8; 256] = [0; 256]
-    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32)
-    loop {
-        if !host.is_tty() { break }
-        if s.rt.modes.want != 0u8 {
-            if !host.apply(mut s.rt.modes) { break }
-        }
-        if s.dirty {
-            let _ = render_tui(mut s.rt, s.app, host.now())
-            if !s.rt.flush(mut host) { break }
-            s.dirty = false
-        }
-        let now: u64 = host.now()
-        if now >= s.next_refresh {
-            s.app.refresh()
-            s.next_refresh = std.u64.saturating_add(host.now(), REFRESH_NS)
-            s.dirty = true
-            continue
-        }
-        let kd: u64 = s.rt.keys.deadline
-        let wait: u64 = if kd != 0 && kd < s.next_refresh { kd } else { s.next_refresh }
-        host.sync_input_deadline(kd)
-        let got: i64 = host.read(wait, mut buf)
-        if got < 0 { break }
-        let is_report: bool = got > 0 && host.last_read_was_report()
-        let slice: [u8] = if got > 0 { buf[0..got.to_u64()] } else { [] }
-        events.clear()
-        s.rt.step_host_bytes(slice, is_report, host.now(), mut events)
-        if step_events(mut s, events.view_of()) { break }
+    let commands = std.sync.Channel.new<u8>(1)
+    let results = std.sync.Channel.new<Result<RefreshSnapshot, str>>(0)
+    let auth_ch = std.sync.Channel.new<arteria.cli.AdminAuth>(1)
+    let stop = std.sync.Atomic.new<bool>(false)
+    let queued = auth_ch.try_send(arteria.cli.AdminAuth { admin: admin.clone(), token: token.clone() })
+    if queued.is_err() {
+        std.sync.Channel.release<u8>(move commands)
+        std.sync.Channel.release<Result<RefreshSnapshot, str>>(move results)
+        std.sync.Channel.release<arteria.cli.AdminAuth>(move auth_ch)
+        terminal.WakeChannel.close(move wch)
+        let _ = terminal.Host.close(move host)
+        std.sys.Stdio.eprintln("arteria tui: cannot queue the initial refresh")
+        return 1
     }
+    let waker: terminal.Waker = wch.waker()
+    let s = TuiSession { rt, app, dirty: true }
+    let scratch: [u8; 512] = [0; 512]
+    let events: Vec<terminal.Event> = Vec.with_capacity<terminal.Event>(32)
+    scope {
+        let worker = fork {
+            refresh_worker(auth_ch, commands, results, stop, waker)
+        }
+        loop {
+            if !host.is_tty() { break }
+            if s.rt.modes.want != 0u8 {
+                if !host.apply(mut s.rt.modes) { break }
+            }
+            if s.app.refresh_requested {
+                s.app.refresh_requested = false
+                let _ = commands.try_send(0u8)
+            }
+            drain_refresh(mut s, results)
+            if s.dirty {
+                let _ = render_tui(mut s.rt, s.app, host.now())
+                if !s.rt.flush(mut host) { break }
+                s.dirty = false
+            }
+            let deadline: u64 = s.rt.keys.wait_deadline(0u64)
+            let ready: i32 = s.rt.poll_host(mut host, wch, deadline, mut scratch)
+            if ready < 0 { break }
+            let now: u64 = host.now()
+            events.clear()
+            s.rt.step_bytes([], now, mut events)
+            if step_events(mut s, events.view_of()) { break }
+            let w = s.rt.cols.to_u64()
+            let h = s.rt.rows.to_u64()
+            if s.app.width != w || s.app.height != h {
+                s.app.width = w
+                s.app.height = h
+                clamp_all(mut s.app)
+                s.dirty = true
+            }
+        }
+        stop.store(true, std.sync.Ordering.Release)
+        commands.close()
+        let _ = std.tasks.Task.join(move worker)
+    }
+    terminal.WakeChannel.close(move wch)
+    let _ = std.sync.Channel.into_vec<Result<RefreshSnapshot, str>>(move results)
+    let _ = std.sync.Channel.into_vec<u8>(move commands)
+    std.sync.Channel.close(auth_ch)
+    let _ = std.sync.Channel.into_vec<arteria.cli.AdminAuth>(move auth_ch)
     terminal.Host.close(move host).to_u8()
 }
 
 /// Runs `arteria tui` with the arguments after `tui`, with the terminal host provided by the
 /// binary's `main`, and returns the exit status.
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     let parsed: Result<TuiArgs, TuiError> = try { parse_tui_args(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))? }
     match parsed {
         .Ok(a) => run_tui(a.admin, a.token),

@@ -118,7 +118,7 @@ pub fn App.on_event(mut u: App, ev: terminal.Event) -> bool needs { std.sys.Net,
         return false
     }
     if code == 'q' { return true }
-    if code == 'r' { u.refresh(); return false }
+    if code == 'r' { u.refresh_requested = true; return false }
     if code >= '1' && code <= '6' {
         u.tab = tab_of((code - '1').to_u64())
         clamp_all(mut u)

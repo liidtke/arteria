@@ -84,7 +84,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         return arteria.cli.run_cli(args[1..])
     }
     if args[0] == "tui" {
-        return provide { terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { arteria.dashboard.run_cli(args[1..]) }
+        return provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup } { arteria.dashboard.run_cli(args[1..]) }
     }
     std.sys.Stdio.eprintln(USAGE)
     2

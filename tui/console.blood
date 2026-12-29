@@ -98,12 +98,8 @@ priv fn execute_console(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.C
         return
     }
     if input == "refresh" || input == "r" {
-        u.refresh()
-        if u.connected {
-            append_console_text(mut u, "refreshed", .Info)
-        } else {
-            append_console_text(mut u, "refresh failed: ${u.error}", .Error)
-        }
+        u.refresh_requested = true
+        append_console_text(mut u, "refreshing...", .Info)
         return
     }
     if input == "quit" || input == "exit" {

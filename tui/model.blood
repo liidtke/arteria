@@ -81,6 +81,8 @@ struct App {
     height: u64 = 24,
     connected: bool = false,
     error: str = "",
+    /// Set by `r` or the console `refresh` command for the runtime to send to the poll worker.
+    refresh_requested: bool = false,
     last_sample_ns: u64 = 0,
     topics: Vec<TopicRow> = [],
     subs: Vec<SubRow> = [],
@@ -126,6 +128,48 @@ priv const CONSOLE_MAX_HISTORY: u64 = 200
 /// The list at `path`; a failure names `label`, the panel it was for.
 priv fn fetch_json<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Vec<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { arteria.cli.CliError } {
     try { arteria.cli.decode_json<Vec<T>>(arteria.cli.admin_ok(a, "GET", path)?)? } catch { arteria.cli.CliError { text } => fail arteria.cli.CliError { text: "$label: $text" } }
+}
+
+/// The four panels fetched together by one refresh.
+priv struct RefreshSnapshot {
+    topics: Vec<arteria.cli.TopicInfo>,
+    subs: Vec<arteria.cli.SubscriptionInfo>,
+    clients: Vec<arteria.cli.ClientInfo>,
+    logs: Vec<arteria.cli.LogEntry>,
+}
+
+priv fn fetch_panel<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Result<Vec<T>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let got: Result<Vec<T>, arteria.cli.CliError> = try fetch_json<T>(a, path, label)
+    match got {
+        .Ok(v) => .Ok(move v),
+        .Err(e) => .Err(e.text.clone()),
+    }
+}
+
+/// Fetches one snapshot of every panel, returning `.None` once `stop` is set so a slow admin
+/// server cannot keep a background poller alive after the dashboard exits.
+priv fn fetch_snapshot(auth: arteria.cli.AdminAuth, stop: std.sync.Atomic<bool>) -> Option<Result<RefreshSnapshot, str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if stop.load(std.sync.Ordering.Acquire) { return .None }
+    let topics = match fetch_panel<arteria.cli.TopicInfo>(auth, "/api/topics", "topics") {
+        .Ok(v) => move v,
+        .Err(e) => return .Some(.Err(move e)),
+    }
+    if stop.load(std.sync.Ordering.Acquire) { return .None }
+    let subs = match fetch_panel<arteria.cli.SubscriptionInfo>(auth, "/api/subscriptions", "subscriptions") {
+        .Ok(v) => move v,
+        .Err(e) => return .Some(.Err(move e)),
+    }
+    if stop.load(std.sync.Ordering.Acquire) { return .None }
+    let clients = match fetch_panel<arteria.cli.ClientInfo>(auth, "/api/clients", "clients") {
+        .Ok(v) => move v,
+        .Err(e) => return .Some(.Err(move e)),
+    }
+    if stop.load(std.sync.Ordering.Acquire) { return .None }
+    let logs = match fetch_panel<arteria.cli.LogEntry>(auth, "/api/logs?count=300", "logs") {
+        .Ok(v) => move v,
+        .Err(e) => return .Some(.Err(move e)),
+    }
+    return .Some(.Ok(RefreshSnapshot { topics, subs, clients, logs }))
 }
 
 priv fn rate_of(delta: u64, dt_ms: u64) -> u64 {
@@ -262,27 +306,20 @@ priv fn clamp_all(mut u: App) {
     if u.console_scroll > cmax { u.console_scroll = cmax }
 }
 
-/// Pulls every panel from the admin server and advances the one-second rate samples.
-pub fn App.refresh(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let auth = arteria.cli.AdminAuth { admin: u.admin.clone(), token: u.token.clone() }
-    let fetched: Result<(Vec<arteria.cli.TopicInfo>, Vec<arteria.cli.SubscriptionInfo>, Vec<arteria.cli.ClientInfo>, Vec<arteria.cli.LogEntry>), arteria.cli.CliError> = try {
-        let topics = fetch_json<arteria.cli.TopicInfo>(auth, "/api/topics", "topics")?
-        let subs = fetch_json<arteria.cli.SubscriptionInfo>(auth, "/api/subscriptions", "subscriptions")?
-        let clients = fetch_json<arteria.cli.ClientInfo>(auth, "/api/clients", "clients")?
-        let logs = fetch_json<arteria.cli.LogEntry>(auth, "/api/logs?count=300", "logs")?
-        (topics, subs, clients, logs)
-    }
-    let (topics, subs, clients, logs) = match move fetched {
-        .Ok(all) => move all,
+/// Applies one fetched snapshot and advances the one-second rate samples.
+priv fn apply_refresh(mut u: App, move outcome: Result<RefreshSnapshot, str>) {
+    let snapshot = match move outcome {
+        .Ok(s) => move s,
         .Err(e) => {
             u.connected = false
-            u.error = e.text.clone()
+            u.error = e.clone()
             return
         },
     }
     let now = std.perf.now_ns()
     let dt_ms = if u.last_sample_ns > 0 && now > u.last_sample_ns { (now - u.last_sample_ns) / NS_PER_MS } else { 0 }
     u.last_sample_ns = now
+    let RefreshSnapshot { topics, subs, clients, logs } = move snapshot
     update_topics(mut u, topics.view_of(), dt_ms)
     update_subs(mut u, subs.view_of(), dt_ms)
     u.clients = clients

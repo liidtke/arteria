@@ -119,3 +119,24 @@ test "tui console quoting and wrapping" {
     assert wrapped.len() == 2 && wrapped[0] == "abcdefgh" && wrapped[1] == "ij"
     assert console_help().contains("redrive SUBSCRIPTION") && console_help().contains("snapshot")
 }
+
+test "tui applies background refresh snapshots and keeps old data on failure" {
+    let u = App { admin: "127.0.0.1:5681", token: "ops" }
+    let snapshot = RefreshSnapshot {
+        topics: [arteria.cli.TopicInfo { name: "Orders", partitions: 2, messages: 10, bytes: 2048, max_bytes: 0, max_age_ms: 0, published: 100, expired: 0 }],
+        subs: [arteria.cli.SubscriptionInfo { name: "workers", topics: ["Orders"], mode: "shared", max_attempts: 5, lag: 3, in_flight: 1, retrying: 0, consumers: 1, delivered: 40, dead_lettered: 0, dead_letters: 0 }],
+        clients: [arteria.cli.ClientInfo { id: 7, name: "app", token: "ops", state: "ready", connected_ms: 100, unconfirmed: 0, subscriptions: ["workers"] }],
+        logs: [arteria.cli.LogEntry { seq: 1, ts_ms: 1000, level: "info", msg: "started", line: "ts=1000 started" }],
+    }
+    apply_refresh(mut u, Result.Ok(move snapshot))
+    assert u.connected && u.error == ""
+    assert u.topics.len() == 1 && u.topics[0].name == "Orders" && u.topics[0].published == 100
+    assert u.subs.len() == 1 && u.subs[0].lag == 3
+    assert u.clients.len() == 1 && u.clients[0].name == "app"
+    assert u.logs.len() == 1 && u.logs[0].msg == "started"
+    apply_refresh(mut u, Result.Err("broker is down"))
+    assert !u.connected && u.error == "broker is down"
+    assert u.topics.len() == 1 && u.subs.len() == 1 && u.clients.len() == 1 && u.logs.len() == 1
+    u.refresh_requested = true
+    assert u.refresh_requested
+}

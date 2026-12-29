@@ -10,6 +10,6 @@ Package {
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },
     ]
-    caps: [.Net, .Env, .Stdio]
-    test_caps: [.Net, .Env, .Stdio]
+    caps: [.Net, .Env, .Stdio, .Scheduler]
+    test_caps: [.Net, .Env, .Stdio, .Scheduler]
 }

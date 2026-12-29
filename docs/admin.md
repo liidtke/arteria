@@ -65,7 +65,7 @@ A node is named by its cluster id, or by its admin address outside a cluster. A 
 
 ## `arteria tui`
 
-`arteria tui [--admin ADDR:PORT] [--token TOKEN]` opens a full-screen terminal dashboard, styled like an `s-tui`/RabbitMQ management view: an orange brand and tab bar, bordered panels, colored rates and Unicode block charts. It polls the admin API once per second and keeps 90 seconds of rate history locally.
+`arteria tui [--admin ADDR:PORT] [--token TOKEN]` opens a full-screen terminal dashboard, styled like an `s-tui`/RabbitMQ management view: an orange brand and tab bar, bordered panels, colored rates and Unicode block charts. It polls the admin API once per second on a background worker (waking the terminal loop through its wake channel), so slow admin answers never stall keyboard input, and keeps 90 seconds of rate history locally.
 
 It is a client only. Run it in one of these ways:
 
