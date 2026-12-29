@@ -1,0 +1,172 @@
+/// Offline tests for the Blood client: configuration helpers and scripted loopback exchanges.
+namespace arteria.client
+
+test "Address parses host:port and the default port" {
+    let a = Address.parse("127.0.0.1:5680")?
+    assert a.host == "127.0.0.1" && a.port == 5680
+    let b = Address.parse("broker.internal")?
+    assert b.host == "broker.internal" && b.port == 5680
+    let c = Address.parse("[::1]:9999")?
+    assert c.host == "::1" && c.port == 9999
+    assert Address.text(c) == "[::1]:9999"
+}
+
+test "Address rejects malformed addresses" {
+    let a: Option<Address> = match (try Address.parse("host:0")) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+    assert a.is_none()
+    let b: Option<Address> = match (try Address.parse("host:notaport")) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+    assert b.is_none()
+    let c: Option<Address> = match (try Address.parse("")) {
+        .Ok(x) => .Some(x),
+        .Err(_) => .None,
+    }
+    assert c.is_none()
+}
+
+/// The reply the scripted peer sends for one client frame.
+priv fn fake_reply(move f: arteria.wire.Frame) -> Option<arteria.wire.Frame> {
+    let corr = f.corr
+    match move f.body {
+        .Hello { .. } => .Some(arteria.wire.Frame {
+            corr,
+            body: .Welcome { version: arteria.wire.VERSION, features: 0, max_frame: 1_114_112, max_inflight: 256, heartbeat_ms: 10_000 },
+        }),
+        .Ping => .Some(arteria.wire.Frame { corr, body: .Pong }),
+        .Publish(messages) => {
+            let outcomes: Vec<arteria.wire.Outcome> = []
+            for k in 0..messages.len() {
+                outcomes.push(arteria.wire.Outcome { code: 0, partition: 0, offset: k })
+            }
+            .Some(arteria.wire.Frame { corr, body: .Confirm(outcomes) })
+        },
+        _ => if corr != 0 { .Some(arteria.wire.Frame { corr, body: .Ok }) } else { .None },
+    }
+}
+
+/// Answers one client connection's frames until it closes.
+priv fn fake_peer(peer: std.os.Fd) needs { std.sys.Net } {
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    let out = std.bytes.Bytes.with_capacity(512)
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(peer, mut inbox, 4096)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(n) = got else { break }
+        if n == 0 { break }
+        let at: u64 = 0
+        loop {
+            let measured: Option<Option<u64>> = try { .Some(arteria.wire.frame_len(inbox.view_of()[at..], 1_114_112)?) } catch { arteria.wire.Error { .. } => .None }
+            let .Some(.Some(size)) = measured else { break }
+            let decoded: Option<arteria.wire.Frame> = try { .Some(arteria.wire.decode(inbox.view_of()[at..at + size])?) } catch { arteria.wire.Error { .. } => .None }
+            let .Some(frame) = decoded else { break }
+            at += size
+            if fake_reply(move frame) is .Some(reply) {
+                out.clear()
+                let encoded: Option<()> = try { arteria.wire.encode(reply, mut out)?; .Some(()) } catch { arteria.wire.Error { .. } => .None }
+                if encoded.is_some() {
+                    let sent: Option<()> = try { std.sys.Net.send(peer, out.view_of())?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+                    if sent.is_none() { return }
+                }
+            }
+        }
+        if at > 0 { inbox.consume(at) }
+    }
+}
+
+/// Accepts `clients` connections on `listener`, answers each until it closes, then closes the listener.
+priv fn fake_broker(move listener: std.os.Fd, clients: u64) needs { std.sys.Net } {
+    for _ in 0..clients {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(peer) = accepted else { break }
+        fake_peer(peer)
+        std.sys.Net.close_quiet(move peer)
+    }
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// A loopback listener on an ephemeral port, closing it if the port lookup fails.
+priv fn loopback_listener() -> Option<(std.os.Fd, u16)> needs { std.sys.Net } {
+    let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => return .None }
+    let port = try { std.sys.Net.local_port(listener)? } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Net.close_quiet(move listener)
+            return .None
+        },
+    }
+    .Some((listener, port))
+}
+
+test "default client config and connection state" {
+    provide { std.sys.Host } {
+        let cfg = Config.default()
+        assert cfg.nodes.len() == 1 && cfg.nodes[0].host == "127.0.0.1" && cfg.nodes[0].port == 5680
+        let c = Client.new(cfg)
+        assert !c.is_connected()
+        Client.close(move c)
+    }
+}
+
+test "Conn session and ping against a scripted loopback peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_broker(std.os.from_raw(listener_raw), 1) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let cfg = Config { nodes: [Address { host: "127.0.0.1", port }], name: "offline", token: "tok" }
+            let conn = Conn.open(Address { host: "127.0.0.1", port }, cfg)?
+            let ran: Result<(), Error> = try {
+                let session = conn.session()
+                assert session.max_frame == 1_114_112 && session.max_inflight == 256 && session.heartbeat_ms == 10_000
+                conn.ping()?
+            }
+            conn.close()
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "Client send, credit, ack_many, extend, ping and unsubscribe against a scripted loopback peer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_broker(std.os.from_raw(listener_raw), 1) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let c = Client.new(Config { nodes: [Address { host: "127.0.0.1", port }], name: "offline", token: "tok" })
+            let ran: Result<(), Error> = try {
+                assert !c.is_connected()
+                let outcome = c.send("T", std.bytes.of_str("hello"), "", [])?
+                assert outcome.code == 0 && outcome.partition == 0 && outcome.offset == 0
+                assert c.is_connected()
+                c.subscribe("s", 4)?
+                c.credit("s", 8)?
+                let tags: Vec<u64> = [1, 2]
+                c.ack_many(move tags)?
+                c.extend(1, 5_000)?
+                c.ping()?
+                c.unsubscribe("s")?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}

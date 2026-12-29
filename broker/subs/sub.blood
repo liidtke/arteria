@@ -45,7 +45,7 @@ priv fn Stream.ready_has(s: Stream, o: u64) -> bool {
     if s.ready is .Some(b) {
         let q = std.Box.view(b)
         for i in 0..q.len() {
-            if q.get(i) is .Some(v) && v.to_owned() == o { return true }
+            if q.get(i) is .Some(v) && v == o { return true }
         }
     }
     false
@@ -56,7 +56,7 @@ priv fn Stream.ready_offsets(s: Stream) -> Vec<u64> {
     if s.ready is .Some(b) {
         let q = std.Box.view(b)
         for i in 0..q.len() {
-            if q.get(i) is .Some(v) { out.push(v.to_owned()) }
+            if q.get(i) is .Some(v) { out.push(v) }
         }
     }
     out

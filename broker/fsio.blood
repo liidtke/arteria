@@ -47,7 +47,10 @@ pub fn read_at(raw: i32, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 ne
     }
 }
 
-/// `fdatasync`: the file's bytes and size are durable.
+/// Flushes the file's data through `SyncMode.Ordered`: `fdatasync` on Linux and
+/// `F_BARRIERFSYNC` on macOS. On macOS this orders writes at the filesystem layer without the
+/// drive-cache flush of `SyncMode.Stable` (`F_FULLFSYNC`), so a power loss can lose writes that
+/// `Stable` would preserve; Linux's `fdatasync` already reaches stable storage.
 pub fn sync(raw: i32) needs { std.sys.Fs } fails { std.sys.IoError } {
     let f = std.os.from_raw(raw)
     let done: Result<(), std.sys.IoError> = try std.sys.Fs.sync(f, .Ordered)

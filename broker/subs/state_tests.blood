@@ -255,14 +255,6 @@ priv fn state_crash_run(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk
     crashes
 }
 
-/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
-priv fn full_state_matrix() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("ARTERIA_TEST_FULL") {
-        .Some(v) => v == "1" || v == "true",
-        .None => false,
-    }
-}
-
 priv const STATE_CRASH_SEEDS_FAST: u64 = 8
 priv const STATE_CRASH_SEEDS_FULL: u64 = 40
 priv const CHECKPOINT_OPS_FAST: u64 = 20
@@ -270,7 +262,7 @@ priv const CHECKPOINT_OPS_FULL: u64 = 60
 
 test "crashes keep every synced outcome and invent none" {
     let crashes: u64 = 0
-    let full = provide { std.sys.Host } { full_state_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let seeds: u64 = if full { STATE_CRASH_SEEDS_FULL } else { STATE_CRASH_SEEDS_FAST }
     for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
@@ -311,7 +303,7 @@ priv fn checkpoint_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs } fails 
 
 test "a checkpoint that fails partway leaves the journal appendable" {
     let failed: u64 = 0
-    let full = provide { std.sys.Host } { full_state_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let ops: u64 = if full { CHECKPOINT_OPS_FULL } else { CHECKPOINT_OPS_FAST }
     for k in 1..ops {
         provide { std.sim.SimDisk, std.sys.SimFs } {

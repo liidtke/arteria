@@ -20,17 +20,9 @@ test "drop_below cuts spans at the start" {
     assert s.len() == 0 && s.spans_view().is_empty()
 }
 
-/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
-priv fn full_ranges_matrix() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("ARTERIA_TEST_FULL") {
-        .Some(v) => v == "1" || v == "true",
-        .None => false,
-    }
-}
-
 /// Random inserts, front takes and drops against a plain `Set`.
 test "a range set behaves like a set of offsets" {
-    let full = provide { std.sys.Host } { full_ranges_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let seeds: u64 = if full { 60 } else { 6 }
     for seed in 1..seeds {
         let x: u64 = seed * 2_654_435_761 + 1

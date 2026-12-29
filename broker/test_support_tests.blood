@@ -1,0 +1,10 @@
+/// Shared test toggles (`namespace arteria`).
+namespace arteria
+
+/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
+pub fn full_test_matrix() -> bool needs { std.sys.Env } {
+    match std.sys.Env.var("ARTERIA_TEST_FULL") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+}

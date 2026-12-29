@@ -7,5 +7,5 @@ Package {
         Dep { name: "arteria.wire", source: .Path { path: "../../wire" }, caps: [] },
     ]
     caps: [.Net, .Clock, .Random]
-    test_caps: [.Net, .Clock, .Random, .Env]
+    test_caps: [.Net, .Clock, .Random, .Env, .Scheduler]
 }

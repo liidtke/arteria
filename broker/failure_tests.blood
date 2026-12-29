@@ -14,14 +14,6 @@ priv const FAULT_OPS_FAST: u64 = 40
 priv const PUBLISH_FAULT_OPS_FAST: u64 = 100
 priv const REDRIVE_FAULT_OPS_FAST: u64 = 60
 
-/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
-priv fn full_failure_matrix() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("ARTERIA_TEST_FULL") {
-        .Some(v) => v == "1" || v == "true",
-        .None => false,
-    }
-}
-
 priv fn no_faults() needs { std.sim.Disk } {
     std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
 }
@@ -106,7 +98,7 @@ priv fn fsync_run(k: u64) -> FsyncRun needs { std.sim.TapeCtrl, std.sim.Disk, st
 test "a failed group fsync refuses only its topic's messages, hides them and forgets their ids" {
     let refusing: u64 = 0
     let mixed: u64 = 0
-    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let full = provide { std.sys.Host } { full_test_matrix() }
     let ops: u64 = if full { PUBLISH_FAULT_OPS } else { PUBLISH_FAULT_OPS_FAST }
     for k in 1..ops {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
@@ -144,7 +136,7 @@ priv fn declare_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.
 
 test "a declare whose topology.json cannot be written is undone, so a retry saves it" {
     let refused: u64 = 0
-    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let full = provide { std.sys.Host } { full_test_matrix() }
     let ops: u64 = if full { FAULT_OPS } else { FAULT_OPS_FAST }
     for k in 1..ops {
         provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
@@ -180,7 +172,7 @@ priv fn journal_run(k: u64) -> u64 needs { std.sim.TapeCtrl, std.sim.Disk, std.s
 }
 
 test "a failed journal write keeps its changes for the next one" {
-    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let full = provide { std.sys.Host } { full_test_matrix() }
     let ops: u64 = if full { FAULT_OPS } else { FAULT_OPS_FAST }
     for k in 1..ops {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
@@ -316,7 +308,7 @@ priv fn redrive_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.
 
 test "a redrive that fails partway can run again without copying a dead letter twice" {
     let failed: u64 = 0
-    let full = provide { std.sys.Host } { full_failure_matrix() }
+    let full = provide { std.sys.Host } { full_test_matrix() }
     let ops: u64 = if full { REDRIVE_FAULT_OPS } else { REDRIVE_FAULT_OPS_FAST }
     for k in 1..ops {
         provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {

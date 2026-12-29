@@ -167,20 +167,12 @@ priv fn trial(mut t: std.Tape) -> str {
     drain(mut w)
 }
 
-/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
-priv fn full_sub_property() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("ARTERIA_TEST_FULL") {
-        .Some(v) => v == "1" || v == "true",
-        .None => false,
-    }
-}
-
 /// Trials in the default run and in the full CI matrix.
 priv const PROPERTY_TRIALS_FAST: u64 = 40
 priv const PROPERTY_TRIALS_FULL: u64 = 400
 
 test "no message is lost, finished twice, delivered out of order or past its attempts" {
-    let full = provide { std.sys.Host } { full_sub_property() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let trials: u64 = if full { PROPERTY_TRIALS_FULL } else { PROPERTY_TRIALS_FAST }
     verify.property(.{ name: "subscription", seed: 11, trials }) { mut t =>
         trial(mut t) == ""

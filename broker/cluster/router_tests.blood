@@ -20,14 +20,6 @@ priv const CRASH_SEEDS: u64 = 8
 priv const SIM_SEEDS_FAST: u64 = 3
 priv const CRASH_SEEDS_FAST: u64 = 2
 
-/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
-priv fn full_router_matrix() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("ARTERIA_TEST_FULL") {
-        .Some(v) => v == "1" || v == "true",
-        .None => false,
-    }
-}
-
 priv fn nodes_of(n: u64) -> Vec<arteria.ClusterNode> {
     [arteria.ClusterNode { id: NODE_IDS[i], addr: "127.0.0.1", port: (5680 + i).to_u16() } for i in 0..n]
 }
@@ -547,7 +539,7 @@ priv fn next_rand(seed: u64) -> u64 {
 /// with every link back, every confirmed message has been delivered and nothing is left.
 test "random link failures keep credit and lose no confirmed message" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
-        let full = provide { std.sys.Host } { full_router_matrix() }
+        let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let sim_seeds: u64 = if full { SIM_SEEDS } else { SIM_SEEDS_FAST }
         for seed in 1..sim_seeds + 1 {
             let s = sim(3)?
@@ -775,7 +767,7 @@ priv fn power_cut(seed: u64, sync: arteria.SyncPolicy) -> CrashOutcome needs { s
 
 test "a power loss of every node keeps every message they confirmed" {
     let again: u64 = 0
-    let full = provide { std.sys.Host } { full_router_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let crash_seeds: u64 = if full { CRASH_SEEDS } else { CRASH_SEEDS_FAST }
     for seed in 0..crash_seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {
@@ -791,7 +783,7 @@ test "a power loss of every node keeps every message they confirmed" {
 test "without fsync the same power loss loses confirmed messages" {
     // So the test above fails when confirms do not wait for the disk.
     let lost: u64 = 0
-    let full = provide { std.sys.Host } { full_router_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let crash_seeds: u64 = if full { CRASH_SEEDS } else { CRASH_SEEDS_FAST }
     for seed in 0..crash_seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.PoolTasks } {

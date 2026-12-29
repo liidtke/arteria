@@ -450,14 +450,6 @@ priv fn crash_run(seed: u64, opts: Options) -> u64 needs { std.sim.TapeCtrl, std
     crashes
 }
 
-/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
-priv fn full_log_matrix() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("ARTERIA_TEST_FULL") {
-        .Some(v) => v == "1" || v == "true",
-        .None => false,
-    }
-}
-
 /// Seeds in each crash matrix in the default and full runs.
 priv const CRASH_SEEDS_FAST: u64 = 8
 priv const CRASH_SEEDS_FULL: u64 = 40
@@ -466,7 +458,7 @@ priv const TAIL_SEEDS_FULL: u64 = 30
 
 test "crashes keep every synced record and nothing torn" {
     let crashes: u64 = 0
-    let full = provide { std.sys.Host } { full_log_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let seeds: u64 = if full { CRASH_SEEDS_FULL } else { CRASH_SEEDS_FAST }
     for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
@@ -478,7 +470,7 @@ test "crashes keep every synced record and nothing torn" {
 
 test "crashes across segment rolls keep every synced record" {
     let crashes: u64 = 0
-    let full = provide { std.sys.Host } { full_log_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let seeds: u64 = if full { CRASH_SEEDS_FULL } else { CRASH_SEEDS_FAST }
     for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
@@ -490,7 +482,7 @@ test "crashes across segment rolls keep every synced record" {
 
 test "crashes with torn sectors keep every synced record" {
     let crashes: u64 = 0
-    let full = provide { std.sys.Host } { full_log_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let seeds: u64 = if full { CRASH_SEEDS_FULL } else { CRASH_SEEDS_FAST }
     for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {
@@ -569,7 +561,7 @@ priv fn tail_run(seed: u64) -> u64 needs { std.sim.TapeCtrl, std.sys.Fs } fails 
 
 test "the tail cache reads what the disk holds through rolls, rollbacks and retention" {
     let reads: u64 = 0
-    let full = provide { std.sys.Host } { full_log_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     let seeds: u64 = if full { TAIL_SEEDS_FULL } else { TAIL_SEEDS_FAST }
     for seed in 0..seeds {
         provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs } {

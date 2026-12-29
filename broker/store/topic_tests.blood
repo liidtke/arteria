@@ -184,16 +184,8 @@ priv fn crash_seeds(from: u64, to: u64) -> u64 fails { Error } {
     crashes
 }
 
-/// Whether the full property/crash matrices run (`ARTERIA_TEST_FULL=1` in CI).
-priv fn full_topic_matrix() -> bool needs { std.sys.Env } {
-    match std.sys.Env.var("ARTERIA_TEST_FULL") {
-        .Some(v) => v == "1" || v == "true",
-        .None => false,
-    }
-}
-
 test "topics flushed together keep every record after a crash" {
-    let full = provide { std.sys.Host } { full_topic_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     if full {
         assert crash_seeds(0, 4)? > 5
     } else {
@@ -202,7 +194,7 @@ test "topics flushed together keep every record after a crash" {
 }
 
 test "topics flushed together keep every record after a crash, more seeds" {
-    let full = provide { std.sys.Host } { full_topic_matrix() }
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
     if !full { return }
     assert crash_seeds(4, 8)? > 5
 }

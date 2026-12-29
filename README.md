@@ -22,7 +22,7 @@ One binary, one TOML file and one data directory. Durable topics, fanout and com
 
 ### Prerequisites
 
-- [Blood](https://github.com/anomalyco/blood/releases) toolchain **0.0.25**. Check with `blood --version`.
+- [Blood](https://github.com/anomalyco/blood/releases) toolchain **0.0.26**. Check with `blood --version`.
 - Docker or Podman if you prefer the container image.
 
 ### Build and run
@@ -78,7 +78,7 @@ Environment variables override the config file ([`deploy/container.toml`](deploy
 | `ARTERIA_ADMIN_TOKEN` | Adds a plain admin token named `admin` for `/api/*`, `arteria ctl` and `arteria tui` |
 | `ARTERIA_CLUSTER_TOKEN` | Plain peer token for `[cluster]` nodes |
 
-The root [`Dockerfile`](Dockerfile) builds the binary from source (Blood 0.0.25 by default; override with `--build-arg BLOOD_VERSION=...`) and runs it as the unprivileged `arteria` user with `/data` as a volume and a `/health` healthcheck on the admin port. It ships no tokens. Once published by [`.github/workflows/container.yml`](.github/workflows/container.yml), it can also be pulled as `aldoliidtke/arteria` (`latest` from the default branch, version tags from `v*` tags; set repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`).
+The root [`Dockerfile`](Dockerfile) builds the binary from source (Blood 0.0.26 by default; override with `--build-arg BLOOD_VERSION=...`) and runs it as the unprivileged `arteria` user with `/data` as a volume and a `/health` healthcheck on the admin port. It ships no tokens. Once published by [`.github/workflows/container.yml`](.github/workflows/container.yml), it can also be pulled as `aldoliidtke/arteria` (`latest` from the default branch, version tags from `v*` tags; set repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`).
 
 The admin port has no TLS; publish it on `127.0.0.1` only or keep it on a private network. If you disable the admin listener, disable the healthcheck with `--no-healthcheck`.
 
@@ -97,7 +97,7 @@ topic PaymentConfirmed
 - **Competing consumers:** inside one subscription, each message goes to one consumer. Run more app instances with the same subscription name; they share the work.
 - **Ordering:** `shared` mode (default) maximizes throughput. `ordered` mode keeps per-partition order, with the partition determined by `xxh64(key) % partitions`.
 - **Retries and dead letters:** failed deliveries retry with backoff (`max_attempts` default 5), then go to `$dlq.<subscription>`. `NACK(dead)` dead-letters immediately.
-- **Sync policies:** `interval` (default) confirms once written and fsyncs every 100 ms; `group` fsyncs before confirming; `off` is for tests and throwaway data.
+- **Sync policies:** `interval` (default) confirms once written and fsyncs every 100 ms; `group` fsyncs before confirming; `off` is for tests and throwaway data. File flushes use `SyncMode.Ordered` (`fdatasync` on Linux, `F_BARRIERFSYNC` on macOS): on macOS that is cheaper than `SyncMode.Stable` (`F_FULLFSYNC`) but does not force the drive's own write cache, so a power loss can lose recent confirmed writes; use Linux or accept that trade-off when macOS power-loss durability matters.
 - **Flow control:** consumers use credit windows; producers are bounded by `max_inflight`; every limit has an explicit config key.
 
 ## Use it
@@ -176,7 +176,7 @@ Arteria is a practical example of the new [Blood](https://github.com/anomalyco/b
 workspace.blood
 Workspace {
     members: ["wire", "broker", "ctl", "tui", "client/blood"]
-    toolchain: "0.0.25"
+    toolchain: "0.0.26"
 }
 ```
 
@@ -191,7 +191,7 @@ blood build arteria.main -o arteria     # broker binary
 ```
 
 - **Why Blood fits:** explicit capabilities for file and network I/O, linear types for the client connection, deterministic single-threaded state, and a small native binary with no runtime to deploy.
-- **Version pinning:** Blood is pre-alpha with no back-compat before 1.0, so Arteria pins toolchain `0.0.25` in `workspace.blood`. Upgrade deliberately.
+- **Version pinning:** Blood is pre-alpha with no back-compat before 1.0, so Arteria pins toolchain `0.0.26` in `workspace.blood`. Upgrade deliberately.
 - **Getting started with Blood:** install from the [Blood releases](https://github.com/anomalyco/blood/releases), run `blood --version`, then `blood guide` for the language and workflow. The repo's [`.kiro/skills/blood/`](.kiro/skills/blood/SKILL.md) skill documents the language rules used here.
 
 ## Operate it
@@ -329,7 +329,7 @@ Known boundaries:
 - **At-least-once, not exactly-once.** Handlers should be idempotent; producer deduplication softens retries and outbox replays within its window.
 - **`sync = "interval"`** can lose the last interval on a machine crash (power loss or kernel panic); a broker crash loses nothing. Use `sync = "group"` when every confirm must survive power loss.
 - **No automatic replication/failover.** A node's stored messages stay on that node until it returns; use `arteria ctl snapshot` for backups.
-- **Blood is pre-alpha** with no back-compat before 1.0. Arteria pins toolchain `0.0.25`.
+- **Blood is pre-alpha** with no back-compat before 1.0. Arteria pins toolchain `0.0.26`.
 
 ## License
 

@@ -20,6 +20,17 @@ test "the example config parses" {
     }
 }
 
+test "the container config parses and matches the defaults" {
+    provide { std.sys.Host } {
+        let path = if std.sys.Fs.exists("deploy/container.toml")? { "deploy/container.toml" } else { "../deploy/container.toml" }
+        let cfg = Config.load(path)?
+        assert cfg.addr == "0.0.0.0" && cfg.port == 5680
+        assert cfg.admin_addr == "0.0.0.0" && cfg.admin_port == 5681
+        assert cfg.data_dir == "/data"
+        assert cfg == Config { addr: "0.0.0.0", admin_addr: "0.0.0.0", data_dir: "/data", ..Config {} }
+    }
+}
+
 test "topics, subscriptions and limits are read" {
     let text = """
         listen = "0.0.0.0:6000"

@@ -485,31 +485,3 @@ priv fn handshake(mut conn: Conn, cfg: Config)
         },
     }
 }
-
-test "Address parses host:port and the default port" {
-    let a = Address.parse("127.0.0.1:5680")?
-    assert a.host == "127.0.0.1" && a.port == 5680
-    let b = Address.parse("broker.internal")?
-    assert b.host == "broker.internal" && b.port == 5680
-    let c = Address.parse("[::1]:9999")?
-    assert c.host == "::1" && c.port == 9999
-    assert Address.text(c) == "[::1]:9999"
-}
-
-test "Address rejects malformed addresses" {
-    let a: Option<Address> = match (try Address.parse("host:0")) {
-        .Ok(x) => .Some(x),
-        .Err(_) => .None,
-    }
-    assert a.is_none()
-    let b: Option<Address> = match (try Address.parse("host:notaport")) {
-        .Ok(x) => .Some(x),
-        .Err(_) => .None,
-    }
-    assert b.is_none()
-    let c: Option<Address> = match (try Address.parse("")) {
-        .Ok(x) => .Some(x),
-        .Err(_) => .None,
-    }
-    assert c.is_none()
-}

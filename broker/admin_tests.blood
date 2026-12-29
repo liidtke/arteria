@@ -300,3 +300,79 @@ test "the disk alarm refuses publishes with Full and makes /ready unhappy" {
         b.close()
     }
 }
+test "admin JSON responses decode into the ctl contract types" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1), msg("T", 2)]), 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
+        req(mut b, 2, 0, 3, .Ack([ds[0].tag]), 0)
+        let _ = settle_now(mut b, 0)
+        b.client_opened(7, 900)
+        b.client_ready(7, "works-app", "app")
+        b.client_status(7, ClientPhase.Ready, 0)
+        b.push_log(1000, LogEvent { event: EVENT_TOPIC_DECLARED, level: LogLevel.Info, msg: "topic declared", fields: [("arteria.topic.name", "T")], trace_id: "t", span_id: "s", trace_flags: 1 }, "ts=t level=info msg=\"topic declared\" arteria.topic.name=T")
+        let nodes: Vec<PeerInfo> = [
+            PeerInfo { node: "a", addr: "10.0.0.1:5680", me: true, up: true, drain: false, forwarded: 0, fallbacks: 0, state_ms: 100, in_flight: 2, forward_ms: [1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], forward_sum_ms: 3 },
+            PeerInfo { node: "b", addr: "10.0.0.2:5680", me: false, up: false, drain: true, forwarded: 7, fallbacks: 3, state_ms: 65_000, in_flight: 1, forward_ms: [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1], forward_sum_ms: 6_003 },
+        ]
+        b.set_cluster(ClusterInfo { node: "a", nodes: nodes.clone(), conflicts: 1, consumers: 2 })
+
+        let topic_json = get(mut b, "/api/topics", "ops").body
+        let topics = std.json.decode<Vec<arteria.cli.TopicInfo>>(topic_json)?
+        let broker_topics = b.topic_infos()
+        assert topics.len() == broker_topics.len()
+        for i in 0..topics.len() {
+            let t = topics[i]
+            let bt = broker_topics[i]
+            assert t.name == bt.name && t.partitions == bt.partitions && t.messages == bt.messages
+            assert t.bytes == bt.bytes && t.max_bytes == bt.max_bytes && t.max_age_ms == bt.max_age_ms
+            assert t.published == bt.published && t.expired == bt.expired
+        }
+
+        let sub_json = get(mut b, "/api/subscriptions", "ops").body
+        let subs = std.json.decode<Vec<arteria.cli.SubscriptionInfo>>(sub_json)?
+        let broker_subs = b.subscription_infos()
+        assert subs.len() == broker_subs.len()
+        for i in 0..subs.len() {
+            let s = subs[i]
+            let bs = broker_subs[i]
+            assert s.name == bs.name && s.topics == bs.topics && s.mode == bs.mode && s.max_attempts == bs.max_attempts
+            assert s.lag == bs.lag && s.in_flight == bs.in_flight && s.retrying == bs.retrying && s.consumers == bs.consumers
+            assert s.delivered == bs.delivered && s.dead_lettered == bs.dead_lettered && s.dead_letters == bs.dead_letters
+        }
+
+        let client_json = get(mut b, "/api/clients", "ops").body
+        let clients = std.json.decode<Vec<arteria.cli.ClientInfo>>(client_json)?
+        let broker_clients = b.client_infos(1000)
+        assert clients.len() == 1 && broker_clients.len() == 1
+        let c = clients[0]
+        let bc = broker_clients[0]
+        assert c.id == bc.id && c.name == bc.name && c.token == bc.token && c.state == bc.state
+        assert c.connected_ms == bc.connected_ms && c.unconfirmed == bc.unconfirmed && c.subscriptions == bc.subscriptions
+
+        let cluster_json = get(mut b, "/api/cluster", "ops").body
+        let cluster = std.json.decode<arteria.cli.ClusterInfo>(cluster_json)?
+        assert cluster.node == "a" && cluster.conflicts == 1 && cluster.consumers == 2 && cluster.nodes.len() == 2
+        for i in 0..cluster.nodes.len() {
+            let n = cluster.nodes[i]
+            let bn = nodes[i]
+            assert n.node == bn.node && n.addr == bn.addr && n.me == bn.me && n.up == bn.up && n.drain == bn.drain
+            assert n.forwarded == bn.forwarded && n.fallbacks == bn.fallbacks && n.state_ms == bn.state_ms
+            assert n.in_flight == bn.in_flight && n.forward_ms == bn.forward_ms && n.forward_sum_ms == bn.forward_sum_ms
+        }
+
+        let log_json = get(mut b, "/api/logs?count=10", "ops").body
+        let logs = std.json.decode<Vec<arteria.cli.LogEntry>>(log_json)?
+        assert logs.len() == 1
+        let l = logs[0]
+        let bl = b.log_entries(LogFilter {})[0]
+        assert l.seq == bl.seq && l.ts_ms == bl.ts_ms && l.level == bl.level && l.msg == bl.msg && l.line == bl.line
+        assert l.event == bl.event && l.severity_number == bl.severity_number && l.fields.len() == bl.fields.len()
+        assert l.fields[0].key == bl.fields[0].key && l.fields[0].value == bl.fields[0].value
+        assert l.trace_id == bl.trace_id && l.span_id == bl.span_id && l.trace_flags == bl.trace_flags
+        b.close()
+    }
+}
