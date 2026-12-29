@@ -157,8 +157,9 @@ pub struct Delivery {
 /// with `$` and are not valid here.
 pub fn is_name(s: str) -> bool {
     if s.is_empty() || s.len() > 200 || s.byte(0) == '.' { return false }
+    let sb: [u8] = s
     for i in 0..s.len() {
-        let c = s.byte(i)
+        let c = sb[i]
         let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
         if !ok { return false }
     }

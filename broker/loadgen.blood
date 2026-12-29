@@ -57,7 +57,7 @@ priv fn message(ks: [Kind], n: u64) -> arteria.wire.Message {
 
 priv fn config(dir: str, sync: arteria.SyncPolicy) -> arteria.Config {
     let all: Vec<str> = ["*"]
-    let tok = arteria.Token { name: "loadgen", digest: arteria.token_digest("loadgen").to_vec(), publish: all.clone(), consume: all, declare: true }
+    let tok = arteria.Token { name: "loadgen", digest: arteria.token_digest("loadgen"), publish: all.clone(), consume: all, declare: true }
     arteria.Config { data_dir: dir.clone(), sync, tokens: [tok], max_credit: CREDIT }
 }
 

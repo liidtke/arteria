@@ -227,8 +227,8 @@ priv fn finished(move all: Vec<Building>) -> Vec<StreamState> {
     for b in move all {
         let done: Vec<Span> = b.done.spans_view().to_vec()
         let failed: Vec<FailState> = []
-        for o in b.failed.keys_view() {
-            if b.failed.lookup(o) is .Some(f) { failed.push(f) }
+        for f in b.failed.values_view() {
+            failed.push(f)
         }
         failed.sort_by { x, y => x.offset.cmp(y.offset) }
         out.push(StreamState { topic: b.topic, partition: b.partition, floor: b.floor, done, failed })

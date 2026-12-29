@@ -58,7 +58,10 @@ pub fn flush_worker(f: Flusher) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tas
         let started = std.sys.Clock.now()
         let d = run_flush(job)
         let ended = std.sys.Clock.now()
-        let _ = f.done.try_send(FlushDone { micros: (ended - std.num.min(ended, started)) / 1000, ..d })
-        f.waker.wake()
+        match f.done.try_send(FlushDone { micros: (ended - std.num.min(ended, started)) / 1000, ..d }) {
+            .Ok(_) => f.waker.wake(),
+            // `done` is growable (`Channel.new(0)`) and only closes after this worker is joined.
+            .Err(_) => break,
+        }
     }
 }

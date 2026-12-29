@@ -138,7 +138,7 @@ pub fn Broker.topic_infos(b: Broker) -> Vec<TopicInfo> {
         out.push(TopicInfo {
             name: s.name.clone(),
             partitions: s.partitions,
-            messages: b.stored(s.name),
+            messages: stored_at(b, i),
             bytes: b.topics[i].bytes(),
             max_bytes: s.max_bytes,
             max_age_ms: s.max_age_ms,
@@ -166,7 +166,7 @@ pub fn Broker.subscription_infos(b: Broker) -> Vec<SubscriptionInfo> {
             topics: e.spec.topics.clone(),
             mode: e.spec.mode.clone(),
             max_attempts: e.spec.max_attempts,
-            lag: b.lag(e.spec.name),
+            lag: lag_at(b, si),
             in_flight: e.sub.in_flight(),
             retrying: e.sub.retrying(),
             consumers: e.sub.consumer_count(),
@@ -191,7 +191,7 @@ pub fn Broker.client_infos(b: Broker, now_ms: u64) -> Vec<ClientInfo> {
             id: e.id,
             name: e.name.clone(),
             token: e.token.clone(),
-            state: e.state.clone(),
+            state: e.state.name(),
             connected_ms: now_ms - std.num.min(now_ms, e.since_ms),
             unconfirmed: e.unconfirmed,
             subscriptions: subs,
@@ -474,28 +474,26 @@ priv fn labeled(mut out: std.bytes.Bytes, name: str, key: str, value: str, n: u6
     out.push_byte('\n')
 }
 
-/// `ms` as seconds in decimal: `1500` is `1.5`, `5` is `0.005`.
-pub fn seconds(ms: u64) -> str {
-    let frac = ms % 1000
-    if frac == 0 { return "${ms / 1000}" }
-    let digits = "${1000 + frac}"[1..4].clone()
-    let trimmed = loop (end: u64 = 3) {
+priv fn scaled_seconds(value: u64, scale: u64, frac_digits: u64) -> str {
+    let frac = value % scale
+    if frac == 0 { return "${value / scale}" }
+    let raw = "${scale + frac}"
+    let digits = raw[1..1 + frac_digits].clone()
+    let trimmed = loop (end: u64 = frac_digits) {
         if end == 1 || digits.byte(end - 1) != '0' { break digits[0..end].clone() }
         continue(end - 1)
     }
-    "${ms / 1000}.$trimmed"
+    "${value / scale}.$trimmed"
+}
+
+/// `ms` as seconds in decimal: `1500` is `1.5`, `5` is `0.005`.
+pub fn seconds(ms: u64) -> str {
+    scaled_seconds(ms, 1000, 3)
 }
 
 /// `us` microseconds as seconds in decimal: `1500` is `0.0015`, `2_000_000` is `2`.
 pub fn micros_as_seconds(us: u64) -> str {
-    let frac = us % 1_000_000
-    if frac == 0 { return "${us / 1_000_000}" }
-    let digits = "${1_000_000 + frac}"[1..7].clone()
-    let trimmed = loop (end: u64 = 6) {
-        if end == 1 || digits.byte(end - 1) != '0' { break digits[0..end].clone() }
-        continue(end - 1)
-    }
-    "${us / 1_000_000}.$trimmed"
+    scaled_seconds(us, 1_000_000, 6)
 }
 
 /// A histogram without labels in the buckets of `LATENCY_BOUNDS_US`.
@@ -525,13 +523,6 @@ priv fn latency(mut out: std.bytes.Bytes, name: str, help: str, h: Histogram) {
     out.push_str("_count ")
     out.push_u64(all)
     out.push_byte('\n')
-}
-
-priv fn sub_lag(b: Broker, si: u64) -> u64 {
-    loop (k: u64 = 0, acc: u64 = 0) {
-        if k == b.subs[si].sub.stream_count() { break acc }
-        continue(k + 1, acc + b.subs[si].sub.lag(k))
-    }
 }
 
 /// How long ago, in ms, the oldest message subscription `si` has not finished was stored, or
@@ -584,7 +575,7 @@ pub fn Broker.metrics(b: Broker, connections: u64, now_ms: u64) -> str needs { s
     metric(mut out, "arteria_subscription_lag", "gauge", "Messages stored and not done per subscription.")
     for si in 0..b.subs.len() {
         let s = b.subs.get_view(si) ?? continue
-        labeled(mut out, "arteria_subscription_lag", "subscription", s.spec.name, sub_lag(b, si))
+        labeled(mut out, "arteria_subscription_lag", "subscription", s.spec.name, b.lag(s.spec.name))
     }
     metric(mut out, "arteria_subscription_in_flight", "gauge", "Deliveries leased to consumers.")
     for si in 0..b.subs.len() {

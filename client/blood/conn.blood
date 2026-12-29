@@ -89,8 +89,7 @@ pub fn Conn.open(node: Address, cfg: Config) -> Conn
     }
     let token = std.sys.Token { raw: READ_TOKEN }
     let registered: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))
-    if registered.is_err() {
-        let e = registered.err() ?? std.sys.io(std.sys.IoKind.Invalid, "poll")
+    if registered is .Err(e) {
         std.sys.Poll.close(mut poll) ?? ()
         std.sys.Net.close_quiet(move fd)
         fail Error.Io(std.text.show(e))
@@ -144,8 +143,7 @@ priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
     if conn.broken { fail Error.Io("connection is closed") }
     conn.tx.clear()
     let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode(arteria.wire.Frame { corr, body }, mut conn.tx)
-    if encoded.is_err() {
-        let e = encoded.err() ?? arteria.wire.Error.new(.Internal, "encode failed")
+    if encoded is .Err(e) {
         conn.broken = true
         fail Error.Protocol("cannot encode frame: ${e.text}")
     }

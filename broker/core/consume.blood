@@ -182,15 +182,15 @@ pub fn Broker.client_ready(mut b: Broker, conn: u64, name: str, token: str) {
     let .Some(e) = b.clients.remove(conn) else { return }
     e.name = name.clone()
     e.token = token.clone()
-    e.state = "ready"
+    e.state = .Ready
     b.clients.insert(conn, e)
 }
 
 /// Updates the protocol phase and unconfirmed count of an open connection.
-pub fn Broker.client_status(mut b: Broker, conn: u64, state: str, unconfirmed: u64) {
-    if b.clients.get_view(conn) is .Some(e) && e.state == state && e.unconfirmed == unconfirmed { return }
+pub fn Broker.client_status(mut b: Broker, conn: u64, phase: ClientPhase, unconfirmed: u64) {
+    if b.clients.get_view(conn) is .Some(e) && e.state == phase && e.unconfirmed == unconfirmed { return }
     let .Some(e) = b.clients.remove(conn) else { return }
-    e.state = state.clone()
+    e.state = phase
     e.unconfirmed = unconfirmed
     b.clients.insert(conn, e)
 }
@@ -199,11 +199,16 @@ pub fn Broker.client_status(mut b: Broker, conn: u64, state: str, unconfirmed: u
 /// `LOG_HISTORY_BYTES`.
 pub fn Broker.push_log(mut b: Broker, now_ms: u64, e: LogEvent, line: str) {
     b.log_seq += 1
-    if e.level == "debug" { b.log_emitted_debug += 1 } else if e.level == "info" { b.log_emitted_info += 1 } else if e.level == "warn" { b.log_emitted_warn += 1 } else if e.level == "error" { b.log_emitted_error += 1 }
+    match e.level {
+        .Debug => b.log_emitted_debug += 1,
+        .Info => b.log_emitted_info += 1,
+        .Warn => b.log_emitted_warn += 1,
+        .Error => b.log_emitted_error += 1,
+    }
     let entry = LogEntry {
         seq: b.log_seq,
         ts_ms: now_ms,
-        level: e.level.clone(),
+        level: e.level.name(),
         msg: e.msg.clone(),
         line: truncate_utf8(line, LOG_MAX_LINE),
         event: e.event.clone(),

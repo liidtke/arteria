@@ -2,7 +2,7 @@
 namespace arteria.dashboard
 
 @derive(Copy, Eq, Show)
-enum Tab { Overview, Topics, Queues, Clients, Logs, Console }
+priv enum Tab { Overview, Topics, Queues, Clients, Logs, Console }
 
 priv fn tab_of(i: u64) -> Tab {
     match i {
@@ -38,14 +38,14 @@ priv fn tab_title(t: Tab) -> str {
 }
 
 @derive(Copy, Eq, Show)
-enum Tone { Input, Output, Info, Error }
+priv enum Tone { Input, Output, Info, Error }
 
-struct ConsoleLine {
+priv struct ConsoleLine {
     text: str,
     tone: Tone,
 }
 
-struct TopicRow {
+priv struct TopicRow {
     name: str,
     partitions: u64,
     messages: u64,
@@ -58,7 +58,7 @@ struct TopicRow {
     hist: Vec<u64> = [],
 }
 
-struct SubRow {
+priv struct SubRow {
     name: str,
     mode: str,
     topics: str,
@@ -113,12 +113,13 @@ struct App {
     console_saved: str = "",
 }
 
-const HISTORY: u64 = 90
-const REFRESH_NS: u64 = 1_000_000_000
-const NS_PER_MS: u64 = 1_000_000
-const MIN_COLS: u64 = 60
-const MIN_ROWS: u64 = 16
-const CONSOLE_MAX_LINES: u64 = 2000
+priv const HISTORY: u64 = 90
+priv const REFRESH_NS: u64 = 1_000_000_000
+priv const NS_PER_MS: u64 = 1_000_000
+priv const MIN_COLS: u64 = 60
+priv const MIN_ROWS: u64 = 16
+priv const CONSOLE_MAX_LINES: u64 = 2000
+priv const CONSOLE_MAX_HISTORY: u64 = 200
 
 // ---- admin data ----
 

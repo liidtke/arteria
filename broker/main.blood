@@ -77,7 +77,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Ne
         return provide { std.tasks.PoolTasks, DiskFreeSys } { run_serve(path, cluster_token) }
     }
     if args[0] == "hash-token" && args.len() == 2 {
-        let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str("${std.enc.hex_str(token_digest(args[1]))}\n"))
+        let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("${std.enc.hex_str(token_digest(args[1]))}\n")
         return if written.is_ok() { 0 } else { 1 }
     }
     if args[0] == "ctl" {

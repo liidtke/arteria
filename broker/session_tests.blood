@@ -1,7 +1,7 @@
 namespace arteria
 
 priv fn cfg() -> Config {
-    Config { tokens: [Token { name: "test", digest: token_digest("secret").to_vec() }] }
+    Config { tokens: [Token { name: "test", digest: token_digest("secret") }] }
 }
 
 priv fn push(mut s: Session, corr: u32, move body: arteria.wire.Body) fails { arteria.wire.Error } {
@@ -180,7 +180,7 @@ test "tokens are matched by their digest" {
 /// `cfg` plus a peer token `p` in a cluster with its own limits.
 priv fn peer_session_cfg() -> Config {
     let c = cfg()
-    c.tokens.push(Token { name: "cluster", digest: token_digest("p").to_vec(), peer: true })
+    c.tokens.push(Token { name: "cluster", digest: token_digest("p"), peer: true })
     c.cluster = ClusterConfig { node: "a", nodes: [ClusterNode { id: "a", addr: "127.0.0.1", port: 5680 }], peer_heartbeat_ms: 1_000, peer_max_inflight: 4 }
     c
 }

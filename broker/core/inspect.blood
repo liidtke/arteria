@@ -15,6 +15,11 @@ pub fn Broker.take_events(mut b: Broker) -> Vec<LogEvent> {
 /// Messages stored but not done, summed over the subscription's partitions.
 pub fn Broker.lag(b: Broker, subscription: str) -> u64 {
     let .Some(i) = b.sub_index.lookup(subscription) else { return 0 }
+    lag_at(b, i)
+}
+
+/// Messages stored but not done in subscription index `i`.
+priv fn lag_at(b: Broker, i: u64) -> u64 {
     loop (k: u64 = 0, acc: u64 = 0) {
         if k == b.subs[i].sub.stream_count() { break acc }
         continue(k + 1, acc + b.subs[i].sub.lag(k))
@@ -24,6 +29,11 @@ pub fn Broker.lag(b: Broker, subscription: str) -> u64 {
 /// Records in topic `name`, summed over partitions.
 pub fn Broker.stored(b: Broker, name: str) -> u64 {
     let .Some(i) = b.topic_index.lookup(name) else { return 0 }
+    stored_at(b, i)
+}
+
+/// Records stored in topic index `i`, summed over partitions.
+priv fn stored_at(b: Broker, i: u64) -> u64 {
     loop (p: u16 = 0, acc: u64 = 0) {
         if p == b.topics[i].partitions() { break acc }
         continue(p + 1, acc + b.topics[i].next_offset(p) - b.topics[i].start(p))

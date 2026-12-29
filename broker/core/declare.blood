@@ -31,7 +31,7 @@ priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: 
     let saved: Result<(), std.sys.IoError> = try b.topology.save(b.cfg.data_dir)
     if saved.is_err() {
         // Not declared after all, so a retry saves it again.
-        b.topology.topics = without_last(b.topology.topics)
+        b.topology.topics.truncate(b.topology.topics.len() - 1)
         drop_last_topic(mut b)
         return deny(mut b, conn, corr, .Internal, "cannot write topology.json")
     }
@@ -44,14 +44,10 @@ priv fn drop_last_topic(mut b: Broker) needs { std.sys.Fs } {
     let .Ok(t) = try b.topics.pop() else { return }
     let _ = b.topic_index.remove(t.name)
     t.close()
-    b.topic_specs = without_last(b.topic_specs)
-    b.published = without_last(b.published)
-    b.expired = without_last(b.expired)
+    b.topic_specs.truncate(b.topic_specs.len() - 1)
+    b.published.truncate(b.published.len() - 1)
+    b.expired.truncate(b.expired.len() - 1)
     if !b.topic_head.is_empty() { b.topic_head.truncate(b.topic_head.len() - 1) }
-}
-
-priv fn without_last<T: Clone>(v: [T]) -> Vec<T> {
-    if v.is_empty() { [] } else { v.to_vec().slice(0, v.len() - 1) }
 }
 
 priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, topics: [str], mode: arteria.wire.Mode, retry: arteria.wire.Retry) needs { std.sys.Fs } {
@@ -71,7 +67,7 @@ priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token,
     b.topology.subscriptions.push(spec.clone())
     let saved: Result<(), std.sys.IoError> = try b.topology.save(b.cfg.data_dir)
     if saved.is_err() {
-        b.topology.subscriptions = without_last(b.topology.subscriptions)
+        b.topology.subscriptions.truncate(b.topology.subscriptions.len() - 1)
         if (try b.subs.pop()) is .Ok(e) {
             let si = b.subs.len()
             let _ = b.sub_index.remove(e.spec.name)

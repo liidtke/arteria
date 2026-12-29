@@ -79,11 +79,58 @@ pub const LOG_HISTORY_BYTES: u64 = 4_194_304
 /// Service version reported in JSON and OTLP resource metadata.
 pub const SERVICE_VERSION: str = "0.1.0"
 
+/// A log record's severity, ordered from debug to error.
+@derive(Copy, Eq, Ord, Show)
+pub enum LogLevel { Debug, Info, Warn, Error }
+
+/// The config/env spelling of `l` and back.
+pub fn LogLevel.name(l: LogLevel) -> str {
+    match l {
+        .Debug => "debug",
+        .Info => "info",
+        .Warn => "warn",
+        .Error => "error",
+    }
+}
+
+pub fn LogLevel.of_name(name: str) -> Option<LogLevel> {
+    if name == "debug" { .Some(.Debug) }
+    else if name == "info" { .Some(.Info) }
+    else if name == "warn" { .Some(.Warn) }
+    else if name == "error" { .Some(.Error) }
+    else { .None }
+}
+
+/// The rank used for level filtering.
+pub fn level_rank(level: LogLevel) -> u8 {
+    match level {
+        .Debug => 1,
+        .Info => 2,
+        .Warn => 3,
+        .Error => 4,
+    }
+}
+
+/// Log output format: logfmt text (default) or one JSON object per line.
+@derive(Copy, Eq, Ord, Show)
+pub enum LogFormat { Logfmt, Json }
+
+pub fn LogFormat.name(f: LogFormat) -> str {
+    match f {
+        .Logfmt => "logfmt",
+        .Json => "json",
+    }
+}
+
+pub fn LogFormat.of_name(name: str) -> Option<LogFormat> {
+    if name == "logfmt" { .Some(.Logfmt) } else if name == "json" { .Some(.Json) } else { .None }
+}
+
 /// Runtime log settings assembled from `[log]` and the environment.
 @derive(Eq, Show)
 pub struct LogSettings {
-    pub format: str = "logfmt",
-    pub level: str = "info",
+    pub format: LogFormat = LogFormat.Logfmt,
+    pub level: LogLevel = LogLevel.Info,
     pub service_name: str = "arteria",
     pub environment: str = "",
     pub instance_id: str = "",
@@ -106,31 +153,40 @@ pub struct TraceContext {
     pub trace_flags: u8 = 0,
 }
 
-/// The rank used for level filtering.
-pub fn level_rank(level: str) -> u8 {
-    if level == "debug" { 1 } else if level == "info" { 2 } else if level == "warn" { 3 } else if level == "error" { 4 } else { 2 }
-}
-
 /// Whether an event at `level` is at or above the `min` level.
-pub fn level_enabled(min: str, level: str) -> bool {
+pub fn level_enabled(min: LogLevel, level: LogLevel) -> bool {
     level_rank(level) >= level_rank(min)
 }
 
 /// OpenTelemetry severity text (upper case) for a level.
-pub fn severity_text(level: str) -> str {
-    if level == "debug" { "DEBUG" } else if level == "info" { "INFO" } else if level == "warn" { "WARN" } else if level == "error" { "ERROR" } else { "INFO" }
+pub fn severity_text(level: LogLevel) -> str {
+    match level {
+        .Debug => "DEBUG",
+        .Info => "INFO",
+        .Warn => "WARN",
+        .Error => "ERROR",
+    }
 }
 
 priv fn trim_ows(s: str) -> str {
     let start: u64 = 0
-    while start < s.len() && (s.byte(start) == 32 || s.byte(start) == 9) { start += 1 }
+    let sb: [u8] = s
+    while start < s.len() && (sb[start] == ' ' || sb[start] == '\t') { start += 1 }
     let end: u64 = s.len()
-    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9) { end -= 1 }
+    while end > start && (sb[end - 1] == ' ' || sb[end - 1] == '\t') { end -= 1 }
     s[start..end].clone()
 }
 
+/// A hex digit's value; both upper and lower case.
+pub fn hex_value(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' { .Some(c - '0') }
+    else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) }
+    else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) }
+    else { .None }
+}
+
 priv fn lower_hex_value(c: u8) -> Option<u8> {
-    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else { .None }
+    if c >= 'A' && c <= 'F' { .None } else { hex_value(c) }
 }
 
 /// Parses a W3C `traceparent` value (`00-<trace-id>-<span-id>-<flags>`). Returns `.None`
@@ -138,31 +194,34 @@ priv fn lower_hex_value(c: u8) -> Option<u8> {
 pub fn parse_traceparent(header: str) -> Option<TraceContext> {
     let s = trim_ows(header)
     if s.len() < 55 { return .None }
-    if s.byte(2) != '-' || s.byte(35) != '-' || s.byte(52) != '-' { return .None }
-    let v0 = lower_hex_value(s.byte(0)) ?? return .None
-    let v1 = lower_hex_value(s.byte(1)) ?? return .None
+    let sb: [u8] = s
+    if sb[2] != '-' || sb[35] != '-' || sb[52] != '-' { return .None }
+    let v0 = lower_hex_value(sb[0]) ?? return .None
+    let v1 = lower_hex_value(sb[1]) ?? return .None
     let version = v0 * 16 + v1
     if version == 255 { return .None }
     if version == 0 && s.len() != 55 { return .None }
-    if version != 0 && s.len() > 55 && s.byte(55) != '-' { return .None }
+    if version != 0 && s.len() > 55 && sb[55] != '-' { return .None }
     for i in 3..35 {
-        if lower_hex_value(s.byte(i)).is_none() { return .None }
+        if lower_hex_value(sb[i]).is_none() { return .None }
     }
     for i in 36..52 {
-        if lower_hex_value(s.byte(i)).is_none() { return .None }
+        if lower_hex_value(sb[i]).is_none() { return .None }
     }
-    let f0 = lower_hex_value(s.byte(53)) ?? return .None
-    let f1 = lower_hex_value(s.byte(54)) ?? return .None
+    let f0 = lower_hex_value(sb[53]) ?? return .None
+    let f1 = lower_hex_value(sb[54]) ?? return .None
     let trace_id = s[3..35].clone()
     let span_id = s[36..52].clone()
+    let tb: [u8] = trace_id
     let zero_trace = loop (i: u64 = 0) {
         if i == trace_id.len() { break true }
-        if trace_id.byte(i) != '0' { break false }
+        if tb[i] != '0' { break false }
         continue(i + 1)
     }
+    let spb: [u8] = span_id
     let zero_span = loop (i: u64 = 0) {
         if i == span_id.len() { break true }
-        if span_id.byte(i) != '0' { break false }
+        if spb[i] != '0' { break false }
         continue(i + 1)
     }
     if zero_trace || zero_span { return .None }
@@ -185,8 +244,9 @@ pub fn trace_of_headers(headers: [arteria.wire.Header]) -> TraceContext {
 
 priv fn needs_quotes(v: str) -> bool {
     if v.is_empty() { return true }
+    let vb: [u8] = v
     for i in 0..v.len() {
-        let c = v.byte(i)
+        let c = vb[i]
         if c <= ' ' || c == '=' || c == '"' || c == '\\' || c >= 127 { return true }
     }
     false
@@ -236,8 +296,13 @@ pub struct LogFilter {
 }
 
 /// The OpenTelemetry severity number for a level: DEBUG 5, INFO 9, WARN 13, ERROR 17.
-pub fn severity_number(level: str) -> u8 {
-    if level == "debug" { 5 } else if level == "info" { 9 } else if level == "warn" { 13 } else if level == "error" { 17 } else { 9 }
+pub fn severity_number(level: LogLevel) -> u8 {
+    match level {
+        .Debug => 5,
+        .Info => 9,
+        .Warn => 13,
+        .Error => 17,
+    }
 }
 
 /// `s` cut to at most `max` bytes on a UTF-8 boundary.
@@ -258,7 +323,7 @@ pub fn bounded_fields(fields: [(str, str)]) -> Vec<LogField> {
         out.push(LogField { key, value })
     }
     if truncated {
-        if out.len() >= LOG_MAX_FIELDS { out = out.slice(0, LOG_MAX_FIELDS - 1) }
+        if out.len() >= LOG_MAX_FIELDS { out.truncate(LOG_MAX_FIELDS - 1) }
         out.push(LogField { key: "truncated", value: "true" })
     }
     out
@@ -275,7 +340,8 @@ pub fn log_entry_bytes(e: LogEntry) -> u64 {
 
 /// One logfmt line, without the newline.
 pub fn logfmt(ts: str, e: LogEvent) -> str {
-    let out = "ts=$ts level=${e.level} msg="
+    let level = e.level.name()
+    let out = "ts=$ts level=$level msg="
     push_value(mut out, e.msg)
     for f in e.fields {
         out.push(" ")
@@ -343,22 +409,20 @@ pub fn log_json(ts: str, e: LogEvent, s: LogSettings) -> str {
     out
 }
 
-/// `e` as one logfmt line stamped with the wall clock.
-pub fn log_line(e: LogEvent) -> str needs { std.sys.Clock } {
-    logfmt(std.time.format_rfc3339(std.sys.Clock.wall()), e)
-}
-
 /// `e` in `settings.format` (logfmt or JSON), stamped with the wall clock.
 pub fn log_line_with(settings: LogSettings, e: LogEvent) -> str needs { std.sys.Clock } {
     let ts = std.time.format_rfc3339(std.sys.Clock.wall())
-    if settings.format == "json" { log_json(ts, e, settings) } else { logfmt(ts, e) }
+    match settings.format {
+        .Json => log_json(ts, e, settings),
+        .Logfmt => logfmt(ts, e),
+    }
 }
 
 /// Runtime settings from `[log]` and the cluster/node instance id.
 pub fn log_settings(cfg: LogConfig, instance_id: str) -> LogSettings {
     LogSettings {
-        format: cfg.format.clone(),
-        level: cfg.level.clone(),
+        format: cfg.format,
+        level: cfg.level,
         service_name: cfg.service_name.clone(),
         environment: cfg.environment.clone(),
         instance_id: instance_id.clone(),
@@ -389,7 +453,7 @@ pub fn log_settings_with_env(s: LogSettings, service_env: Option<str>, resource_
             }
         }
     }
-    if service_env is .Some(v) && !v.trim().is_empty() { out.service_name = v.trim().clone() }
+    if service_env is .Some(v) && !v.trim().is_empty() { out.service_name = v.trim() }
     out
 }
 
@@ -398,9 +462,9 @@ pub fn log_settings_with_env(s: LogSettings, service_env: Option<str>, resource_
 pub fn otlp_settings_with_env(s: LogSettings, logs_endpoint: Option<str>, endpoint: Option<str>, headers: Option<str>, compression: Option<str>) -> LogSettings {
     let out = s.clone()
     if logs_endpoint is .Some(v) && !v.trim().is_empty() {
-        out.otlp_endpoint = v.trim().clone()
+        out.otlp_endpoint = v.trim()
     } else if endpoint is .Some(v) && !v.trim().is_empty() {
-        out.otlp_endpoint = v.trim().clone()
+        out.otlp_endpoint = v.trim()
     }
     if headers is .Some(v) { out.otlp_headers = parse_export_headers(v) }
     if compression is .Some(v) {
@@ -415,18 +479,8 @@ pub fn resolve_log_settings(cfg: LogConfig, instance_id: str) -> LogSettings nee
     otlp_settings_with_env(base, std.sys.Env.var("OTEL_EXPORTER_OTLP_LOGS_ENDPOINT"), std.sys.Env.var("OTEL_EXPORTER_OTLP_ENDPOINT"), std.sys.Env.var("OTEL_EXPORTER_OTLP_HEADERS"), std.sys.Env.var("OTEL_EXPORTER_OTLP_COMPRESSION"))
 }
 
-/// Writes `e` to stderr in logfmt.
-pub fn log_event(e: LogEvent) needs { std.sys.Stdio, std.sys.Clock } {
-    std.sys.Stdio.eprintln(log_line(e))
-}
-
 /// Writes `e` to stderr in the configured format unless it is below the configured level.
 pub fn log_event_with(settings: LogSettings, e: LogEvent) needs { std.sys.Stdio, std.sys.Clock } {
     if !level_enabled(settings.level, e.level) { return }
     std.sys.Stdio.eprintln(log_line_with(settings, e))
-}
-
-/// Writes an `info` event to stderr in logfmt.
-pub fn log_info(event: str, msg: str, fields: Vec<(str, str)>) needs { std.sys.Stdio, std.sys.Clock } {
-    log_event(LogEvent.info(event, msg, fields.clone()))
 }

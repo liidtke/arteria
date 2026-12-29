@@ -133,9 +133,7 @@ priv fn drop_consumer(mut r: Router, mut b: arteria.Broker, cid: u32) needs { st
     for n in 0..c.wins.len() {
         if c.wins[n].subscribed && r.up[n] { send(mut r, mut b, n, .PeerUnsubscribe(cid), .Plain) }
     }
-    for t in r.tags.keys_view().to_vec() {
-        if r.tags.lookup(t) is .Some(tr) && tr.cid == cid { let _ = r.tags.remove(t) }
-    }
+    r.tags.retain { _, tr => tr.cid != cid }
 }
 
 priv fn on_subscribe(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tok: arteria.Token, sub: str, asked: u32) needs { std.sys.Fs } {
@@ -234,7 +232,7 @@ priv fn on_ack(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tags:
         rotate(mut r, mut b, tr.cid, tr.node)
         let _ = moved.insert(tr.cid)
     }
-    for cid in moved.items_view().to_vec() {
+    for cid in moved.items_view() {
         rebalance(mut r, mut b, cid)
     }
 }
@@ -272,11 +270,11 @@ priv fn on_extend(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, ta
 /// Forgets the tag of consumer `cid` from `node` whose lease ends first: the node let it go.
 priv fn expire_oldest(mut r: Router, cid: u32, node: u64) {
     let oldest: Option<(u64, u64)> = .None
-    for t in r.tags.keys_view() {
-        let .Some(tr) = r.tags.lookup(t) else { continue }
-        if tr.cid != cid || tr.node != node || tr.lost { continue }
-        let earlier = if oldest is .Some(o) { tr.deadline_ms < o.1 } else { true }
-        if earlier { oldest = .Some((t, tr.deadline_ms)) }
+    r.tags.for_each { t, tr =>
+        if tr.cid == cid && tr.node == node && !tr.lost {
+            let earlier = if oldest is .Some(o) { tr.deadline_ms < o.1 } else { true }
+            if earlier { oldest = .Some((t, tr.deadline_ms)) }
+        }
     }
     let .Some(o) = oldest else { return }
     if r.tags.remove(o.0) is .Some(tr) { release_held(mut r, tr) }

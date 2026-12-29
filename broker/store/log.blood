@@ -109,15 +109,21 @@ priv fn segment_name(base: u64) -> str {
     out
 }
 
-/// The base offset in a segment file name, or `.None` for any other file.
-priv fn parse_segment_name(name: str) -> Option<u64> {
-    if name.len() != 24 || !name.ends_with(".log") { return .None }
+/// The 20-digit base offset in a file named `<base><suffix>`, or `.None`.
+priv fn parse_named_base(name: str, suffix: str) -> Option<u64> {
+    if name.len() != 20 + suffix.len() || !name.ends_with(suffix) { return .None }
     let stem = name[0..20]
+    let sb: [u8] = stem
     for i in 0..20 {
-        let c = stem.byte(i)
+        let c = sb[i]
         if c < '0' || c > '9' { return .None }
     }
     (try std.num.parse_u64(stem)).ok()
+}
+
+/// The base offset in a segment file name, or `.None` for any other file.
+priv fn parse_segment_name(name: str) -> Option<u64> {
+    parse_named_base(name, ".log")
 }
 
 // ---- open and recovery ----

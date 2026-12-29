@@ -4,7 +4,7 @@ namespace arteria
 priv fn admin_cfg() -> Config {
     let base = test_cfg()
     let tokens = base.tokens.clone()
-    tokens.push(Token { name: "ops", digest: token_digest("ops").to_vec(), admin: true })
+    tokens.push(Token { name: "ops", digest: token_digest("ops"), admin: true })
     Config { tokens, backup_dir: "/backups", ..base }
 }
 
@@ -127,9 +127,9 @@ test "admin clients and logs endpoints report sessions and recent log entries" {
         let _ = settle_now(mut b, 900)
         b.client_opened(7, 900)
         b.client_ready(7, "works-app", "app")
-        b.client_status(7, "ready", 0)
-        b.push_log(1000, LogEvent { event: "arteria.topic.declared", level: "info", msg: "topic declared", fields: [("arteria.topic.name", "T")] }, "ts=t level=info msg=\"topic declared\" arteria.topic.name=T")
-        b.push_log(1100, LogEvent { event: "arteria.serve.stopped", level: "warn", msg: "boom", fields: [], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }, "ts=t level=warn msg=boom")
+        b.client_status(7, ClientPhase.Ready, 0)
+        b.push_log(1000, LogEvent { event: "arteria.topic.declared", level: LogLevel.Info, msg: "topic declared", fields: [("arteria.topic.name", "T")] }, "ts=t level=info msg=\"topic declared\" arteria.topic.name=T")
+        b.push_log(1100, LogEvent { event: "arteria.serve.stopped", level: LogLevel.Warn, msg: "boom", fields: [], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }, "ts=t level=warn msg=boom")
         let clients = get(mut b, "/api/clients", "ops")
         assert clients.status == 200
         assert clients.body.contains("\"name\":\"works-app\"") && clients.body.contains("\"token\":\"app\"")
@@ -162,10 +162,10 @@ test "admin clients and logs endpoints report sessions and recent log entries" {
 }
 
 test "log lines are logfmt with quoted values where needed" {
-    let line = logfmt("2026-12-25T00:00:00Z", LogEvent { event: "arteria.message.dead_lettered", level: "warn", msg: "dead-lettered", fields: [("arteria.subscription.name", "works-a"), ("arteria.reason", "say \"no\"")] })
+    let line = logfmt("2026-12-25T00:00:00Z", LogEvent { event: "arteria.message.dead_lettered", level: LogLevel.Warn, msg: "dead-lettered", fields: [("arteria.subscription.name", "works-a"), ("arteria.reason", "say \"no\"")] })
     assert line == "ts=2026-12-25T00:00:00Z level=warn msg=dead-lettered arteria.subscription.name=works-a arteria.reason=\"say \\\"no\\\"\""
-    assert logfmt("t", LogEvent { event: "arteria.serve.stopped", level: "info", msg: "two words" }) == "ts=t level=info msg=\"two words\""
-    let traced = LogEvent { event: "arteria.message.dead_lettered", level: "warn", msg: "boom", trace_id: "0123456789abcdef0123456789abcdef", span_id: "0123456789abcdef" }
+    assert logfmt("t", LogEvent { event: "arteria.serve.stopped", level: LogLevel.Info, msg: "two words" }) == "ts=t level=info msg=\"two words\""
+    let traced = LogEvent { event: "arteria.message.dead_lettered", level: LogLevel.Warn, msg: "boom", trace_id: "0123456789abcdef0123456789abcdef", span_id: "0123456789abcdef" }
     assert logfmt("t", traced) == "ts=t level=warn msg=boom trace_id=0123456789abcdef0123456789abcdef span_id=0123456789abcdef"
 }
 
@@ -175,7 +175,7 @@ test "events are unique, severities map to OTel numbers, and entries stay bounde
         assert seen.insert(name.clone())
     }
     assert LOG_EVENTS.len() == 30
-    assert severity_number("debug") == 5 && severity_number("info") == 9 && severity_number("warn") == 13 && severity_number("error") == 17
+    assert severity_number(LogLevel.Debug) == 5 && severity_number(LogLevel.Info) == 9 && severity_number(LogLevel.Warn) == 13 && severity_number(LogLevel.Error) == 17
     let many: Vec<(str, str)> = []
     for i in 0..40 {
         many.push(("k$i", "v$i"))
@@ -200,15 +200,15 @@ test "traceparent parses strict W3C values and rejects malformed ones" {
     assert parse_traceparent("00-4BF92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01") is .None
     assert parse_traceparent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01-extra") is .None
     assert parse_traceparent("nope") is .None
-    assert level_enabled("info", "warn") && !level_enabled("warn", "info")
+    assert level_enabled(LogLevel.Info, LogLevel.Warn) && !level_enabled(LogLevel.Warn, LogLevel.Info)
 }
 
 test "JSON log lines follow the OTel shape with resource, scope and trace ids" {
-    let e = LogEvent { event: EVENT_MESSAGE_DEAD_LETTERED, level: "warn", msg: "dead-lettered", fields: [("arteria.subscription.name", "works-a")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
-    let s = LogSettings { format: "json", level: "info", service_name: "arteria-test", environment: "prod", instance_id: "node-a" }
+    let e = LogEvent { event: EVENT_MESSAGE_DEAD_LETTERED, level: LogLevel.Warn, msg: "dead-lettered", fields: [("arteria.subscription.name", "works-a")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
+    let s = LogSettings { format: LogFormat.Json, level: LogLevel.Info, service_name: "arteria-test", environment: "prod", instance_id: "node-a" }
     let line = log_json("2026-12-25T00:00:00Z", e, s)
     assert line == "{\"timestamp\":\"2026-12-25T00:00:00Z\",\"observedTimestamp\":\"2026-12-25T00:00:00Z\",\"severityText\":\"WARN\",\"severityNumber\":13,\"body\":\"dead-lettered\",\"attributes\":{\"event.name\":\"arteria.message.dead_lettered\",\"arteria.subscription.name\":\"works-a\"},\"resource\":{\"service.name\":\"arteria-test\",\"service.version\":\"0.1.0\",\"service.instance.id\":\"node-a\",\"deployment.environment.name\":\"prod\"},\"scope\":{\"name\":\"arteria\",\"version\":\"0.1.0\"},\"traceId\":\"4bf92f3577b34da6a3ce929d0e0e4736\",\"spanId\":\"00f067aa0ba902b7\",\"traceFlags\":1}"
-    let plain = LogEvent { event: EVENT_SERVE_STOPPED, level: "info", msg: "say \"hi\"" }
+    let plain = LogEvent { event: EVENT_SERVE_STOPPED, level: LogLevel.Info, msg: "say \"hi\"" }
     let s2 = LogSettings { instance_id: "" }
     let line2 = log_json("t", plain, s2)
     assert line2.contains("\"severityText\":\"INFO\",\"severityNumber\":9,\"body\":\"say \\\"hi\\\"\"")

@@ -34,10 +34,7 @@ priv fn seal_name(base: u64) -> str {
 
 /// The base offset in a summary file name, or `.None` for any other file.
 priv fn parse_seal_name(name: str) -> Option<u64> {
-    if name.len() != 24 || !name.ends_with(".idx") { return .None }
-    let as_log: str = name[0..20].clone()
-    as_log.push(".log")
-    parse_segment_name(as_log)
+    parse_named_base(name, ".idx")
 }
 
 /// The summary of sealed segment `s`.

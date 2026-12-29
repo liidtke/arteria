@@ -74,13 +74,18 @@ priv fn console_help() -> str {
 }
 
 priv fn execute_console(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let input: str = u.console_input.trim().clone()
+    let input: str = u.console_input.trim()
     u.console_input = ""
     u.console_hist_pos = 0
     u.console_saved = ""
     if input.is_empty() { return }
     let dup = if u.console_history.len() > 0 && u.console_history[u.console_history.len() - 1] == input { true } else { false }
-    if !dup { u.console_history.push(input.clone()) }
+    if !dup {
+        u.console_history.push(input.clone())
+        if u.console_history.len() > CONSOLE_MAX_HISTORY {
+            u.console_history = u.console_history.slice(u.console_history.len() - CONSOLE_MAX_HISTORY, u.console_history.len())
+        }
+    }
     append_console_text(mut u, "› $input", .Input)
     if input == "clear" || input == "cls" {
         u.console_output.clear()
@@ -115,7 +120,7 @@ priv fn execute_console(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.C
             if report.out.is_empty() && report.failed.is_empty() {
                 append_console_text(mut u, "(no output)", .Output)
             } else if !report.out.is_empty() {
-                let trimmed = report.out.trim_end().clone()
+                let trimmed = report.out.trim_end()
                 append_console_text(mut u, trimmed, .Output)
             }
             for f in report.failed {

@@ -19,7 +19,7 @@ priv fn write_dlq_floor(dir: str, floor: u64) needs { std.sys.Fs } fails { std.s
     let tmp = std.path.join(dir, "dlq.floor.tmp")
     let fd = arteria.fsio.open(tmp, .ReadWriteCreateTrunc)?
     let wrote: Result<(), std.sys.IoError> = try {
-        arteria.fsio.write_all_at(fd, 0, std.bytes.of_str("$floor\n"))?
+        arteria.fsio.write_all_at(fd, 0, "$floor\n")?
         arteria.fsio.sync(fd)?
     }
     arteria.fsio.close(fd)
@@ -94,13 +94,13 @@ priv fn open_sub(mut b: Broker, spec: SubSpec) needs { std.sys.Fs } fails { Open
     }
     state.set_streams(named)
     for i in 0..sub.stream_count() {
-        let ti = b.topic_index.lookup(sub.topic(i)) ?? 0
+        let ti = stream_topics[i]
         let p = sub.partition(i)
         sub.set_end(i, b.topics[ti].next_offset(p))
     }
     arteria.subs.restore_into(mut sub, saved)
     for i in 0..sub.stream_count() {
-        let ti = b.topic_index.lookup(sub.topic(i)) ?? 0
+        let ti = stream_topics[i]
         sub.set_start(i, b.topics[ti].start(sub.partition(i)))
     }
     let floor = try { read_dlq_floor(dir)? } catch {

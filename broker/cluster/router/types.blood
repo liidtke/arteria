@@ -24,7 +24,7 @@ pub struct LinkOut {
 
 /// The rendezvous score of `node_id` for one partition.
 priv fn score(node_id: str, topic: str, partition: u64) -> u64 {
-    std.hash.xxh64(std.bytes.of_str("$node_id\n$topic\n$partition"), 0)
+    std.hash.xxh64("$node_id\n$topic\n$partition", 0)
 }
 
 /// The order of nodes for `topic`/`partition`: every node that is not draining, highest score
@@ -255,13 +255,17 @@ priv fn consumer_remove(mut r: Router, cid: u32) -> Option<Consumer> {
     old
 }
 
-priv fn consumer_view(r: Router, cid: u32) -> Option<view Consumer> {
-    let .Some(slot) = r.consumer_slots.lookup(cid) else { return .None }
+priv fn consumer_at_slot(r: Router, slot: u64) -> Option<view Consumer> {
     let .Some(entry) = r.consumers.get_view(slot) else { return .None }
     match entry {
         .Some(c) => .Some(c),
         .None => .None,
     }
+}
+
+priv fn consumer_view(r: Router, cid: u32) -> Option<view Consumer> {
+    let .Some(slot) = r.consumer_slots.lookup(cid) else { return .None }
+    consumer_at_slot(r, slot)
 }
 
 // ---- output ----
@@ -295,11 +299,9 @@ pub fn Router.take_events(mut r: Router) -> Vec<arteria.LogEvent> {
 
 /// Requests sent to `node` and not answered yet.
 priv fn in_flight(r: Router, node: u64) -> u64 {
-    loop (k: u64 = 0, acc: u64 = 0) {
-        let keys = r.calls.keys_view()
-        if k == keys.len() { break acc }
-        continue(k + 1, acc + (if keys[k] >> 32 == node { 1 } else { 0 }))
-    }
+    let n: u64 = 0
+    r.calls.for_each { k, _ => if k >> 32 == node { n += 1 } }
+    n
 }
 
 /// This node's view of the cluster at `now_ms`, for the admin API and metrics.

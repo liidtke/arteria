@@ -17,19 +17,16 @@ impl std.Show for ExportHeader {
     }
 }
 
-priv fn hex_digit_value(c: u8) -> Option<u8> {
-    if c >= '0' && c <= '9' { .Some(c - '0') } else if c >= 'a' && c <= 'f' { .Some(c - 'a' + 10) } else if c >= 'A' && c <= 'F' { .Some(c - 'A' + 10) } else { .None }
-}
-
 /// `%XX` decoded, keeping `+` literal (OTLP header env encoding).
 pub fn percent_decode_header(raw: str) -> str {
     let bytes: Vec<u8> = []
+    let rb: [u8] = raw
     let i: u64 = 0
     while i < raw.len() {
-        let c = raw.byte(i)
+        let c = rb[i]
         if c == '%' && i + 2 < raw.len() {
-            let hi = hex_digit_value(raw.byte(i + 1))
-            let lo = hex_digit_value(raw.byte(i + 2))
+            let hi = hex_value(rb[i + 1])
+            let lo = hex_value(rb[i + 2])
             if hi is .Some(h) && lo is .Some(l) {
                 bytes.push(h * 16 + l)
                 i += 3
@@ -82,8 +79,9 @@ pub fn parse_otlp_endpoint(endpoint: str) -> Option<OtlpEndpoint> {
     if !e.starts_with("http://") { return .None }
     let rest = e[7..].clone()
     if rest.is_empty() { return .None }
+    let rb: [u8] = rest
     for i in 0..rest.len() {
-        let b = rest.byte(i)
+        let b = rb[i]
         if b <= ' ' || b == '?' || b == '#' { return .None }
     }
     let slash = (try rest.find("/")).ok()
@@ -114,8 +112,9 @@ pub fn parse_otlp_endpoint(endpoint: str) -> Option<OtlpEndpoint> {
         }
     }
     if host.is_empty() { return .None }
+    let hb: [u8] = host
     for i in 0..host.len() {
-        let b = host.byte(i)
+        let b = hb[i]
         if b != '.' && b != ':' && b != '-' && b != '%' && !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')) { return .None }
     }
     let dial_host = if host == "localhost" { "127.0.0.1" } else { host.clone() }
@@ -263,7 +262,7 @@ priv fn stats_success(q: LogExportQueue, count: u64, seconds: u64) {
 }
 
 priv fn stats_last_error(q: LogExportQueue) -> str {
-    std.sync.Shared.with_mutex<str, str>(q.last_error, |mut st: str| -> str { st.clone() })
+    std.sync.Shared.with_mutex<str, str>(q.last_error) { mut st: str => st.clone() }
 }
 
 priv fn queue_take(q: LogExportQueue) -> Option<LogExportRecord> {
@@ -332,8 +331,9 @@ priv fn reserved_header(name: str) -> bool {
 
 priv fn valid_header_name(name: str) -> bool {
     if name.is_empty() { return false }
+    let nb: [u8] = name
     for i in 0..name.len() {
-        let c = name.byte(i)
+        let c = nb[i]
         let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
         if !ok { return false }
     }
@@ -341,9 +341,10 @@ priv fn valid_header_name(name: str) -> bool {
 }
 
 priv fn valid_header_value(v: str) -> bool {
+    let vb: [u8] = v
     for i in 0..v.len() {
-        let c = v.byte(i)
-        if c < 0x20 && c != 9 || c == 127 { return false }
+        let c = vb[i]
+        if c < 0x20 && c != '\t' || c == 127 { return false }
     }
     true
 }

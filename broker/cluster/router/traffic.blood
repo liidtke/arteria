@@ -25,15 +25,13 @@ pub fn Router.handle(mut r: Router, mut b: arteria.Broker, conn: u64, token: u64
 /// Client connection `conn` closed: its consumers end on every node and its pending replies
 /// are dropped.
 pub fn Router.disconnect(mut r: Router, mut b: arteria.Broker, conn: u64) needs { std.sys.Fs } {
-    for cid in r.consumer_slots.keys_view().to_vec() {
-        if consumer_view(r, cid) is .Some(c) && c.conn == conn { drop_consumer(mut r, mut b, cid) }
+    let doomed: Vec<u32> = []
+    r.consumer_slots.for_each { cid, slot =>
+        if consumer_at_slot(r, slot) is .Some(c) && c.conn == conn { doomed.push(cid) }
     }
-    for id in r.jobs.keys_view().to_vec() {
-        if r.jobs.get_view(id) is .Some(j) && j.conn == conn { let _ = r.jobs.remove(id) }
-    }
-    for id in r.replies.keys_view().to_vec() {
-        if r.replies.get_view(id) is .Some(j) && j.conn == conn { let _ = r.replies.remove(id) }
-    }
+    for cid in doomed { drop_consumer(mut r, mut b, cid) }
+    r.jobs.retain { _, j => j.conn != conn }
+    r.replies.retain { _, j => j.conn != conn }
 }
 
 priv fn on_deliver(mut r: Router, node: u64, cid: u32, move d: arteria.wire.Delivery) {
@@ -147,7 +145,9 @@ pub fn Router.link_up(mut r: Router, mut b: arteria.Broker, node: u64, declares:
     for d in declares {
         send(mut r, mut b, node, d.clone(), .Merge)
     }
-    for cid in r.consumer_slots.keys_view().to_vec() {
+    let cids: Vec<u32> = []
+    r.consumer_slots.for_each { cid, _ => cids.push(cid) }
+    for cid in cids {
         subscribe_on(mut r, mut b, cid, node)
     }
 }
@@ -194,11 +194,15 @@ priv fn drop_calls(mut r: Router, node: u64) -> Vec<(u64, Vec<u64>)> {
 /// Tags from `node` stay counted against their consumer's credit until the client finishes
 /// them, but finishing them does nothing: the node let them go.
 priv fn mark_lost_tags(mut r: Router, node: u64) {
-    for t in r.tags.keys_view().to_vec() {
-        let .Some(tr) = r.tags.lookup(t) else { continue }
-        if tr.node != node || tr.lost { continue }
-        r.tags.insert(t, TagRef { lost: true, ..tr })
-        if consumer_take(mut r, tr.cid) is .Some((slot, c)) {
+    let cids: Vec<u32> = []
+    r.tags.for_each_mut { _, mut tr =>
+        if tr.node == node && !tr.lost {
+            tr.lost = true
+            cids.push(tr.cid)
+        }
+    }
+    for cid in cids {
+        if consumer_take(mut r, cid) is .Some((slot, c)) {
             c.lost += 1
             consumer_put(mut r, slot, c)
         }
@@ -207,7 +211,9 @@ priv fn mark_lost_tags(mut r: Router, node: u64) {
 
 /// Every consumer's window on `node` is gone; its credit moves to the other nodes.
 priv fn reset_windows(mut r: Router, mut b: arteria.Broker, node: u64) needs { std.sys.Fs } {
-    for cid in r.consumer_slots.keys_view().to_vec() {
+    let cids: Vec<u32> = []
+    r.consumer_slots.for_each { cid, _ => cids.push(cid) }
+    for cid in cids {
         if consumer_take(mut r, cid) is .Some((slot, c)) {
             c.wins[node] = Win {}
             consumer_put(mut r, slot, c)
@@ -223,10 +229,11 @@ pub fn Router.tick(mut r: Router, mut b: arteria.Broker, now_ms: u64) needs { st
     let late = late_nodes(r)
     expire_tags(mut r, mut b)
     // A node waiting for credit while another sat on a grant it never used.
-    for cid in r.consumer_slots.keys_view().to_vec() {
-        let waiting = if consumer_view(r, cid) is .Some(c) { has_blocked(r, c) } else { false }
-        if waiting { rebalance(mut r, mut b, cid) }
+    let waiting: Vec<u32> = []
+    r.consumer_slots.for_each { cid, slot =>
+        if consumer_at_slot(r, slot) is .Some(c) && has_blocked(r, c) { waiting.push(cid) }
     }
+    for cid in waiting { rebalance(mut r, mut b, cid) }
     let limit = r.cfg.cluster.forward_timeout_ms
     for node in late {
         let name = node_name(r, node)
@@ -239,11 +246,12 @@ pub fn Router.tick(mut r: Router, mut b: arteria.Broker, now_ms: u64) needs { st
 /// Peers with a request older than `forward_timeout_ms`.
 priv fn late_nodes(r: Router) -> Vec<u64> {
     let limit = r.cfg.cluster.forward_timeout_ms.to_u64()
+    let now = r.now_ms
+    let me = r.me
     let late: Set<u64> = []
-    for k in r.calls.keys_view() {
+    r.calls.for_each { k, s =>
         let node = k >> 32
-        if node == r.me { continue }
-        if r.calls.get_view(k) is .Some(s) && r.now_ms - std.num.min(r.now_ms, s.sent_ms) >= limit { let _ = late.insert(node) }
+        if node != me && now - std.num.min(now, s.sent_ms) >= limit { let _ = late.insert(node) }
     }
     late.items_view().to_vec()
 }
@@ -252,13 +260,13 @@ priv fn late_nodes(r: Router) -> Vec<u64> {
 /// clocks, and gives their credit back.
 priv fn expire_tags(mut r: Router, mut b: arteria.Broker) needs { std.sys.Fs } {
     let limit = r.cfg.cluster.forward_timeout_ms.to_u64()
+    let now = r.now_ms
     let gone: Vec<TagRef> = []
-    for t in r.tags.keys_view().to_vec() {
-        let .Some(tr) = r.tags.lookup(t) else { continue }
-        if tr.deadline_ms + limit <= r.now_ms {
-            let _ = r.tags.remove(t)
+    r.tags.retain { _, tr =>
+        if tr.deadline_ms + limit <= now {
             gone.push(tr)
-        }
+            false
+        } else { true }
     }
     for tr in gone {
         release_held(mut r, tr)

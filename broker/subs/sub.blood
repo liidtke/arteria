@@ -250,11 +250,6 @@ pub fn Sub.consumer_count(sub: Sub) -> u64 {
     sub.consumers.len()
 }
 
-/// Whether `consumer` consumes from this subscription.
-pub fn Sub.has_consumer(sub: Sub, consumer: u64) -> bool {
-    sub.consumers.contains(consumer)
-}
-
 /// Every attached consumer, in attach order.
 pub fn Sub.consumer_ids(sub: Sub) -> Vec<u64> {
     sub.consumers.keys_view().to_vec()
@@ -365,9 +360,7 @@ pub fn Sub.detach(mut sub: Sub, consumer: u64, now_ms: u64) {
     sub.sorted_ids.retain { c => c != consumer }
     if sub.mode == .Ordered { sub.needs_rebalance = true }
     let tags: Vec<u64> = []
-    for t in sub.leases.keys_view() {
-        if sub.leases.lookup(t) is .Some(l) && l.consumer == consumer { tags.push(t) }
-    }
+    sub.leases.for_each { t, l => if l.consumer == consumer { tags.push(t) } }
     for t in tags {
         let .Some(l) = sub.leases.remove(t) else { continue }
         let _ = sub.streams[l.stream].inflight.remove(l.offset)
@@ -466,9 +459,7 @@ pub fn Sub.tick(mut sub: Sub, now_ms: u64) {
     }
     if now_ms < sub.earliest_lease_ms { return }
     let expired: Vec<u64> = []
-    for t in sub.leases.keys_view() {
-        if sub.leases.lookup(t) is .Some(l) && l.deadline_ms <= now_ms { expired.push(t) }
-    }
+    sub.leases.for_each { t, l => if l.deadline_ms <= now_ms { expired.push(t) } }
     expired.sort()
     for t in expired {
         let .Some(l) = sub.leases.lookup(t) else { continue }
@@ -523,9 +514,7 @@ pub fn Sub.untake_changes(mut sub: Sub, move changes: Vec<Change>) {
 /// Moves retries due at `now_ms` to `ready`, oldest offset first.
 priv fn promote(mut s: Stream, now_ms: u64) {
     let due: Vec<u64> = []
-    for o in s.waiting.keys_view() {
-        if s.waiting.lookup(o) is .Some(at) && at <= now_ms { due.push(o) }
-    }
+    s.waiting.for_each { o, at => if at <= now_ms { due.push(o) } }
     due.sort()
     for o in due {
         let _ = s.waiting.remove(o)
@@ -535,8 +524,8 @@ priv fn promote(mut s: Stream, now_ms: u64) {
 
 priv fn min_lease_ms(sub: Sub) -> u64 {
     let best: u64 = std.u64.MAX
-    for t in sub.leases.keys_view() {
-        if sub.leases.lookup(t) is .Some(l) && l.deadline_ms < best { best = l.deadline_ms }
+    for l in sub.leases.values_view() {
+        if l.deadline_ms < best { best = l.deadline_ms }
     }
     best
 }
@@ -545,8 +534,8 @@ priv fn min_wait_ms(sub: Sub) -> u64 {
     let best: u64 = std.u64.MAX
     for i in 0..sub.streams.len() {
         let s = sub.streams.get_view(i) ?? continue
-        for o in s.waiting.keys_view() {
-            if s.waiting.lookup(o) is .Some(at) && at < best { best = at }
+        for at in s.waiting.values_view() {
+            if at < best { best = at }
         }
     }
     best
@@ -844,8 +833,7 @@ pub fn Sub.snapshot(sub: Sub) -> Vec<StreamState> {
     for s in sub.streams {
         let done: Vec<Span> = s.done.spans_view().to_vec()
         let failed: Vec<FailState> = []
-        for o in s.failures.keys_view() {
-            let attempts = s.failures.lookup(o) ?? 0
+        s.failures.for_each { o, attempts =>
             let dead = s.dying.contains(o)
             let due = s.waiting.lookup(o) ?? 0
             failed.push(FailState { offset: o, attempts, due_ms: due, dead })
@@ -880,36 +868,39 @@ priv fn audit(sub: Sub) -> str {
         for o in s.dying.items_view() {
             if !s.failures.contains(o) { return "stream $i: dying $o has no failure count" }
         }
-        for o in s.failures.keys_view() {
-            let n = s.failures.lookup(o) ?? 0
-            if n >= sub.policy.max_attempts && !s.dying.contains(o) { return "stream $i: $o failed $n times and is not dead" }
+        let failed_problem = ""
+        s.failures.for_each { o, n =>
+            if failed_problem.is_empty() && n >= sub.policy.max_attempts && !s.dying.contains(o) { failed_problem = "stream $i: $o failed $n times and is not dead" }
         }
+        if !failed_problem.is_empty() { return failed_problem }
         if sub.mode == .Ordered && s.inflight.len() > 1 { return "stream $i: ${s.inflight.len()} in flight in ordered mode" }
         if sub.mode == .Ordered && !s.inflight.is_empty() && s.owner.is_none() { return "stream $i: in flight with no owner" }
-        let leased = loop (k: u64 = 0, acc: u64 = 0) {
-            let keys = sub.leases.keys_view()
-            if k == keys.len() { break acc }
-            let hit = if sub.leases.lookup(keys[k]) is .Some(l) && l.stream == i { 1 } else { 0 }
-            continue(k + 1, acc + hit)
+        let leased: u64 = 0
+        for l in sub.leases.values_view() {
+            if l.stream == i { leased += 1 }
         }
         if leased != s.inflight.len() { return "stream $i: $leased leases for ${s.inflight.len()} in flight" }
     }
-    for t in sub.leases.keys_view() {
-        let .Some(l) = sub.leases.lookup(t) else { continue }
-        if !sub.streams[l.stream].inflight.contains(l.offset) { return "lease $t: offset ${l.offset} not in flight" }
-        if l.attempt > sub.policy.max_attempts { return "lease $t: attempt ${l.attempt} over the limit" }
-        if sub.mode == .Ordered && sub.streams[l.stream].owner != .Some(l.consumer) { return "lease $t: held by ${l.consumer}, not the partition's owner" }
-    }
-    for c in sub.consumers.keys_view() {
-        let .Some(info) = sub.consumers.lookup(c) else { continue }
-        let held = loop (k: u64 = 0, acc: u32 = 0) {
-            let keys = sub.leases.keys_view()
-            if k == keys.len() { break acc }
-            let hit: u32 = if sub.leases.lookup(keys[k]) is .Some(l) && l.consumer == c { 1 } else { 0 }
-            continue(k + 1, acc + hit)
+    let lease_problem = ""
+    sub.leases.for_each { t, l =>
+        if lease_problem.is_empty() {
+            if !sub.streams[l.stream].inflight.contains(l.offset) { lease_problem = "lease $t: offset ${l.offset} not in flight" }
+            else if l.attempt > sub.policy.max_attempts { lease_problem = "lease $t: attempt ${l.attempt} over the limit" }
+            else if sub.mode == .Ordered && sub.streams[l.stream].owner != .Some(l.consumer) { lease_problem = "lease $t: held by ${l.consumer}, not the partition's owner" }
         }
-        if held != info.held { return "consumer $c: holds $held, counted ${info.held}" }
     }
+    if !lease_problem.is_empty() { return lease_problem }
+    let consumer_problem = ""
+    sub.consumers.for_each { c, info =>
+        if consumer_problem.is_empty() {
+            let held: u32 = 0
+            for l in sub.leases.values_view() {
+                if l.consumer == c { held += 1 }
+            }
+            if held != info.held { consumer_problem = "consumer $c: holds $held, counted ${info.held}" }
+        }
+    }
+    if !consumer_problem.is_empty() { return consumer_problem }
     if !sub.leases.is_empty() && sub.earliest_lease_ms > min_lease_ms(sub) { return "earliest lease deadline is past the real one" }
     if sub.earliest_wait_ms > min_wait_ms(sub) { return "earliest retry deadline is past the real one" }
     ""

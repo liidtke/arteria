@@ -33,9 +33,9 @@ priv fn nodes_of(n: u64) -> Vec<arteria.ClusterNode> {
 }
 
 priv fn node_cfg_with(n: u64, i: u64, sync: arteria.SyncPolicy) -> arteria.Config {
-    let app = arteria.Token { name: "app", digest: arteria.token_digest("a").to_vec(), publish: ["*"], consume: ["*"], declare: true }
-    let reader = arteria.Token { name: "reader", digest: arteria.token_digest("r").to_vec(), consume: ["works-*"] }
-    let peer = arteria.Token { name: "cluster", digest: arteria.token_digest("p").to_vec(), peer: true }
+    let app = arteria.Token { name: "app", digest: arteria.token_digest("a"), publish: ["*"], consume: ["*"], declare: true }
+    let reader = arteria.Token { name: "reader", digest: arteria.token_digest("r"), consume: ["works-*"] }
+    let peer = arteria.Token { name: "cluster", digest: arteria.token_digest("p"), peer: true }
     arteria.Config {
         data_dir: "/data/${NODE_IDS[i]}",
         // `.Off` in most tests: no fsync, so nothing forks and they run on the native engine with

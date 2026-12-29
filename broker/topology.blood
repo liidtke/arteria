@@ -145,7 +145,7 @@ pub fn Topology.save(t: Topology, data_dir: str) needs { std.sys.Fs } fails { st
     let tmp = std.path.join(data_dir, "topology.json.tmp")
     let fd = arteria.fsio.open(tmp, .ReadWriteCreateTrunc)?
     let wrote: Result<(), std.sys.IoError> = try {
-        arteria.fsio.write_all_at(fd, 0, std.bytes.of_str(std.json.encode_pretty(t)))?
+        arteria.fsio.write_all_at(fd, 0, std.json.encode_pretty(t))?
         arteria.fsio.sync(fd)?
     }
     arteria.fsio.close(fd)

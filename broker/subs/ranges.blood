@@ -26,7 +26,8 @@ pub fn RangeSet.new() -> RangeSet {
 /// The set holding the offsets in `spans`, which may overlap or touch and come in any order;
 /// empty spans are ignored.
 pub fn RangeSet.of(spans: [Span]) -> RangeSet {
-    let sorted: Vec<Span> = spans.to_vec().filter { sp => sp.from < sp.to }
+    let sorted: Vec<Span> = spans.to_vec()
+    sorted.retain { sp => sp.from < sp.to }
     sorted.sort_by { a, b => a.from.cmp(b.from) }
     let s = RangeSet.new()
     for sp in sorted {
@@ -102,13 +103,20 @@ pub fn RangeSet.take_from(mut s: RangeSet, floor: u64) -> u64 {
 /// Takes out every offset below `start`.
 pub fn RangeSet.drop_below(mut s: RangeSet, start: u64) {
     let i = after(s, start)
+    if i == 0 {
+        if s.spans.is_empty() || s.spans[0].from >= start { return }
+        let cut = start - s.spans[0].from
+        s.spans[0].from = start
+        s.count -= cut
+        return
+    }
     let gone = loop (k: u64 = 0, acc: u64 = 0) {
         if k == i { break acc }
         continue(k + 1, acc + s.spans[k].to - s.spans[k].from)
     }
     let cut = if i < s.spans.len() && s.spans[i].from < start { start - s.spans[i].from } else { 0 }
     if cut > 0 { s.spans[i].from = start }
-    s.spans = s.spans.view_of()[i..].to_vec()
+    s.spans.drop_front(i)
     s.count -= gone + cut
 }
 

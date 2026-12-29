@@ -77,19 +77,19 @@ priv fn arg(a: CtlArgs, what: str) -> str fails { CliError } {
 
 /// `s` with every byte outside `[A-Za-z0-9._-]` as `%XX`.
 pub fn percent_encode(s: str) -> str {
-    let out = ""
+    let out = std.bytes.Bytes.new()
+    let sb: [u8] = s
     for i in 0..s.len() {
-        let c = s.byte(i)
+        let c = sb[i]
         let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
         if plain {
-            let one: Vec<u8> = [c]
-            out.push(std.text.from_utf8(one) ?? "")
+            out.push_byte(c)
         } else {
-            let hex = std.enc.hex_str_in([c], .Upper)
-            out.push("%$hex")
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, std.enc.Case.Upper)
         }
     }
-    out
+    out.to_str() ?? ""
 }
 
 priv fn query(pairs: [(str, Option<str>)]) -> str {
@@ -325,7 +325,7 @@ pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Ne
     }
     match done {
         .Ok(report) => {
-            let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(report.out))
+            let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(report.out)
             for f in report.failed {
                 std.sys.Stdio.eprintln("arteria ctl: $f")
             }

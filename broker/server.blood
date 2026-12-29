@@ -246,14 +246,6 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) nee
     }
 }
 
-priv fn phase_name(p: Phase) -> str {
-    match p {
-        .Greeting => "greeting",
-        .Ready => "ready",
-        .Closing => "closing",
-    }
-}
-
 /// Decodes what is in the session's inbox and hands the requests to the broker.
 /// Any peer link's outbox is over its high-water mark: local publishers wait too.
 priv fn links_paused(srv: Server) -> bool {
@@ -265,8 +257,8 @@ priv fn links_paused(srv: Server) -> bool {
 
 /// Updates a session's outbox high/low state and tells the broker when it changes.
 priv fn note_outbox(mut srv: Server, mut s: Session) {
-    let was = s.outbox_paused();
-    s.check_outbox(srv.cfg);
+    let was = s.outbox_paused()
+    s.check_outbox(srv.cfg)
     if s.outbox_paused() != was { srv.broker.set_conn_paused(s.id, s.outbox_paused()) }
     if was && !s.outbox_paused() && s.phase == .Ready && !s.inbox.is_empty() && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
         srv.backlog = true
@@ -288,7 +280,7 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
     for f in move requests {
         if routed { srv.router.handle(mut srv.broker, s.id, s.token, move f, at) } else { srv.broker.handle(s.id, s.token, f, at) }
     }
-    srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
+    srv.broker.client_status(s.id, s.phase, s.unconfirmed)
     if s.phase == .Ready && s.unconfirmed >= s.max_inflight(srv.cfg).to_u64() && !s.inbox.is_empty() { srv.backlog = true }
 }
 
@@ -412,7 +404,7 @@ priv fn to_sessions(mut srv: Server, mut poll: std.sys.Poller, move outs: Vec<Ou
         if o.released > 0 && !s.inbox.is_empty() && s.phase == .Ready && !s.outbox_paused() && !links_paused(srv) && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() { srv.backlog = true }
         if o.frame is .Some(f) { s.send(f) }
         note_outbox(mut srv, mut s)
-        srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
+        srv.broker.client_status(s.id, s.phase, s.unconfirmed)
         let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
         if open {
             note_outbox(mut srv, mut s)
@@ -492,7 +484,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
             let .Some(slot) = session_slot(srv, fd) else { continue }
             let .Some(s) = session_take(mut srv, slot) else { continue }
             s.tick(srv.cfg, now)
-            srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
+            srv.broker.client_status(s.id, s.phase, s.unconfirmed)
             let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
             if open {
                 note_outbox(mut srv, mut s)
@@ -944,7 +936,8 @@ pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, s
             if stopped is .Some(e) { fail serve_err("poll failed: ${std.text.show(e.kind)}") }
         },
         (q, w) => {
-            if move q is .Ok(p) { let pp = p; std.sys.Poll.close(mut pp) ?? () }
+            if move q is .Ok(p) { let pp = p
+                std.sys.Poll.close(mut pp) ?? () }
             if move w is .Ok(ww) { std.sys.Signals.close(move ww) ?? () }
             close_fd(raw)
             if admin is .Some(a) { close_fd(a) }

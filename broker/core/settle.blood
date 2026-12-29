@@ -523,7 +523,7 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
     }
     for e in mut b.subs {
         for i in 0..e.sub.stream_count() {
-            let ti = b.topic_index.lookup(e.sub.topic(i)) ?? continue
+            let ti = e.stream_topics[i]
             e.sub.set_start(i, b.topics[ti].start(e.sub.partition(i)))
         }
     }

@@ -4,8 +4,8 @@
 namespace arteria
 
 /// Where a client connection is in its handshake.
-@derive(Copy, Eq, Show)
-pub enum Phase {
+@derive(Copy, Eq, Ord, Show)
+pub enum ClientPhase {
     /// Waiting for `HELLO`.
     Greeting
     /// `WELCOME` sent.
@@ -14,11 +14,20 @@ pub enum Phase {
     Closing
 }
 
+/// The admin API spelling of a client phase.
+pub fn ClientPhase.name(p: ClientPhase) -> str {
+    match p {
+        .Greeting => "greeting",
+        .Ready => "ready",
+        .Closing => "closing",
+    }
+}
+
 /// One client connection's protocol state.
 pub struct Session {
     /// Unique for the broker's lifetime; descriptors are reused, these are not.
     priv id: u64,
-    priv phase: Phase = Phase.Greeting,
+    priv phase: ClientPhase = ClientPhase.Greeting,
     /// The client's name from `HELLO`.
     priv name: str = "",
     /// Index of its token in `Config.tokens`, set by `HELLO`.

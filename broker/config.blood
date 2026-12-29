@@ -10,7 +10,7 @@ pub struct Token {
     /// Shown in logs.
     pub name: str,
     /// SHA-256 of the token (`arteria hash-token`).
-    pub digest: Vec<u8>,
+    pub digest: [u8; 32],
     /// Topic globs it may publish to (`*` matches any run of characters).
     pub publish: Vec<str> = [],
     /// Subscription globs it may consume from.
@@ -90,9 +90,9 @@ pub struct ClusterConfig {
 @derive(Eq, Show)
 pub struct LogConfig {
     /// `logfmt` (default) or `json`.
-    pub format: str = "logfmt",
+    pub format: LogFormat = LogFormat.Logfmt,
     /// Minimum level: `debug`, `info` (default), `warn` or `error`.
-    pub level: str = "info",
+    pub level: LogLevel = LogLevel.Info,
     /// `service.name` for JSON/OTLP resource metadata; `OTEL_SERVICE_NAME` overrides it.
     pub service_name: str = "arteria",
     /// `deployment.environment.name`; empty omits it.
@@ -204,7 +204,7 @@ pub struct ConfigError {
 
 /// The SHA-256 digest a config stores for `token`.
 pub fn token_digest(token: str) -> [u8; 32] {
-    std.crypto.sha256(std.bytes.of_str(token))
+    std.crypto.sha256(token)
 }
 
 /// The index of the token in `cfg.tokens` matching `token`, compared in constant time per digest.
@@ -274,8 +274,10 @@ priv fn parse_token(t: toml.Value) -> Token fails { ConfigError } {
     let name = string(t, "name", "")?
     if name.is_empty() { fail bad("every [[token]] needs a name") }
     let hex = string(t, "sha256", "")?
-    let digest = std.enc.hex_decode_vec(hex) ?? fail bad("token $name: sha256 is not hex")
-    if digest.len() != 32 { fail bad("token $name: sha256 must be 64 hex characters (arteria hash-token)") }
+    if hex.len() != 64 { fail bad("token $name: sha256 must be 64 hex characters (arteria hash-token)") }
+    let digest: [u8; 32] = [0; 32]
+    let decoded: Result<u64, std.Malformed> = try std.enc.hex_decode(hex, mut digest)
+    if decoded is .Err(_) { fail bad("token $name: sha256 is not hex") }
     Token { name, digest, publish: strings(t, "publish")?, consume: strings(t, "consume")?, declare: t.get_bool("declare") ?? false, admin: t.get_bool("admin") ?? false, peer: t.get_bool("peer") ?? false }
 }
 
@@ -366,10 +368,10 @@ pub fn Config.parse(text: str) -> Config fails { ConfigError } {
 
 /// `[log]`: format, level and resource metadata.
 priv fn parse_log(l: toml.Value, mut cfg: Config) fails { ConfigError } {
-    let format = string(l, "format", cfg.log.format)?
-    if format != "logfmt" && format != "json" { fail bad("log format must be logfmt or json") }
-    let level = string(l, "level", cfg.log.level)?
-    if level != "debug" && level != "info" && level != "warn" && level != "error" { fail bad("log level must be debug, info, warn or error") }
+    let format_raw = string(l, "format", cfg.log.format.name())?
+    let format = LogFormat.of_name(format_raw) ?? fail bad("log format must be logfmt or json")
+    let level_raw = string(l, "level", cfg.log.level.name())?
+    let level = LogLevel.of_name(level_raw) ?? fail bad("log level must be debug, info, warn or error")
     let service_name = string(l, "service_name", cfg.log.service_name)?
     if service_name.is_empty() { fail bad("log service_name must not be empty") }
     let environment = string(l, "environment", cfg.log.environment)?
@@ -540,7 +542,7 @@ pub fn Config.apply_env(mut cfg: Config, env: EnvOverrides) fails { ConfigError 
         if s.is_empty() { fail bad("ARTERIA_DATA_DIR must not be empty") }
         cfg.data_dir = s.clone()
     }
-    if env.backup_dir is .Some(raw) { cfg.backup_dir = raw.trim().clone() }
+    if env.backup_dir is .Some(raw) { cfg.backup_dir = raw.trim() }
     if env.sync is .Some(raw) {
         cfg.sync = match raw.trim() {
             "group" => .Group,
@@ -552,22 +554,20 @@ pub fn Config.apply_env(mut cfg: Config, env: EnvOverrides) fails { ConfigError 
     let interval = env_u64(env.sync_interval_ms, "ARTERIA_SYNC_INTERVAL_MS", 1, 60_000)?
     if interval is .Some(n) { cfg.sync_interval_ms = n }
     if env.log_format is .Some(raw) {
-        let s = raw.trim()
-        if s != "logfmt" && s != "json" { fail bad("ARTERIA_LOG_FORMAT must be logfmt or json") }
-        cfg.log.format = s.clone()
+        let .Some(f) = LogFormat.of_name(raw.trim()) else { fail bad("ARTERIA_LOG_FORMAT must be logfmt or json") }
+        cfg.log.format = f
     }
     if env.log_level is .Some(raw) {
-        let s = raw.trim()
-        if s != "debug" && s != "info" && s != "warn" && s != "error" { fail bad("ARTERIA_LOG_LEVEL must be debug, info, warn or error") }
-        cfg.log.level = s.clone()
+        let .Some(l) = LogLevel.of_name(raw.trim()) else { fail bad("ARTERIA_LOG_LEVEL must be debug, info, warn or error") }
+        cfg.log.level = l
     }
     if env.token is .Some(raw) && !raw.trim().is_empty() {
-        let plain = raw.trim().clone()
-        let name = if env.token_name is .Some(n) && !n.trim().is_empty() { n.trim().clone() } else { "client" }
+        let plain = raw.trim()
+        let name = if env.token_name is .Some(n) && !n.trim().is_empty() { n.trim() } else { "client" }
         let declare = env_bool(env.token_declare, "ARTERIA_TOKEN_DECLARE", true)?
         cfg.tokens.push(Token {
             name,
-            digest: token_digest(plain).to_vec(),
+            digest: token_digest(plain),
             publish: env_globs(env.token_publish, "*"),
             consume: env_globs(env.token_consume, "*"),
             declare,
@@ -578,7 +578,7 @@ pub fn Config.apply_env(mut cfg: Config, env: EnvOverrides) fails { ConfigError 
     if env.admin_token is .Some(raw) && !raw.trim().is_empty() {
         cfg.tokens.push(Token {
             name: "admin",
-            digest: token_digest(raw.trim()).to_vec(),
+            digest: token_digest(raw.trim()),
             publish: [],
             consume: [],
             declare: false,

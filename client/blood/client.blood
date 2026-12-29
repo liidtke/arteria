@@ -91,9 +91,20 @@ priv fn note_failure(mut c: Client) needs { std.sys.Clock } {
     c.backoff_ms = if wait_ms >= max_ms / 2 { max_ms } else { wait_ms * 2 }
 }
 
+/// Takes the current connection out of `c`, leaving none.
+priv fn take_conn(mut c: Client) -> Option<Conn> {
+    std.mem.replace<Option<Conn>>(mut c.conn, .None)
+}
+
+/// Takes the current connection, or fails when there is none.
+priv fn take_live(mut c: Client) -> Conn fails { Error } {
+    let .Some(conn) = take_conn(mut c) else { fail Error.Io("not connected") }
+    conn
+}
+
 /// Closes the current connection if there is one and forgets it.
 priv fn drop_conn(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
-    let old = std.mem.replace<Option<Conn>>(mut c.conn, .None)
+    let old = take_conn(mut c)
     match move old {
         .Some(conn) => conn.close(),
         .None => {},
@@ -188,9 +199,7 @@ priv fn request_on(mut c: Client, move body: arteria.wire.Body) -> arteria.wire.
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
 {
     ensure_fast(mut c)?
-    let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
-    let .Some(conn) = move held else { fail Error.Io("not connected") }
-    let live = conn
+    let live = take_live(mut c)?
     let result: Result<arteria.wire.Body, Error> = try live.request(move body)
     match result {
         .Ok(reply) => {
@@ -213,9 +222,7 @@ priv fn request_on(mut c: Client, move body: arteria.wire.Body) -> arteria.wire.
 priv fn send_on(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
 {
     ensure_fast(mut c)?
-    let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
-    let .Some(conn) = move held else { fail Error.Io("not connected") }
-    let live = conn
+    let live = take_live(mut c)?
     let result: Result<(), Error> = try live.send(move body)
     match result {
         .Ok(_) => put_conn(mut c, move live),
@@ -263,9 +270,13 @@ pub fn Client.declare_subscription_with(
     let sorted: Vec<str> = []
     for t in topics { sorted.push(t.clone()) }
     sorted.sort()
+    let unique: Vec<str> = []
+    for t in sorted {
+        if unique.is_empty() || unique[unique.len() - 1] != t { unique.push(t.clone()) }
+    }
     let d = Declaration.Subscription {
         name: name.clone(),
-        topics: sorted,
+        topics: unique,
         mode,
         retry,
     }
@@ -314,9 +325,7 @@ pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Messa
     if messages.is_empty() { return [] }
     ensure_fast(mut c)?
     let batch = c.cfg.max_batch
-    let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
-    let .Some(conn) = move held else { fail Error.Io("not connected") }
-    let live = conn
+    let live = take_live(mut c)?
     let result: Result<Vec<arteria.wire.Outcome>, Error> = try live.publish_window(move messages, batch)
     match result {
         .Ok(outcomes) => {

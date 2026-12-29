@@ -4,7 +4,7 @@ namespace arteria.dashboard
 // ---- palette and small paint helpers ----
 
 @derive(Copy)
-struct Palette {
+priv struct Palette {
     orange: terminal.Color,
     blue: terminal.Color,
     green: terminal.Color,
@@ -154,7 +154,7 @@ priv fn console_page(u: App) -> u64 {
     if u.height > 5 { u.height - 5 } else { 1 }
 }
 
-struct TopicLayout {
+priv struct TopicLayout {
     name_x: u64, name_w: u64,
     part_x: u64, part_w: u64,
     msg_x: u64, msg_w: u64,
@@ -192,7 +192,7 @@ priv fn topic_layout(x: u64, w: u64) -> TopicLayout {
     }
 }
 
-struct SubLayout {
+priv struct SubLayout {
     name_x: u64, name_w: u64,
     mode_x: u64, mode_w: u64,
     lag_x: u64, lag_w: u64,
@@ -389,7 +389,7 @@ priv fn paint_topics(mut g: terminal.Grid, u: App, p: Palette) {
     for vr in 0..page {
         let k = u.topic_scroll + vr
         if k >= u.topics.len() { break }
-        let row = u.topics[k].clone()
+        let row = u.topics[k]
         let y = 3 + vr
         let sel = k == u.topic_sel
         if sel { terminal.put_char(mut g, 1, y, std.text.Char(0x258D), bold(p.orange)) }
@@ -408,11 +408,17 @@ priv fn paint_topics(mut g: terminal.Grid, u: App, p: Palette) {
     }
     if dh > 0 {
         let dy = 1 + table_h
-        let sel: TopicRow = if u.topic_sel < u.topics.len() { u.topics[u.topic_sel].clone() } else { TopicRow { name: "", partitions: 0, messages: 0, bytes: 0, published: 0, expired: 0, rate: 0 } }
-        let title = if sel.name.is_empty() { "TOPIC DETAIL" } else { "TOPIC · ${safe(sel.name)} · ${human(sel.rate)} msg/s · peak ${human(peak(sel.hist.view_of()))} · stored ${human(sel.messages)} · expired ${human(sel.expired)}" }
-        panel(mut g, 0, dy, w, dh, title, p)
         let gw = if w > 4 { w - 4 } else { 1 }
-        paint_chart(mut g, 2, dy + 1, gw, dh - 2, sel.hist.view_of(), p.blue, p)
+        if u.topic_sel < u.topics.len() {
+            let sel = u.topics[u.topic_sel]
+            let title = "TOPIC · ${safe(sel.name)} · ${human(sel.rate)} msg/s · peak ${human(peak(sel.hist.view_of()))} · stored ${human(sel.messages)} · expired ${human(sel.expired)}"
+            panel(mut g, 0, dy, w, dh, title, p)
+            paint_chart(mut g, 2, dy + 1, gw, dh - 2, sel.hist.view_of(), p.blue, p)
+        } else {
+            panel(mut g, 0, dy, w, dh, "TOPIC DETAIL", p)
+            let empty: Vec<u64> = []
+            paint_chart(mut g, 2, dy + 1, gw, dh - 2, empty.view_of(), p.blue, p)
+        }
     }
 }
 
@@ -440,7 +446,7 @@ priv fn paint_queues(mut g: terminal.Grid, u: App, p: Palette) {
     for vr in 0..page {
         let k = u.sub_scroll + vr
         if k >= u.subs.len() { break }
-        let row = u.subs[k].clone()
+        let row = u.subs[k]
         let y = 3 + vr
         let sel = k == u.sub_sel
         if sel { terminal.put_char(mut g, 1, y, std.text.Char(0x258D), bold(p.orange)) }
@@ -461,11 +467,17 @@ priv fn paint_queues(mut g: terminal.Grid, u: App, p: Palette) {
     }
     if dh > 0 {
         let dy = 1 + table_h
-        let sel: SubRow = if u.sub_sel < u.subs.len() { u.subs[u.sub_sel].clone() } else { SubRow { name: "", mode: "", topics: "", lag: 0, in_flight: 0, retrying: 0, consumers: 0, dead_letters: 0, delivered: 0, dead_lettered: 0, rate: 0 } }
-        let title = if sel.name.is_empty() { "QUEUE DETAIL" } else { "QUEUE · ${safe(sel.name)} · ${safe(sel.topics)} · ${human(sel.rate)} msg/s · peak ${human(peak(sel.hist.view_of()))} · lag ${human(sel.lag)} · consumers ${sel.consumers} · dead ${sel.dead_letters} · dead-lettered ${human(sel.dead_lettered)}" }
-        panel(mut g, 0, dy, w, dh, title, p)
         let gw = if w > 4 { w - 4 } else { 1 }
-        paint_chart(mut g, 2, dy + 1, gw, dh - 2, sel.hist.view_of(), p.green, p)
+        if u.sub_sel < u.subs.len() {
+            let sel = u.subs[u.sub_sel]
+            let title = "QUEUE · ${safe(sel.name)} · ${safe(sel.topics)} · ${human(sel.rate)} msg/s · peak ${human(peak(sel.hist.view_of()))} · lag ${human(sel.lag)} · consumers ${sel.consumers} · dead ${sel.dead_letters} · dead-lettered ${human(sel.dead_lettered)}"
+            panel(mut g, 0, dy, w, dh, title, p)
+            paint_chart(mut g, 2, dy + 1, gw, dh - 2, sel.hist.view_of(), p.green, p)
+        } else {
+            panel(mut g, 0, dy, w, dh, "QUEUE DETAIL", p)
+            let empty: Vec<u64> = []
+            paint_chart(mut g, 2, dy + 1, gw, dh - 2, empty.view_of(), p.green, p)
+        }
     }
 }
 
@@ -502,7 +514,7 @@ priv fn paint_clients(mut g: terminal.Grid, u: App, p: Palette) {
     for vr in 0..page {
         let k = u.client_scroll + vr
         if k >= u.clients.len() { break }
-        let row = u.clients[k].clone()
+        let row = u.clients[k]
         let y = 3 + vr
         let sel = k == u.client_sel
         if sel { terminal.put_char(mut g, 1, y, std.text.Char(0x258D), bold(p.orange)) }
@@ -524,7 +536,7 @@ priv fn paint_clients(mut g: terminal.Grid, u: App, p: Palette) {
     }
 }
 
-priv fn compact_log(e: arteria.cli.LogEntry) -> str {
+priv fn compact_log(e: view arteria.cli.LogEntry) -> str {
     let line = e.line
     if line.starts_with("ts=") {
         // "ts=2026-12-25T12:34:56Z level=..." -> "12:34:56 level=..."
@@ -554,7 +566,7 @@ priv fn paint_logs(mut g: terminal.Grid, u: App, p: Palette) {
     for vr in 0..page {
         let idx = start + vr
         if idx >= u.logs.len() { break }
-        let e = u.logs[idx].clone()
+        let e = u.logs[idx]
         let line = compact_log(e)
         let style = if e.level == "error" { bold(p.red) } else if e.level == "warn" { ink(p.amber) } else { ink(p.strong) }
         let _ = put(mut g, 2, 2 + vr, if w > 4 { w - 4 } else { 1 }, safe(line), style)
@@ -575,7 +587,7 @@ priv fn paint_console(mut g: terminal.Grid, u: App, p: Palette) {
     for vr in 0..page {
         let idx = start + vr
         if idx >= u.console_output.len() { break }
-        let line = u.console_output[idx].clone()
+        let line = u.console_output[idx]
         let style = match line.tone {
             .Input => bold(p.orange),
             .Error => bold(p.red),
@@ -597,9 +609,18 @@ priv fn paint_console(mut g: terminal.Grid, u: App, p: Palette) {
         // Keep the tail visible when the command is longer than the line.
         let iw = input.str_width()
         let shown = if iw > avail {
-            let cut = input.len().saturating_sub(avail)
-            while cut < input.len() && !input.is_char_boundary(cut) { cut += 1 }
-            input[cut..].clone()
+            let stop = input.len()
+            let start = stop
+            let used: u64 = 0
+            while start > 0 {
+                let prev = start - 1
+                while prev > 0 && !input.is_char_boundary(prev) { prev -= 1 }
+                let w = input[prev..start].str_width()
+                if used + w > avail && used > 0 { break }
+                used += w
+                start = prev
+            }
+            input[start..stop].clone()
         } else { input }
         x = terminal.put_str_clipped(mut g, x, iy, avail, shown, ink(p.strong))
         if x < 2 + limit {

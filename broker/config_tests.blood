@@ -84,15 +84,15 @@ test "sync interval is read" {
 
 test "log settings are read, validated and overridden by OTEL environment variables" {
     let cfg = Config.parse("[log]\nformat = \"json\"\nlevel = \"warn\"\nservice_name = \"arteria-test\"\nenvironment = \"prod\"")?
-    assert cfg.log.format == "json" && cfg.log.level == "warn"
+    assert cfg.log.format == LogFormat.Json && cfg.log.level == LogLevel.Warn
     assert cfg.log.service_name == "arteria-test" && cfg.log.environment == "prod"
     assert refusal("[log]\nformat = \"xml\"").contains("format")
     assert refusal("[log]\nlevel = \"trace\"").contains("level")
     assert refusal("[log]\nservice_name = \"\"").contains("service_name")
-    let base = log_settings(LogConfig { format: "json", level: "debug", service_name: "file-svc", environment: "" }, "inst-1")
+    let base = log_settings(LogConfig { format: LogFormat.Json, level: LogLevel.Debug, service_name: "file-svc", environment: "" }, "inst-1")
     assert base.instance_id == "inst-1"
     let r = log_settings_with_env(base, .Some("env-svc"), .Some("service.name=res-svc,deployment.environment.name=prod"))
-    assert r.format == "json" && r.level == "debug" && r.service_name == "env-svc"
+    assert r.format == LogFormat.Json && r.level == LogLevel.Debug && r.service_name == "env-svc"
     assert r.environment == "prod" && r.instance_id == "inst-1"
     let r2 = log_settings_with_env(base, .None, .Some("service.name=res-svc"))
     assert r2.service_name == "res-svc"
@@ -136,7 +136,7 @@ test "environment overrides apply after the config file" {
     assert cfg.admin_addr == "127.0.0.1" && cfg.admin_port == 7001
     assert cfg.data_dir == "/var/lib/arteria" && cfg.backup_dir == "/backup"
     assert cfg.sync == .Group && cfg.sync_interval_ms == 250
-    assert cfg.log.format == "json" && cfg.log.level == "warn"
+    assert cfg.log.format == LogFormat.Json && cfg.log.level == LogLevel.Warn
     assert cfg.tokens.len() == 2
     assert cfg.accepts("client-secret") == .Some(0)
     assert cfg.accepts("admin-secret") == .Some(1)

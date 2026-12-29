@@ -5,28 +5,35 @@ namespace arteria.cluster
 /// Test hook: what breaks the credit rule, or `""`: for every client consumer, the windows and what the
 /// client holds stay within its credit. Tests run it after every step.
 priv fn router_audit(r: Router) -> str {
-    for cid in r.consumer_slots.keys_view() {
-        let c = consumer_view(r, cid) ?? continue
-        let used = loop (i: u64 = 0, acc: u64 = c.lost.to_u64()) {
-            if i == c.wins.len() { break acc }
-            continue(i + 1, acc + reserved(c.wins[i]).to_u64())
-        }
-        let counted = loop (i: u64 = 0, acc: u64 = c.lost.to_u64()) {
-            if i == c.wins.len() { break acc }
-            continue(i + 1, acc + c.wins[i].held.to_u64())
-        }
-        let held = loop (t: u64 = 0, acc: u64 = 0) {
-            let keys = r.tags.keys_view()
-            if t == keys.len() { break acc }
-            let hit: u64 = if r.tags.lookup(keys[t]) is .Some(tr) && tr.cid == cid { 1 } else { 0 }
-            continue(t + 1, acc + hit)
-        }
-        if used > c.credit.to_u64() { return "consumer $cid: windows use $used of credit ${c.credit}" }
-        if held > c.credit.to_u64() { return "consumer $cid: client holds $held of credit ${c.credit}" }
-        if held != counted { return "consumer $cid: $held tags, counted $counted" }
-        for i in 0..c.wins.len() {
-            if !r.up[i] && (c.wins[i].window > 0 || c.wins[i].held > 0) { return "consumer $cid: window on down node $i" }
+    let problem = ""
+    r.consumer_slots.for_each { cid, slot =>
+        if problem.is_empty() {
+            if consumer_at_slot(r, slot) is .Some(c) {
+                let used = loop (i: u64 = 0, acc: u64 = c.lost.to_u64()) {
+                    if i == c.wins.len() { break acc }
+                    continue(i + 1, acc + reserved(c.wins[i]).to_u64())
+                }
+                let counted = loop (i: u64 = 0, acc: u64 = c.lost.to_u64()) {
+                    if i == c.wins.len() { break acc }
+                    continue(i + 1, acc + c.wins[i].held.to_u64())
+                }
+                let held: u64 = 0
+                for tr in r.tags.values_view() {
+                    if tr.cid == cid { held += 1 }
+                }
+                if used > c.credit.to_u64() { problem = "consumer $cid: windows use $used of credit ${c.credit}" }
+                else if held > c.credit.to_u64() { problem = "consumer $cid: client holds $held of credit ${c.credit}" }
+                else if held != counted { problem = "consumer $cid: $held tags, counted $counted" }
+                else {
+                    for i in 0..c.wins.len() {
+                        if !r.up[i] && (c.wins[i].window > 0 || c.wins[i].held > 0) {
+                            problem = "consumer $cid: window on down node $i"
+                            break
+                        }
+                    }
+                }
+            }
         }
     }
-    ""
+    problem
 }

@@ -1,7 +1,7 @@
 namespace arteria
 
 priv fn tok(name: str, secret: str, publish: Vec<str>, consume: Vec<str>, declare: bool) -> Token {
-    Token { name: name.clone(), digest: token_digest(secret).to_vec(), publish: publish.clone(), consume: consume.clone(), declare }
+    Token { name: name.clone(), digest: token_digest(secret), publish: publish.clone(), consume: consume.clone(), declare }
 }
 
 /// Token 0 may do everything; token 1 may only consume `works-*`. Group sync, so a confirm
@@ -498,7 +498,7 @@ test "after a crash under sync interval, records that take lost offsets again ar
 /// `test_cfg` plus token 2, a cluster peer.
 priv fn peer_cfg() -> Config {
     let cfg = test_cfg()
-    cfg.tokens.push(Token { name: "cluster", digest: token_digest("p").to_vec(), peer: true })
+    cfg.tokens.push(Token { name: "cluster", digest: token_digest("p"), peer: true })
     cfg
 }
 

@@ -33,7 +33,7 @@ test "OTLP headers parse and stay redacted" {
 }
 
 test "OTLP JSON encoding carries resource, severity, attributes and trace context" {
-    let e = LogEvent { event: EVENT_MESSAGE_DEAD_LETTERED, level: "warn", msg: "say \"hi\"", fields: [("arteria.subscription.name", "works-a")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
+    let e = LogEvent { event: EVENT_MESSAGE_DEAD_LETTERED, level: LogLevel.Warn, msg: "say \"hi\"", fields: [("arteria.subscription.name", "works-a")], trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7", trace_flags: 1 }
     let s = LogSettings { service_name: "arteria-test", environment: "prod", instance_id: "node-a" }
     let out = encode_otlp_logs([LogExportRecord { ts_ms: 1_766_707_200_000, event: e }], s)
     assert out.starts_with("{\"resourceLogs\":[{")

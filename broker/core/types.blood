@@ -119,7 +119,7 @@ priv struct SubEntry {
 @derive(Eq, Show)
 pub struct LogEvent {
     pub event: str,
-    pub level: str,
+    pub level: LogLevel,
     pub msg: str,
     pub fields: Vec<(str, str)> = [],
     pub trace_id: str = "",
@@ -129,17 +129,17 @@ pub struct LogEvent {
 
 /// An `info` log event.
 pub fn LogEvent.info(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
-    LogEvent { event: event.clone(), level: "info", msg: msg.clone(), fields }
+    LogEvent { event: event.clone(), level: .Info, msg: msg.clone(), fields }
 }
 
 /// A `warn` log event: something went wrong and the broker carried on.
 pub fn LogEvent.warn(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
-    LogEvent { event: event.clone(), level: "warn", msg: msg.clone(), fields }
+    LogEvent { event: event.clone(), level: .Warn, msg: msg.clone(), fields }
 }
 
 /// An `error` log event: an I/O failure or a refused write.
 pub fn LogEvent.error(event: str, msg: str, move fields: Vec<(str, str)>) -> LogEvent {
-    LogEvent { event: event.clone(), level: "error", msg: msg.clone(), fields }
+    LogEvent { event: event.clone(), level: .Error, msg: msg.clone(), fields }
 }
 
 priv fn note(mut b: Broker, move e: LogEvent) {
@@ -180,7 +180,7 @@ priv struct ClientEntry {
     id: u64,
     name: str = "",
     token: str = "",
-    state: str = "greeting",
+    state: ClientPhase = ClientPhase.Greeting,
     since_ms: u64,
     unconfirmed: u64 = 0,
 }
@@ -322,7 +322,7 @@ pub fn consumer_conn(consumer: u64) -> u64 {
 
 /// Whether connection `conn` has a consumer, plain or peer, on `sub`.
 priv fn consumes_on(sub: arteria.subs.Sub, conn: u64) -> bool {
-    for c in sub.consumer_ids() {
+    for c in sub.consumer_ids_view() {
         if consumer_conn(c) == conn { return true }
     }
     false

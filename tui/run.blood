@@ -44,17 +44,17 @@ priv fn parse_tui_args(args: [str], env_admin: Option<str>, env_token: Option<st
 // ---- terminal loop ----
 
 priv fn render_tui(mut rt: tui.Runtime<u64>, u: App, now_ns: u64) -> u64 {
-    rt.render_with_canvas(now_ns, |mut v| {
+    rt.render_with_canvas(now_ns, { mut v =>
         v.col(.fill()) { v =>
             v.canvas("arteria-admin")
         }
-    }, |_d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid| -> () {
+    }, { _d: tui.engine.Decl, _l: tui.engine.Laid, mut g: terminal.Grid =>
         terminal.clear(mut g)
         paint(mut g, u)
     })
 }
 
-struct TuiSession {
+priv struct TuiSession {
     rt: tui.Runtime<u64>,
     app: App,
     dirty: bool,
