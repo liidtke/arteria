@@ -21,12 +21,13 @@ pub struct Out {
 }
 
 /// A message of a pending publish that got a place in a topic.
+@derive(Copy)
 priv struct Stored {
     /// Its index in the publish.
     idx: u64,
     topic: u64,
-    /// Its deduplication key, empty when it is not remembered.
-    key: str,
+    /// Its deduplication key, when its id is remembered.
+    key: Option<DedupKey>,
     /// Written by this publish, not found by deduplication.
     fresh: bool,
 }
@@ -78,13 +79,12 @@ pub const LATENCY_BOUNDS_US: [u64; 14] = [50, 100, 250, 500, 1000, 2500, 5000, 1
 /// the bound before), one more for longer, and their sum.
 @derive(Eq, Show)
 pub struct Histogram {
-    pub counts: Vec<u64> = [],
+    pub counts: [u64; 15] = [0; 15],
     pub sum_us: u64 = 0,
 }
 
 /// Counts one duration of `us` microseconds.
 pub fn Histogram.observe(mut h: Histogram, us: u64) {
-    if h.counts.is_empty() { h.counts = [0 for _ in 0..LATENCY_BOUNDS_US.len() + 1] }
     let k = loop (i: u64 = 0) {
         if i == LATENCY_BOUNDS_US.len() || us <= LATENCY_BOUNDS_US[i] { break i }
         continue(i + 1)
@@ -153,8 +153,26 @@ priv struct Remembered {
     at_ms: u64,
 }
 
+/// The deduplication identity of a message: its resolved topic index and its id.
+@derive(Copy, Eq, Hash)
+priv struct DedupKey {
+    topic: u64,
+    id: arteria.wire.Id,
+}
+
+impl std.SipHash for DedupKey {
+    @inline fn sip_hash(x: DedupKey, key: std.crypto.SipKey) -> u64 {
+        let raw: [u8; 24] = [0; 24]
+        std.bytes.store_u64_be_slice(mut raw, 0, x.topic)
+        std.bytes.store_u64_be_slice(mut raw, 8, x.id.hi)
+        std.bytes.store_u64_be_slice(mut raw, 16, x.id.lo)
+        key.hash13(raw)
+    }
+}
+
+@derive(Copy)
 priv struct DedupSlot {
-    key: str,
+    key: DedupKey,
     at_ms: u64,
 }
 
@@ -180,10 +198,9 @@ pub struct Broker {
     priv topic_index: Map<str, u64>,
     priv subs: Vec<SubEntry>,
     priv sub_index: Map<str, u64>,
-    priv dedup: std.SecureMap<str, Remembered>,
-    /// Remembered ids oldest first, from `dedup_head` on.
-    priv dedup_order: Vec<DedupSlot>,
-    priv dedup_head: u64,
+    priv dedup: std.SecureMap<DedupKey, Remembered>,
+    /// Remembered ids oldest first.
+    priv dedup_order: std.VecDeque<DedupSlot>,
     /// Low 40 bits of the next delivery tag; the subscription index sits above them.
     priv next_tag: u64,
     priv pending: Vec<Pending>,

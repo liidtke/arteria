@@ -122,9 +122,10 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
     let input = LinkInput { frames: [] }
     l.heard_ns = now_ns
     l.pinged_ns = 0
+    let at: u64 = 0
     loop {
         let limit = if l.phase == .Up { max_frame } else { arteria.wire.MAX_PREAUTH_FRAME }
-        let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(l.inbox, limit)
+        let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(l.inbox.view_of()[at..], limit)
         let n = match measured {
             .Ok(.Some(n)) => n,
             .Ok(.None) => break,
@@ -133,14 +134,14 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
                 break
             },
         }
-        let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(l.inbox.view_of()[..n])
-        l.inbox.consume(n)
+        let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(l.inbox.view_of()[at..at + n])
+        at += n
         let .Ok(f) = decoded else {
             input.failure = .Some("undecodable frame")
             break
         }
         if l.phase != .Up {
-            match f.body {
+            match move f.body {
                 .Welcome { features, .. } => {
                     if features & arteria.wire.FEATURE_PEER == 0 {
                         input.failure = .Some("the node did not accept a peer link")
@@ -161,17 +162,19 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
             }
             continue
         }
-        match f.body {
-            .Ping => l.send(arteria.wire.Frame { corr: f.corr, body: .Pong }),
+        let corr = f.corr
+        match move f.body {
+            .Ping => l.send(arteria.wire.Frame { corr, body: .Pong }),
             .Pong => {},
             .Close { text, .. } => {
                 input.failure = .Some("closed by the node: $text")
                 break
             },
-            _ => input.frames.push(f.clone()),
+            body => input.frames.push(arteria.wire.Frame { corr, body }),
         }
         continue
     }
+    if at > 0 { l.inbox.consume(at) }
     input
 }
 

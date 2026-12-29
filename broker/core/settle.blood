@@ -5,9 +5,9 @@ namespace arteria
 /// Answers publishes whose records are durable, or that the sync policy does not wait for.
 priv fn reply_all(mut b: Broker, move publishes: Vec<Pending>) {
     for taken in move publishes {
-        let publish = taken.clone()
-        let released = publish.outcomes.len()
-        b.out.push(publish_reply(publish.conn, publish.corr, publish.outcomes, released))
+        let Pending { conn, corr, outcomes, .. } = move taken
+        let released = outcomes.len()
+        b.out.push(publish_reply(conn, corr, move outcomes, released))
     }
 }
 
@@ -89,8 +89,8 @@ priv fn refuse_lost(mut b: Broker, mut publishes: Vec<Pending>, lost: [Lost]) {
             if !hit { continue }
             publishes[i].outcomes[idx] = refused_with(.Internal)
             if publishes[i].stored[j].fresh { b.published[topic] -= std.num.min(b.published[topic], 1) }
-            let key = publishes[i].stored[j].key.clone()
-            if !key.is_empty() && b.dedup.get_cloned(key) is .Some(seen) && seen.outcome == outcome { let _ = b.dedup.remove(key) }
+            let key = publishes[i].stored[j].key
+            if key is .Some(k) && b.dedup.get_cloned(k) is .Some(seen) && seen.outcome == outcome { let _ = b.dedup.remove(k) }
         }
     }
 }
@@ -176,28 +176,89 @@ pub fn publish_reply(conn: u64, corr: u32, move outcomes: Vec<arteria.wire.Outco
     Out { conn, frame: .Some(arteria.wire.Frame { corr: 0, body: .Error { code, text: "publish refused" } }), released }
 }
 
-priv fn delivery(b: Broker, si: u64, move a: arteria.subs.Assign) -> Result<Option<arteria.wire.Delivery>, arteria.store.Error> needs { std.sys.Fs } {
-    let ti = b.subs[si].stream_topics[a.stream]
-    let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(a.partition, a.offset, 1, 0)
-    let records = match got {
-        .Ok(found) => found,
-        .Err(e) => return .Err(e),
-    }
-    let .Some(r) = records.try_pop() else { return .Ok(.None) }
-    if r.offset != a.offset { return .Ok(.None) }
-    .Ok(.Some(arteria.wire.Delivery {
-        tag: a.tag,
+/// Queues one `DELIVER` for `assigned` from `r`.
+priv fn push_delivery(mut b: Broker, si: u64, tag: u64, consumer: u64, partition: u16, offset: u64, attempt: u16, move topic: str, move r: arteria.store.Record) {
+    b.subs[si].delivered += 1
+    let d = arteria.wire.Delivery {
+        tag,
         subscription: b.subs[si].spec.name.clone(),
-        topic: a.topic,
-        partition: a.partition,
-        offset: a.offset,
-        attempt: a.attempt,
+        topic,
+        partition,
+        offset,
+        attempt,
         timestamp_ms: r.timestamp_ms,
         id: r.id,
         key: r.key,
         headers: r.headers,
         body: r.body,
-    }))
+    }
+    let body: arteria.wire.Body = match peer_cid(consumer) {
+        .Some(cid) => .PeerDeliver { consumer: cid, delivery: d },
+        .None => .Deliver(d),
+    }
+    b.out.push(Out { conn: consumer_conn(consumer), frame: .Some(arteria.wire.Frame { corr: 0, body }) })
+}
+
+priv fn ack_missing(mut b: Broker, si: u64, tag: u64, consumer: u64) {
+    let _ = b.subs[si].sub.ack(tag, consumer)
+}
+
+priv fn fail_lease(mut b: Broker, si: u64, now_ms: u64, tag: u64, consumer: u64, stream: u64, partition: u16, offset: u64, move why: str) {
+    let sub_name = b.subs[si].spec.name.clone()
+    let topic = b.subs[si].sub.topic(stream)
+    b.events.push(LogEvent.error(EVENT_STORAGE_READ_FAILED, "read failed", [("arteria.subscription.name", sub_name), ("arteria.topic.name", topic), ("arteria.partition.index", "$partition"), ("arteria.offset", "$offset"), ("error.message", why)]))
+    let _ = b.subs[si].sub.nack(tag, consumer, .Retry, 0, "storage read failed", now_ms)
+}
+
+/// Reads a run of consecutive assignments of one stream in one call and queues their deliveries.
+priv fn deliver_run(mut b: Broker, si: u64, now_ms: u64, assigned: [arteria.subs.Assign], first: u64, end: u64) needs { std.sys.Fs } {
+    let a0 = assigned[first]
+    let ti = b.subs[si].stream_topics[a0.stream]
+    let partition = a0.partition
+    let start = a0.offset
+    if end - first == 1 {
+        let got: Result<Option<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_one(partition, start)
+        match got {
+            .Ok(.Some(r)) => {
+                let topic = b.topic_specs[ti].name.clone()
+                push_delivery(mut b, si, a0.tag, a0.consumer, partition, start, a0.attempt, move topic, move r)
+            },
+            .Ok(.None) => ack_missing(mut b, si, a0.tag, a0.consumer),
+            .Err(e) => fail_lease(mut b, si, now_ms, a0.tag, a0.consumer, a0.stream, partition, start, move std.text.show(e)),
+        }
+        return
+    }
+    let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(partition, start, end - first, 0)
+    match got {
+        .Ok(records) => {
+            let ai = first
+            for r in move records {
+                while ai < end && assigned[ai].offset < r.offset {
+                    let a = assigned[ai]
+                    ack_missing(mut b, si, a.tag, a.consumer)
+                    ai += 1
+                }
+                if ai < end && assigned[ai].offset == r.offset {
+                    let a = assigned[ai]
+                    let topic = b.topic_specs[ti].name.clone()
+                    push_delivery(mut b, si, a.tag, a.consumer, partition, r.offset, a.attempt, move topic, move r)
+                    ai += 1
+                }
+            }
+            while ai < end {
+                let a = assigned[ai]
+                ack_missing(mut b, si, a.tag, a.consumer)
+                ai += 1
+            }
+        },
+        .Err(e) => {
+            let why = std.text.show(e)
+            for j in first..end {
+                let a = assigned[j]
+                fail_lease(mut b, si, now_ms, a.tag, a.consumer, a.stream, partition, a.offset, move why.clone())
+            }
+        },
+    }
 }
 
 /// The broker is stopping: from now on `settle_async` confirms and journals but delivers nothing, so
@@ -222,33 +283,18 @@ priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
         let assigned = if blocked.is_empty() { b.subs[si].sub.pump(now_ms, mut counter) } else { b.subs[si].sub.pump_blocked(now_ms, mut counter, blocked) }
         b.next_tag = (b.next_tag + (counter - start)) & ((1 << TAG_BITS) - 1)
         if b.next_tag == 0 { b.next_tag = 1 }
-        for a in move assigned {
-            let tag = a.tag
-            let consumer = a.consumer
-            let stream = a.stream
-            let partition = a.partition
-            let offset = a.offset
-            match delivery(b, si, move a) {
-                .Ok(.Some(d)) => {
-                    b.subs[si].delivered += 1
-                    let body: arteria.wire.Body = match peer_cid(consumer) {
-                        .Some(cid) => .PeerDeliver { consumer: cid, delivery: d },
-                        .None => .Deliver(d),
-                    }
-                    b.out.push(Out { conn: consumer_conn(consumer), frame: .Some(arteria.wire.Frame { corr: 0, body }) })
-                },
-                // Deleted by retention since the subscription saw it: nothing to deliver.
-                .Ok(.None) => {
-                    let _ = b.subs[si].sub.ack(tag, consumer)
-                },
-                // A storage read failed: keep the message, log it, and fail the lease so it retries.
-                .Err(e) => {
-                    let sub_name = b.subs[si].spec.name.clone()
-                    let topic = b.subs[si].sub.topic(stream)
-                    b.events.push(LogEvent.error(EVENT_STORAGE_READ_FAILED, "read failed", [("arteria.subscription.name", sub_name), ("arteria.topic.name", topic), ("arteria.partition.index", "$partition"), ("arteria.offset", "$offset"), ("error.message", std.text.show(e))]))
-                    let _ = b.subs[si].sub.nack(tag, consumer, .Retry, 0, "storage read failed", now_ms)
-                },
+        b.out.reserve(assigned.len())
+        let total = assigned.len()
+        let k: u64 = 0
+        while k < total {
+            let stream = assigned[k].stream
+            let start = assigned[k].offset
+            let end: u64 = k + 1
+            while end < total && assigned[end].stream == stream && assigned[end].offset == start + (end - k) {
+                end += 1
             }
+            deliver_run(mut b, si, now_ms, assigned.view_of(), k, end)
+            k = end
         }
     }
 }
@@ -286,8 +332,8 @@ priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
         let written: Vec<(arteria.subs.Dead, TraceContext)> = []
         for letter in move dead {
             let ti = b.topic_index.lookup(letter.topic) ?? continue
-            let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(letter.partition, letter.offset, 1, 0)
-            let records: Vec<arteria.store.Record> = match move got {
+            let got: Result<Option<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_one(letter.partition, letter.offset)
+            let .Some(record) = (match move got {
                 .Ok(found) => found,
                 .Err(e) => {
                     let sub_name = b.subs[si].spec.name.clone()
@@ -296,8 +342,7 @@ priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
                     b.subs[si].sub.restore_dead(letter)
                     continue
                 },
-            }
-            let .Some(record) = records.try_pop() else {
+            }) else {
                 // Gone already: nothing to keep.
                 written.push((letter, TraceContext {}))
                 continue
@@ -339,13 +384,16 @@ priv fn journal(mut b: Broker, now_ms: u64) needs { std.sys.Fs, std.tasks.Tasks 
     let problems: Vec<LogEvent> = []
     let appended: Vec<bool> = []
     for e in mut b.subs {
-        let changes = e.sub.take_changes()
-        let put: Result<(), arteria.subs.StateError> = try e.state.append(changes)
+        let fresh: arteria.subs.State = std.Default.default()
+        let st: arteria.subs.State = std.mem.replace(mut e.state, fresh)
+        let put: Result<(), arteria.subs.StateError> = try st.append(e.sub.changes_view())
         if put is .Err(err) {
             // Kept for the next batch: a lost change would bring back a finished message.
-            e.sub.untake_changes(changes)
             problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", e.spec.name.clone()), ("error.message", std.text.show(err))]))
+        } else {
+            e.sub.clear_changes()
         }
+        let _ = std.mem.replace(mut e.state, st)
         appended.push(put.is_ok())
     }
     if due && b.cfg.sync != .Off {

@@ -35,12 +35,11 @@ priv fn Stream.new(topic: str, partition: u16) -> Stream {
 }
 
 /// A delivery `pump` decided on: the broker reads the record and sends `DELIVER`.
-@derive(Eq, Show)
+@derive(Copy, Eq, Show)
 pub struct Assign {
     pub consumer: u64,
     pub tag: u64,
     pub stream: u64,
-    pub topic: str,
     pub partition: u16,
     pub offset: u64,
     pub attempt: u16,
@@ -384,6 +383,16 @@ pub fn Sub.take_changes(mut sub: Sub) -> Vec<Change> {
     std.mem.take(mut sub.changes)
 }
 
+/// The pending changes without taking the vector, so journaling can reuse its capacity.
+pub fn Sub.changes_view(sub: Sub) -> [Change] {
+    sub.changes.view_of()
+}
+
+/// Clears the changes once they were journaled.
+pub fn Sub.clear_changes(mut sub: Sub) {
+    sub.changes.clear()
+}
+
 /// Puts back changes taken with `take_changes` that could not be persisted, ahead of any taken
 /// since, so the next `take_changes` returns them again in order.
 pub fn Sub.untake_changes(mut sub: Sub, move changes: Vec<Change>) {
@@ -448,7 +457,7 @@ priv fn lease(mut sub: Sub, consumer: u64, stream: u64, offset: u64, now_ms: u64
     if sub.consumers.lookup(consumer) is .Some(c) {
         sub.consumers.insert(consumer, Consumer { credit: c.credit, held: c.held + 1 })
     }
-    Assign { consumer, tag, stream, topic: sub.streams[stream].topic.clone(), partition: sub.streams[stream].partition, offset, attempt }
+    Assign { consumer, tag, stream, partition: sub.streams[stream].partition, offset, attempt }
 }
 
 priv fn has_room(sub: Sub, consumer: u64) -> bool {
@@ -575,6 +584,29 @@ pub fn Sub.pump_blocked(mut sub: Sub, now_ms: u64, mut next_tag: u64, blocked: [
     let out: Vec<Assign> = []
     let ids = sorted_consumers(sub)
     if ids.is_empty() || sub.streams.is_empty() { return out }
+    let room: u64 = loop (i: u64 = 0, acc: u64 = 0) {
+        if i == ids.len() { break acc }
+        let c = ids[i]
+        let free = if blocked_by(blocked, c) {
+            0
+        } else if sub.consumers.lookup(c) is .Some(info) {
+            (info.credit - std.num.min(info.credit, info.held)).to_u64()
+        } else {
+            0
+        }
+        continue(i + 1, acc + free)
+    }
+    let available: u64 = if sub.mode == .Shared {
+        loop (i: u64 = 0, acc: u64 = 0) {
+            if i == sub.streams.len() { break acc }
+            let st = sub.streams.get_view(i) ?? break acc
+            let waiting = st.ready.len() + (if st.end > st.cursor { st.end - st.cursor } else { 0 })
+            continue(i + 1, acc + waiting)
+        }
+    } else {
+        sub.streams.len()
+    }
+    out.reserve(std.num.min(room, available))
     for s in mut sub.streams {
         promote(mut s, now_ms)
     }

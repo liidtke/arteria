@@ -45,6 +45,7 @@ priv fn io(e: std.sys.IoError) -> StateError {
 }
 
 /// A subscription's durable delivery state: `state.snap` plus the `state.log` journal.
+@derive(std.Default)
 pub struct State {
     priv dir: str,
     priv journal: str,

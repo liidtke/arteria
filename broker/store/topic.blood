@@ -74,15 +74,15 @@ pub fn Topic.partitions(t: Topic) -> u16 {
 /// The partition for a message with `key` among `partitions`: a hash of the key, so one key
 /// always lands in one partition.
 pub fn key_partition(key: str, partitions: u64) -> u64 {
-    std.hash.xxh64(std.bytes.of_str(key), 0) % partitions
+    std.hash.xxh64(key, 0) % partitions
 }
 
 /// The partition for a message without a key in a cluster: a hash of its id, so a resend of
 /// the same id takes the same route as the first copy (`docs/cluster.md#32-publishing`).
 pub fn id_partition(id: arteria.wire.Id, partitions: u64) -> u64 {
-    let b = std.bytes.Bytes.with_capacity(16)
-    b.push_u64_be(id.hi)
-    b.push_u64_be(id.lo)
+    let b: [u8; 16] = [0; 16]
+    std.bytes.store_u64_be_slice(mut b, 0, id.hi)
+    std.bytes.store_u64_be_slice(mut b, 8, id.lo)
     std.hash.xxh64(b, 0) % partitions
 }
 
@@ -174,6 +174,13 @@ pub fn Topic.read_from(t: Topic, partition: u16, from: u64, max_records: u64, ma
     let p = partition.to_u64()
     if p >= t.logs.len() { return [] }
     t.logs[p].read_from(from, max_records, max_bytes)?
+}
+
+/// One record of `partition` at `offset`, or `.None` when it is outside the stored range.
+pub fn Topic.read_one(t: Topic, partition: u16, offset: u64) -> Option<Record> needs { std.sys.Fs } fails { Error } {
+    let p = partition.to_u64()
+    if p >= t.logs.len() { return .None }
+    t.logs[p].read_one(offset)?
 }
 
 /// `Log.recent_ids` on one partition.

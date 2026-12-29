@@ -90,6 +90,13 @@ priv struct TagRef {
     lost: bool = false,
 }
 
+/// Cached placement key: the resolved topic index and partition.
+@derive(Copy, Eq, Hash)
+priv struct OrderKey {
+    topic: u64,
+    partition: u64,
+}
+
 /// A client `PUBLISH` waiting for the nodes that store its messages.
 priv struct PubJob {
     conn: u64,
@@ -164,8 +171,8 @@ pub struct Router {
     /// `arteria.FORWARD_BOUNDS_MS` plus one past the last; and the sum of those times.
     priv forward_ms: Vec<Vec<u64>>,
     priv forward_sum_ms: Vec<u64>,
-    /// `placement` by `"<topic>\n<partition>"`: the node list is fixed for a router's life.
-    priv orders: Map<str, Vec<u64>>,
+    /// `placement` by topic index and partition: the node list is fixed for a router's life.
+    priv orders: Map<OrderKey, Vec<u64>>,
 }
 
 /// A router for `cfg`, a clustered config, started at `now_ms`. Only this node's own link is up

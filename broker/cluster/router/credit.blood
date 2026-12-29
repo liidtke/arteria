@@ -189,9 +189,10 @@ priv fn release_held(mut r: Router, tr: TagRef) {
 }
 
 priv fn on_ack(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tags: [u64]) needs { std.sys.Fs } {
-    let groups: Map<u64, Vec<u64>> = Map.new()
+    let groups: Vec<Vec<u64>> = [Vec.new() for _ in 0..r.up.len()]
     let touched: Vec<TagRef> = []
     let unknown: u64 = 0
+    let nodes_acked: u64 = 0
     for t in tags {
         let .Some(tr) = tag_on(r, conn, t) else {
             unknown += 1
@@ -204,12 +205,11 @@ priv fn on_ack(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tags:
             rebalance(mut r, mut b, tr.cid)
             continue
         }
-        let g = groups.remove(tr.node) ?? []
-        g.push(tr.remote)
-        groups.insert(tr.node, g)
+        if groups[tr.node].is_empty() { nodes_acked += 1 }
+        groups[tr.node].push(tr.remote)
         touched.push(tr)
     }
-    let job = new_reply(mut r, conn, corr, groups.len(), false)
+    let job = new_reply(mut r, conn, corr, nodes_acked, false)
     if unknown > 0 {
         if r.replies.remove(job) is .Some(j) {
             j.code = .Some(.UnknownTag)
@@ -217,11 +217,15 @@ priv fn on_ack(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tags:
             r.replies.insert(job, j)
         }
     }
-    if groups.is_empty() {
+    if nodes_acked == 0 {
         if r.replies.remove(job) is .Some(j) { finish_reply(mut r, move j) }
     }
-    for node in groups.keys_view().to_vec() {
-        send(mut r, mut b, node, .Ack(groups.lookup(node) ?? []), .Reply(job))
+    groups.reverse()
+    let node: u64 = 0
+    while !groups.is_empty() {
+        let g = groups.try_pop() ?? break
+        if !g.is_empty() { send(mut r, mut b, node, .Ack(g), .Reply(job)) }
+        node += 1
     }
     // Credit moves once per consumer, after every tag of the ack is accounted for.
     let moved: Set<u32> = []

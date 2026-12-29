@@ -245,8 +245,8 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
     }
     let at = srv.clock.now_ms()
     let routed = srv.clustered && !s.peer
-    for f in requests {
-        if routed { srv.router.handle(mut srv.broker, s.id, s.token, f, at) } else { srv.broker.handle(s.id, s.token, f, at) }
+    for f in move requests {
+        if routed { srv.router.handle(mut srv.broker, s.id, s.token, move f, at) } else { srv.broker.handle(s.id, s.token, f, at) }
     }
     srv.broker.client_status(s.id, phase_name(s.phase), s.unconfirmed)
     if s.phase == .Ready && s.unconfirmed >= s.max_inflight(srv.cfg).to_u64() && !s.inbox.is_empty() { srv.backlog = true }
@@ -356,7 +356,7 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
 priv fn to_sessions(mut srv: Server, move outs: Vec<Out>) needs { std.sys.Clock, std.sys.Fs } {
     for o in move outs {
         if srv.clustered && o.conn == arteria.cluster.SELF_CONN {
-            if o.frame is .Some(f) { srv.router.on_link(mut srv.broker, srv.router.me, f, srv.clock.now_ms()) }
+            if move o.frame is .Some(f) { srv.router.on_link(mut srv.broker, srv.router.me, move f, srv.clock.now_ms()) }
             continue
         }
         let .Some(fd) = srv.fds.lookup(o.conn) else { continue }
@@ -558,14 +558,15 @@ priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: 
             .Moved(_) => {
                 let input = srv.links[node].receive(srv.cfg.max_frame, std.sys.Clock.now())
                 let at = srv.clock.now_ms()
-                if input.opened {
+                let arteria.cluster.LinkInput { opened, frames, failure } = move input
+                if opened {
                     let declares = srv.broker.declares()
                     srv.router.link_up(mut srv.broker, node, declares, at)
                 }
-                for f in input.frames {
-                    srv.router.on_link(mut srv.broker, node, f, at)
+                for f in move frames {
+                    srv.router.on_link(mut srv.broker, node, move f, at)
                 }
-                if input.failure is .Some(why) { return close_link(mut srv, mut poll, node, why) }
+                if failure is .Some(why) { return close_link(mut srv, mut poll, node, why) }
             },
             .Blocked => {},
             _ => return close_link(mut srv, mut poll, node, "closed by the node"),

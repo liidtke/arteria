@@ -54,6 +54,9 @@ pub fn Policy.delay_ms(p: Policy, failures: u16, salt: u64) -> u64 {
     }
     let jitter_span = d / 5
     if jitter_span == 0 { return d }
-    let h = std.hash.xxh64(std.bytes.of_str("$salt:$failures"), 0)
+    let raw: [u8; 10] = [0; 10]
+    std.bytes.store_u64_be_slice(mut raw, 0, salt)
+    std.bytes.store_u16_be_slice(mut raw, 8, failures)
+    let h = std.hash.xxh64(raw, 0)
     d - h % (jitter_span + 1)
 }

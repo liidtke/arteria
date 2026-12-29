@@ -20,6 +20,10 @@ pub linear struct Conn {
     priv fd: std.os.Fd,
     priv poll: std.sys.Poller,
     priv rx: std.bytes.Bytes,
+    /// Consumed bytes still at the front of `rx`; compacted before `recv_upto`.
+    priv rx_pos: u64,
+    /// Reusable buffer for encoding one outgoing frame.
+    priv tx: std.bytes.Bytes,
     priv events: Vec<std.sys.PollEvent>,
     priv pending: std.VecDeque<arteria.wire.Delivery>,
     /// `ERROR` frames the broker sent with `corr = 0` (for example a refused `ACK`).
@@ -95,6 +99,8 @@ pub fn Conn.open(node: Address, cfg: Config) -> Conn
         fd,
         poll,
         rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
+        rx_pos: 0,
+        tx: std.bytes.Bytes.with_capacity(READ_CHUNK),
         events: Vec.with_capacity(std.sys.POLL_BATCH),
         pending: std.VecDeque.new<arteria.wire.Delivery>(),
         errors: std.VecDeque.new<arteria.wire.Error>(),
@@ -136,14 +142,14 @@ priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
     needs { std.sys.Net } fails { Error }
 {
     if conn.broken { fail Error.Io("connection is closed") }
-    let out = std.bytes.Bytes.new()
-    let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode(arteria.wire.Frame { corr, body }, mut out)
+    conn.tx.clear()
+    let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode(arteria.wire.Frame { corr, body }, mut conn.tx)
     if encoded.is_err() {
         let e = encoded.err() ?? arteria.wire.Error.new(.Internal, "encode failed")
         conn.broken = true
         fail Error.Protocol("cannot encode frame: ${e.text}")
     }
-    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(conn.fd, out.view_of())
+    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(conn.fd, conn.tx.view_of())
     match sent {
         .Ok(_) => {},
         .Err(e) => {
@@ -201,10 +207,11 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
 {
     loop {
-        let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(conn.rx.view_of(), conn.session.max_frame)
+        let at = conn.rx_pos
+        let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(conn.rx.view_of()[at..], conn.session.max_frame)
         match measured {
             .Ok(.Some(n)) => {
-                let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(conn.rx.view_of()[..n])
+                let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(conn.rx.view_of()[at..at + n])
                 let frame = match decoded {
                     .Ok(f) => f,
                     .Err(e) => {
@@ -212,10 +219,19 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
                         fail Error.Protocol("cannot decode frame: ${e.text}")
                     },
                 }
-                conn.rx.consume(n)
+                conn.rx_pos = at + n
+                if conn.rx_pos == conn.rx.len() {
+                    conn.rx.clear()
+                    conn.rx_pos = 0
+                }
                 return .Some(frame)
             },
-            .Ok(.None) => {},
+            .Ok(.None) => {
+                if conn.rx_pos > 0 {
+                    conn.rx.consume(conn.rx_pos)
+                    conn.rx_pos = 0
+                }
+            },
             .Err(e) => {
                 conn.broken = true
                 fail Error.Protocol("bad frame header: ${e.text}")
@@ -239,18 +255,18 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
 
 /// Handles a frame with no matching pending request: answers broker `PING`s, buffers
 /// `DELIVER`s, records `corr = 0` broker errors and fails on `CLOSE`.
-priv fn unsolicited(mut conn: Conn, frame: arteria.wire.Frame)
+priv fn unsolicited(mut conn: Conn, move frame: arteria.wire.Frame)
     needs { std.sys.Net } fails { Error }
 {
     let corr = frame.corr
-    match frame.body {
+    match move frame.body {
         .Ping => write_frame(mut conn, corr, .Pong)?,
         .Pong => {},
-        .Deliver(d) => conn.pending.push_back(d.clone()),
-        .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text: text.clone() }),
+        .Deliver(d) => conn.pending.push_back(d),
+        .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text }),
         .Close { code, text } => {
             conn.broken = true
-            fail Error.Closed(code, text.clone())
+            fail Error.Closed(code, text)
         },
         other => {
             conn.broken = true
@@ -271,12 +287,12 @@ pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wir
         let next = read_frame(mut conn, .None)?
         let .Some(frame) = next else { continue }
         if frame.corr == corr {
-            match frame.body {
-                .Error { code, text } => fail Error.Broker(code, text.clone()),
-                reply => return reply.clone(),
+            match move frame.body {
+                .Error { code, text } => fail Error.Broker(code, text),
+                reply => return reply,
             }
         }
-        unsolicited(mut conn, frame)?
+        unsolicited(mut conn, move frame)?
         continue
     }
 }
@@ -317,14 +333,14 @@ pub fn Conn.next_delivery(mut conn: Conn, timeout_ms: Option<u64>) -> Option<art
         let next = read_frame(mut conn, remaining)?
         let .Some(frame) = next else { return .None }
         let corr = frame.corr
-        match frame.body {
-            .Deliver(d) => return .Some(d.clone()),
+        match move frame.body {
+            .Deliver(d) => return .Some(d),
             .Ping => write_frame(mut conn, corr, .Pong)?,
             .Pong => {},
-            .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text: text.clone() }),
+            .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text }),
             .Close { code, text } => {
                 conn.broken = true
-                fail Error.Closed(code, text.clone())
+                fail Error.Closed(code, text)
             },
             other => {
                 conn.broken = true
@@ -376,7 +392,7 @@ pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Messa
         let next = read_frame(mut conn, .None)?
         let .Some(frame) = next else { continue }
         let corr = frame.corr
-        match frame.body {
+        match move frame.body {
             .Confirm(list) => {
                 let .Some(front) = pending.front() else {
                     conn.broken = true
@@ -394,20 +410,20 @@ pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Messa
                 inflight -= done.count
                 for o in list { outcomes.push(o) }
             },
-            .Deliver(d) => conn.pending.push_back(d.clone()),
+            .Deliver(d) => conn.pending.push_back(d),
             .Ping => write_frame(mut conn, corr, .Pong)?,
             .Pong => {},
             .Error { code, text } => {
                 if corr == 0 {
-                    conn.errors.push_back(arteria.wire.Error { code, text: text.clone() })
+                    conn.errors.push_back(arteria.wire.Error { code, text })
                 } else {
                     conn.broken = true
-                    fail Error.Broker(code, text.clone())
+                    fail Error.Broker(code, text)
                 }
             },
             .Close { code, text } => {
                 conn.broken = true
-                fail Error.Closed(code, text.clone())
+                fail Error.Closed(code, text)
             },
             other => {
                 conn.broken = true

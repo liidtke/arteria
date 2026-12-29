@@ -57,7 +57,6 @@ pub struct Log {
     /// The next offset and the last segment's size at the last `sync`: what is durable.
     priv synced_next: u64,
     priv synced_size: u64,
-    priv scratch: std.bytes.Bytes,
     /// The newest records as written, from offset `tail_base` on: record `tail_base + i`
     /// starts at `tail[tail_pos[i]]`, and `tail_base + tail_pos.len()` is always the next offset.
     priv tail: std.bytes.Bytes,
@@ -312,7 +311,7 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
     let last = segments.len() - 1
     let synced_next = segments[last].next
     let synced_size = segments[last].size
-    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, scratch: std.bytes.Bytes.with_capacity(65536), tail: std.bytes.Bytes.new(), tail_pos: [], tail_base: synced_next, pending_from: synced_next, pending_pos: synced_size }
+    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, tail: std.bytes.Bytes.new(), tail_pos: [], tail_base: synced_next, pending_from: synced_next, pending_pos: synced_size }
 }
 
 /// Closes every segment file. Unsynced records may be lost; call `sync` first to keep them.
@@ -378,8 +377,6 @@ pub fn Log.append(mut log: Log, timestamp_ms: u64, id: arteria.wire.Id, key: str
     let i = log.segments.len() - 1
     let offset = log.segments[i].next
     let pos = log.segments[i].size
-    log.scratch.clear()
-    push_record(mut log.scratch, offset, timestamp_ms, id, key, headers, body)
     if log.pending_from == offset { log.pending_pos = pos }
     let mark_here = log.segments[i].marks.is_empty() || pos - log.segments[i].marks[log.segments[i].marks.len() - 1].pos >= log.opts.index_every
     if mark_here { log.segments[i].marks.push(Mark { offset, pos }) }
@@ -388,17 +385,11 @@ pub fn Log.append(mut log: Log, timestamp_ms: u64, id: arteria.wire.Id, key: str
     log.segments[i].last_ts = std.num.max(log.segments[i].last_ts, timestamp_ms)
     log.bytes += size
     log.dirty = true
-    keep_in_tail(mut log, offset)
-    offset
-}
-
-/// Adds the record just encoded in `scratch` at `offset` to the tail, after trimming written
-/// records to make room.
-priv fn keep_in_tail(mut log: Log, offset: u64) {
-    trim_tail(mut log, log.scratch.len())
+    trim_tail(mut log, size)
     if log.tail_pos.is_empty() { log.tail_base = offset }
     log.tail_pos.push(log.tail.len())
-    log.tail.push_bytes(log.scratch)
+    push_record(mut log.tail, offset, timestamp_ms, id, key, headers, body)
+    offset
 }
 
 /// Drops the oldest half of the tail while `room` more bytes would take it past its size,
@@ -415,7 +406,11 @@ priv fn trim_tail(mut log: Log, room: u64) {
         }
         let from = if cut < log.tail_pos.len() { log.tail_pos[cut] } else { log.tail.len() }
         log.tail.consume(from)
-        log.tail_pos = [x - from for x in log.tail_pos.view_of()[cut..]]
+        let remaining = log.tail_pos.len() - cut
+        for i in 0..remaining {
+            log.tail_pos[i] = log.tail_pos[cut + i] - from
+        }
+        log.tail_pos.truncate(remaining)
         log.tail_base += cut
         continue
     }
@@ -441,7 +436,7 @@ pub fn Log.write_pending(mut log: Log) needs { std.sys.Fs } fails { Error } {
         log.bytes -= log.segments[last].size - pos
         log.segments[last].size = pos
         log.segments[last].next = log.pending_from
-        log.segments[last].marks = log.segments[last].marks.filter { m => m.pos < pos }
+        log.segments[last].marks.retain { m => m.pos < pos }
         log.tail.truncate(log.tail_pos[k])
         log.tail_pos.truncate(k)
         if log.tail_pos.is_empty() { log.tail_base = log.pending_from }
@@ -540,7 +535,7 @@ pub fn Log.rollback(mut log: Log) needs { std.sys.Fs } fails { Error } {
     log.segments[last].size = log.synced_size
     log.segments[last].next = log.synced_next
     let keep = log.synced_size
-    log.segments[last].marks = log.segments[last].marks.filter { m => m.pos < keep }
+    log.segments[last].marks.retain { m => m.pos < keep }
     log.dirty = false
     log.pending_from = log.synced_next
     log.pending_pos = log.synced_size
@@ -580,6 +575,47 @@ priv fn mark_for(s: Segment, offset: u64) -> u64 {
 /// Offsets outside `start()..next_offset()` return nothing.
 pub fn Log.read_from(log: Log, from: u64, max_records: u64, max_bytes: u64) -> Vec<Record> needs { std.sys.Fs } fails { Error } {
     read_records(log, from, max_records, max_bytes, false)?
+}
+
+/// One record at `offset`, without allocating a result list for the single lookup.
+pub fn Log.read_one(log: Log, offset: u64) -> Option<Record> needs { std.sys.Fs } fails { Error } {
+    if offset < log.start() || offset >= log.next_offset() { return .None }
+    if offset >= log.tail_base && !log.tail_pos.is_empty() {
+        let k = offset - log.tail_base
+        if k < log.tail_pos.len() { return .Some(decode_record(log.tail, log.tail_pos[k])?) }
+    }
+    let si = segment_for(log, offset)
+    let s = log.segments.get_view(si) ?? return .None
+    if s.next == s.base { return .None }
+    let pos = mark_for(s, offset)
+    let end = if si + 1 == log.segments.len() && log.has_pending() { log.pending_pos } else { s.size }
+    let read_size: u64 = 8192
+    let buf = std.bytes.Bytes.with_capacity(read_size)
+    let file_at = pos
+    let at: u64 = 0
+    while file_at + at < end {
+        if buf.len() - at < RECORD_HEADER_LEN {
+            buf.consume(at)
+            file_at += at
+            at = 0
+            let _ = read_at(s.fd, file_at + buf.len(), read_size, mut buf)?
+            if buf.len() - at < RECORD_HEADER_LEN { fail .Corrupt("${s.path}: record header past the end of the file") }
+        }
+        let len = std.bytes.load_u32_be(buf, at).to_u64()
+        if buf.len() - at < RECORD_HEADER_LEN + len {
+            buf.consume(at)
+            file_at += at
+            at = 0
+            let need = RECORD_HEADER_LEN + len - buf.len()
+            let _ = read_at(s.fd, file_at + buf.len(), std.num.max(read_size, need), mut buf)?
+            if buf.len() < RECORD_HEADER_LEN + len { fail .Corrupt("${s.path}: record past the end of the file") }
+        }
+        let .Valid { offset: got, size, .. } = scan(buf, at) else { fail .Corrupt("${s.path}: bad record at byte ${file_at + at}") }
+        if got == offset { return .Some(decode_record(buf, at)?) }
+        if got > offset { return .None }
+        at += size
+    }
+    .None
 }
 
 /// The offset, timestamp and id of the newest `max` records younger than `cutoff_ms` (at or

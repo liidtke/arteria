@@ -133,17 +133,18 @@ priv fn pump(mut s: Sim) needs { std.sys.Fs, std.tasks.Tasks } {
             }
         }
         for i in 0..n {
-            for o in settle_broker(mut s.brokers[i], s.now) {
-                let .Some(f) = o.frame else { continue }
+            for o in move settle_broker(mut s.brokers[i], s.now) {
+                let conn = o.conn
+                let .Some(f) = move o.frame else { continue }
                 moved = true
-                if DEBUG { let _ = dbg("broker $i -> conn ${o.conn}: ${std.text.show(f.body.kind())}") }
-                if o.conn == SELF_CONN {
-                    s.routers[i].on_link(mut s.brokers[i], i, f, s.now)
-                } else if o.conn >= 1000 && o.conn < 1000 + n {
-                    let from = o.conn - 1000
-                    if !lost(s, from, i) { s.routers[from].on_link(mut s.brokers[from], i, f, s.now) }
+                if DEBUG { let _ = dbg("broker $i -> conn $conn: ${std.text.show(f.body.kind())}") }
+                if conn == SELF_CONN {
+                    s.routers[i].on_link(mut s.brokers[i], i, move f, s.now)
+                } else if conn >= 1000 && conn < 1000 + n {
+                    let from = conn - 1000
+                    if !lost(s, from, i) { s.routers[from].on_link(mut s.brokers[from], i, move f, s.now) }
                 } else {
-                    s.got.push(Got { node: i, conn: o.conn, frame: f.clone() })
+                    s.got.push(Got { node: i, conn, frame: f })
                 }
             }
         }
@@ -159,7 +160,7 @@ priv fn pump(mut s: Sim) needs { std.sys.Fs, std.tasks.Tasks } {
 }
 
 priv fn request(mut s: Sim, node: u64, conn: u64, corr: u32, move body: arteria.wire.Body) needs { std.sys.Fs, std.tasks.Tasks } {
-    s.routers[node].handle(mut s.brokers[node], conn, 0, arteria.wire.Frame { corr, body }, s.now)
+    s.routers[node].handle(mut s.brokers[node], conn, 0, move arteria.wire.Frame { corr, body }, s.now)
     pump(mut s)
 }
 
@@ -351,10 +352,10 @@ test "refusals come from the entry node" {
         request(mut s, 1, 5, 3, .Publish(ms))
         let codes = confirm_codes(take(mut s, 1, 5), 3)
         assert codes == [0, arteria.wire.Code.UnknownTopic.to_u16()]
-        s.routers[1].handle(mut s.brokers[1], 6, 1, arteria.wire.Frame { corr: 4, body: .Publish([msg("T", "", 3)]) }, 0)
+        s.routers[1].handle(mut s.brokers[1], 6, 1, move arteria.wire.Frame { corr: 4, body: .Publish([msg("T", "", 3)]) }, 0)
         pump(mut s)
         assert confirm_codes(take(mut s, 1, 6), 4) == [arteria.wire.Code.Denied.to_u16()]
-        s.routers[1].handle(mut s.brokers[1], 6, 1, arteria.wire.Frame { corr: 5, body: .Subscribe { subscription: "other", credit: 1 } }, 0)
+        s.routers[1].handle(mut s.brokers[1], 6, 1, move arteria.wire.Frame { corr: 5, body: .Subscribe { subscription: "other", credit: 1 } }, 0)
         pump(mut s)
         let f = take(mut s, 1, 6)
         assert f[0].body is .Error { code: .Denied, .. }
@@ -675,7 +676,7 @@ test "the router times forwards and link changes" {
         pump(mut s)
         s.now = 2_000
         // Sent at 2,000 and confirmed 30 ms later: the 50 ms bucket.
-        s.routers[0].handle(mut s.brokers[0], 1, 0, arteria.wire.Frame { corr: 9, body: .Publish([msg("T", "", k) for k in 0..40]) }, s.now)
+        s.routers[0].handle(mut s.brokers[0], 1, 0, move arteria.wire.Frame { corr: 9, body: .Publish([msg("T", "", k) for k in 0..40]) }, s.now)
         let waiting = s.routers[0].info(s.now)
         assert waiting.nodes[1].in_flight == 1 && waiting.nodes[0].in_flight == 1
         s.now = 2_030

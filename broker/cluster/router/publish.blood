@@ -4,59 +4,60 @@ namespace arteria.cluster
 
 /// The node a message for `topic`/`partition` goes to: the first reachable one in its order,
 /// else this node.
-priv fn route(mut r: Router, topic: str, partition: u64) -> u64 {
-    let key = "$topic\n$partition"
-    let order = match r.orders.lookup(key) {
-        .Some(o) => o,
-        .None => {
-            let o = placement(r.cfg.cluster.nodes, topic, partition)
-            r.orders.insert(key, o.clone())
-            o
-        },
+priv fn route(mut r: Router, topic_id: u64, topic: str, partition: u64) -> u64 {
+    let key = OrderKey { topic: topic_id, partition }
+    if r.orders.get_view(key) is .None {
+        let o = placement(r.cfg.cluster.nodes, topic, partition)
+        r.orders.insert(key, o)
     }
-    for k in 0..order.len() {
+    let .Some(order) = r.orders.get_view(key) else { return r.me }
+    let (node, skipped, owner) = loop (k: u64 = 0) {
+        if k == order.len() { break (r.me, true, if order.is_empty() { r.me } else { order[0] }) }
         let n = order[k]
-        if r.up[n] {
-            if k > 0 { r.fallbacks[order[0]] += 1 }
-            return n
-        }
+        if r.up[n] { break (n, k > 0, order[0]) }
+        continue(k + 1)
     }
-    if !order.is_empty() { r.fallbacks[order[0]] += 1 }
-    r.me
+    if skipped { r.fallbacks[owner] += 1 }
+    node
 }
 
-priv fn partition_of(m: arteria.wire.Message, partitions: u16) -> u64 {
+priv fn partition_of(key: str, id: arteria.wire.Id, partitions: u16) -> u64 {
     let n = partitions.to_u64()
-    if m.key.is_empty() { arteria.store.id_partition(m.id, n) } else { arteria.store.key_partition(m.key, n) }
-}
-
-priv fn send_part(mut r: Router, mut b: arteria.Broker, node: u64, job: u64, idx: Vec<u64>) needs { std.sys.Fs } {
-    let msgs: Vec<arteria.wire.Message> = []
-    if r.jobs.get_view(job) is .Some(j) {
-        for k in 0..idx.len() {
-            msgs.push(j.messages[idx[k]].clone())
-        }
-    }
-    if node != r.me { r.forwarded[node] += msgs.len() }
-    send(mut r, mut b, node, .Publish(msgs), .Part { job, idx: idx.clone() })
+    if key.is_empty() { arteria.store.id_partition(id, n) } else { arteria.store.key_partition(key, n) }
 }
 
 /// Sends the messages at `idx` of `job` to the nodes their partitions route to now.
 priv fn dispatch(mut r: Router, mut b: arteria.Broker, job: u64, idx: [u64]) needs { std.sys.Fs } {
-    let groups: Map<u64, Vec<u64>> = Map.new()
+    let .Some(j) = r.jobs.remove(job) else { return }
+    let groups: Vec<Vec<u64>> = [Vec.new() for _ in 0..r.up.len()]
     for i in idx {
-        let .Some(j) = r.jobs.get_view(job) else { return }
-        let m = j.messages[i].clone()
+        let .Some(m) = j.messages.get_view(i) else { continue }
         let parts = b.partitions_of(m.topic) ?? 1
-        let node = route(mut r, m.topic, partition_of(m, parts))
-        let g = groups.remove(node) ?? []
-        g.push(i)
-        groups.insert(node, g)
+        let tid = b.topic_id(m.topic) ?? 0
+        let node = route(mut r, tid, m.topic, partition_of(m.key, m.id, parts))
+        groups[node].push(i)
     }
-    for node in groups.keys_view().to_vec() {
-        let g = groups.lookup(node) ?? []
-        send_part(mut r, mut b, node, job, g)
+    groups.reverse()
+    let node: u64 = 0
+    while !groups.is_empty() {
+        let g = groups.try_pop() ?? break
+        if !g.is_empty() {
+            let msgs: Vec<arteria.wire.Message> = Vec.with_capacity(g.len())
+            for k in 0..g.len() {
+                let i = g[k]
+                if node == r.me {
+                    let empty = arteria.wire.Message { topic: "", id: arteria.wire.Id { hi: 0, lo: 0 } }
+                    msgs.push(std.mem.replace(mut j.messages[i], empty))
+                } else if j.messages.get_view(i) is .Some(m) {
+                    msgs.push(m.to_owned())
+                }
+            }
+            if node != r.me { r.forwarded[node] += msgs.len() }
+            send(mut r, mut b, node, .Publish(msgs), .Part { job, idx: g })
+        }
+        node += 1
     }
+    r.jobs.insert(job, j)
 }
 
 /// Answers a finished publish the way the broker does (`arteria.Broker.settle`).
@@ -64,12 +65,12 @@ priv fn finish_publish(mut r: Router, move j: PubJob) {
     r.out.push(arteria.publish_reply(j.conn, j.corr, j.outcomes, j.messages.len()))
 }
 
-priv fn on_publish(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tok: arteria.Token, messages: [arteria.wire.Message]) needs { std.sys.Fs } {
+priv fn on_publish(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tok: arteria.Token, move messages: Vec<arteria.wire.Message>) needs { std.sys.Fs } {
     let n = messages.len()
-    let j = PubJob { conn, corr, messages: messages.to_vec(), outcomes: [arteria.wire.Outcome {} for _ in 0..n], left: n }
+    let j = PubJob { conn, corr, messages, outcomes: [arteria.wire.Outcome {} for _ in 0..n], left: n }
     let routed: Vec<u64> = []
     for i in 0..n {
-        let m = messages[i]
+        let .Some(m) = j.messages.get_view(i) else { continue }
         let refused = tok.publish_refusal(m.topic, b.partitions_of(m.topic).is_some())
         if refused is .Some(c) {
             j.outcomes[i] = arteria.wire.Outcome { code: c.to_u16() }

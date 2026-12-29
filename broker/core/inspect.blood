@@ -36,6 +36,11 @@ pub fn Broker.partitions_of(b: Broker, name: str) -> Option<u16> {
     .Some(b.topic_specs[i].partitions)
 }
 
+/// The internal index of topic `name`, if it exists.
+pub fn Broker.topic_id(b: Broker, name: str) -> Option<u64> {
+    b.topic_index.lookup(name)
+}
+
 /// The lease of subscription `name`, `0` when there is none.
 pub fn Broker.lease_ms(b: Broker, name: str) -> u64 {
     let i = b.sub_index.lookup(name) ?? return 0

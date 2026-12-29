@@ -592,21 +592,24 @@ pub fn Config.apply_env(mut cfg: Config, env: EnvOverrides) fails { ConfigError 
 
 /// Whether `name` matches `pattern`, where `*` matches any run of characters.
 pub fn glob(pattern: str, name: str) -> bool {
+    if pattern == "*" { return true }
     // Iterative matcher with one backtrack point per `*`. Bytes are read in place so an ACL
     // check does not allocate two copies of the pattern and name.
-    let plen = pattern.len()
-    let nlen = name.len()
+    let p: [u8] = pattern
+    let n: [u8] = name
+    let plen = p.len()
+    let nlen = n.len()
     loop (pi: u64 = 0, ni: u64 = 0, star: u64 = std.u64.MAX, mark: u64 = 0) {
         if ni == nlen {
             let rest = loop (k: u64 = pi) {
                 if k == plen { break true }
-                if pattern.byte(k) != '*' { break false }
+                if p[k] != '*' { break false }
                 continue(k + 1)
             }
             break rest
         }
-        if pi < plen && pattern.byte(pi) == '*' { continue(pi + 1, ni, pi, ni) }
-        if pi < plen && pattern.byte(pi) == name.byte(ni) { continue(pi + 1, ni + 1, star, mark) }
+        if pi < plen && p[pi] == '*' { continue(pi + 1, ni, pi, ni) }
+        if pi < plen && p[pi] == n[ni] { continue(pi + 1, ni + 1, star, mark) }
         if star != std.u64.MAX { continue(star + 1, mark + 1, star, mark + 1) }
         break false
     }

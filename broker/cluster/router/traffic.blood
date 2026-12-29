@@ -4,13 +4,14 @@ namespace arteria.cluster
 
 /// Handles one request from client connection `conn`, authenticated as token `token`, at
 /// `now_ms`. `b` is the local broker, read for topics and subscriptions.
-pub fn Router.handle(mut r: Router, mut b: arteria.Broker, conn: u64, token: u64, f: arteria.wire.Frame, now_ms: u64) needs { std.sys.Fs } {
+pub fn Router.handle(mut r: Router, mut b: arteria.Broker, conn: u64, token: u64, move f: arteria.wire.Frame, now_ms: u64) needs { std.sys.Fs } {
     r.now_ms = now_ms
     let corr = f.corr
     let .Some(tok) = r.cfg.token(token) else { return deny_client(mut r, conn, corr, .Unauthorized, "unknown token") }
-    match f.body {
-        .Publish(messages) => on_publish(mut r, mut b, conn, corr, tok, messages),
-        .DeclareTopic { .. } | .DeclareSubscription { .. } => on_declare(mut r, mut b, conn, corr, tok, f.body),
+    match move f.body {
+        .Publish(messages) => on_publish(mut r, mut b, conn, corr, tok, move messages),
+        .DeclareTopic { name, partitions, max_bytes, max_age_ms } => on_declare(mut r, mut b, conn, corr, tok, .DeclareTopic { name, partitions, max_bytes, max_age_ms }),
+        .DeclareSubscription { name, topics, mode, retry } => on_declare(mut r, mut b, conn, corr, tok, .DeclareSubscription { name, topics, mode, retry }),
         .Subscribe { subscription, credit } => on_subscribe(mut r, mut b, conn, corr, tok, subscription, credit),
         .Credit { subscription, credit } => on_credit(mut r, mut b, conn, corr, subscription, credit),
         .Unsubscribe(subscription) => on_unsubscribe(mut r, mut b, conn, corr, subscription),
@@ -112,24 +113,26 @@ priv fn time_forward(mut r: Router, node: u64, ms: u64) {
 }
 
 /// A frame from node `node` on its link (from the local broker when `node` is `me`).
-pub fn Router.on_link(mut r: Router, mut b: arteria.Broker, node: u64, f: arteria.wire.Frame, now_ms: u64) needs { std.sys.Fs } {
+pub fn Router.on_link(mut r: Router, mut b: arteria.Broker, node: u64, move f: arteria.wire.Frame, now_ms: u64) needs { std.sys.Fs } {
     r.now_ms = now_ms
     if node >= r.up.len() { return }
-    match f.body {
-        .PeerDeliver { consumer, delivery } => return on_deliver(mut r, node, consumer, delivery.clone()),
+    let corr = f.corr
+    match move f.body {
+        .PeerDeliver { consumer, delivery } => return on_deliver(mut r, node, consumer, delivery),
         .PeerBlocked(cid) => return on_blocked(mut r, mut b, node, cid),
         .Ping | .Pong | .Welcome { .. } | .Close { .. } => return,
-        _ => {},
+        body => {
+            let .Some(s) = r.calls.remove(call_key(node, corr)) else {
+                if body is .Error { text, .. } {
+                    let name = node_name(r, node)
+                    log(mut r, arteria.LogEvent.warn(arteria.EVENT_CLUSTER_PEER_ERROR, "peer error", [("arteria.node.id", name), ("error.message", text.clone())]))
+                }
+                return
+            }
+            if node != r.me && s.call is .Part { .. } { time_forward(mut r, node, now_ms - std.num.min(now_ms, s.sent_ms)) }
+            on_reply(mut r, mut b, node, s.call, body)
+        },
     }
-    let .Some(s) = r.calls.remove(call_key(node, f.corr)) else {
-        if f.body is .Error { text, .. } {
-            let name = node_name(r, node)
-            log(mut r, arteria.LogEvent.warn(arteria.EVENT_CLUSTER_PEER_ERROR, "peer error", [("arteria.node.id", name), ("error.message", text.clone())]))
-        }
-        return
-    }
-    if node != r.me && s.call is .Part { .. } { time_forward(mut r, node, now_ms - std.num.min(now_ms, s.sent_ms)) }
-    on_reply(mut r, mut b, node, s.call, f.body)
 }
 
 /// The link to `node` is open (its `WELCOME` arrived): merge topology with it and run every

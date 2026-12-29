@@ -2,32 +2,15 @@ namespace arteria
 
 // ---- publish and deduplication ----
 
-priv fn dedup_key(topic: str, id: arteria.wire.Id) -> str {
-    let out = "$topic\n"
-    std.text.push_u64(mut out, id.hi)
-    out.push(":")
-    std.text.push_u64(mut out, id.lo)
-    out
-}
-
 /// Forgets ids past the window or over the limit.
 priv fn forget_old(mut b: Broker, now_ms: u64) {
     loop {
-        if b.dedup_head >= b.dedup_order.len() { break }
-        let live = b.dedup_order.len() - b.dedup_head
-        let oldest = b.dedup_order.get_view(b.dedup_head) ?? break
+        let .Some(oldest) = b.dedup_order.front() else { break }
         let expired = now_ms - std.num.min(now_ms, oldest.at_ms) > b.cfg.dedup_window_ms
-        if !expired && live <= b.cfg.dedup_max { break }
-        let key = oldest.key.clone()
-        if b.dedup.get_cloned(key) is .Some(r) && r.at_ms == oldest.at_ms { let _ = b.dedup.remove(key) }
-        b.dedup_head += 1
+        if !expired && b.dedup_order.len() <= b.cfg.dedup_max { break }
+        let slot = b.dedup_order.pop_front() ?? break
+        if b.dedup.get_cloned(slot.key) is .Some(r) && r.at_ms == slot.at_ms { let _ = b.dedup.remove(slot.key) }
         continue
-    }
-    // Compact once the forgotten prefix is half the queue.
-    if b.dedup_head > 1024 && b.dedup_head * 2 > b.dedup_order.len() {
-        let rest = b.dedup_order.slice(b.dedup_head, b.dedup_order.len())
-        b.dedup_order = rest
-        b.dedup_head = 0
     }
 }
 
@@ -43,8 +26,8 @@ priv fn publish_one(mut b: Broker, tok: Token, m: arteria.wire.Message, now_ms: 
     let .Some(ti) = found else { return (refused_with(.UnknownTopic), .None) }
     if b.disk_alarm() { return (refused_with(.Full), .None) }
     let remember = b.cfg.dedup_window_ms > 0 && b.cfg.dedup_max > 0
-    let key = if remember { dedup_key(m.topic, m.id) } else { "" }
-    if remember && b.dedup.get_cloned(key) is .Some(r) {
+    let key: Option<DedupKey> = if remember { .Some(DedupKey { topic: ti, id: m.id }) } else { .None }
+    if key is .Some(k) && b.dedup.get_cloned(k) is .Some(r) {
         let seen: Option<Stored> = if r.outcome.code == 0 { .Some(Stored { idx: 0, topic: ti, key, fresh: false }) } else { .None }
         return (r.outcome, seen)
     }
@@ -55,11 +38,11 @@ priv fn publish_one(mut b: Broker, tok: Token, m: arteria.wire.Message, now_ms: 
     }
     let _ = b.dirty.insert(ti)
     b.published[ti] += 1
-    if remember {
-        b.dedup.insert(key.clone(), Remembered { outcome, at_ms: now_ms })
-        b.dedup_order.push(DedupSlot { key: key.clone(), at_ms: now_ms })
+    if key is .Some(k) {
+        b.dedup.insert(k, Remembered { outcome, at_ms: now_ms })
+        b.dedup_order.push_back(DedupSlot { key: k, at_ms: now_ms })
     }
-    (outcome, .Some(Stored { idx: 0, topic: ti, key: if remember { key } else { "" }, fresh: true }))
+    (outcome, .Some(Stored { idx: 0, topic: ti, key, fresh: true }))
 }
 
 priv fn on_publish(mut b: Broker, conn: u64, corr: u32, tok: Token, messages: [arteria.wire.Message], now_ms: u64) needs { std.sys.Fs } {

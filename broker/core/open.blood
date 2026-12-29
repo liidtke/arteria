@@ -172,9 +172,9 @@ priv fn recall_ids(mut b: Broker, now_ms: u64) needs { std.sys.Fs } fails { Open
     let skip = seen.len() - std.num.min(seen.len(), b.cfg.dedup_max)
     for k in skip..seen.len() {
         let r = seen[k]
-        let key = dedup_key(b.topic_specs[r.topic].name, r.id)
-        b.dedup.insert(key.clone(), Remembered { outcome: arteria.wire.Outcome { partition: r.partition, offset: r.offset }, at_ms: r.at_ms })
-        b.dedup_order.push(DedupSlot { key, at_ms: r.at_ms })
+        let key = DedupKey { topic: r.topic, id: r.id }
+        b.dedup.insert(key, Remembered { outcome: arteria.wire.Outcome { partition: r.partition, offset: r.offset }, at_ms: r.at_ms })
+        b.dedup_order.push_back(DedupSlot { key, at_ms: r.at_ms })
     }
 }
 
@@ -196,9 +196,8 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey, now_ms: u64) -> Broker n
         topic_index: Map.new(),
         subs: [],
         sub_index: Map.new(),
-        dedup: std.SecureMap.with_key<str, Remembered>(key),
-        dedup_order: [],
-        dedup_head: 0,
+        dedup: std.SecureMap.with_key<DedupKey, Remembered>(key),
+        dedup_order: std.VecDeque.new<DedupSlot>(),
         next_tag: 1,
         pending: [],
         dirty: [],

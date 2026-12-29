@@ -462,11 +462,11 @@ priv fn latency(mut out: str, name: str, help: str, h: Histogram) {
     metric(mut out, name, "histogram", help)
     let total = loop (k: u64 = 0, acc: u64 = 0) {
         if k == LATENCY_BOUNDS_US.len() { break acc }
-        let n = if k < h.counts.len() { h.counts[k] } else { 0 }
+        let n = h.counts[k]
         out.push("${name}_bucket{le=\"${micros_as_seconds(LATENCY_BOUNDS_US[k])}\"} ${acc + n}\n")
         continue(k + 1, acc + n)
     }
-    let all = total + (if h.counts.len() > LATENCY_BOUNDS_US.len() { h.counts[LATENCY_BOUNDS_US.len()] } else { 0 })
+    let all = total + h.counts[LATENCY_BOUNDS_US.len()]
     out.push("${name}_bucket{le=\"+Inf\"} $all\n")
     out.push("${name}_sum ${micros_as_seconds(h.sum_us)}\n")
     out.push("${name}_count $all\n")
