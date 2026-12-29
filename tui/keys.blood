@@ -61,7 +61,7 @@ priv fn log_key(u: App, code: u32) -> (u64, bool) {
     (sc, follow)
 }
 
-priv fn console_key(mut u: App, code: u32, mods: u8) -> bool needs { std.sys.Net } {
+priv fn console_key(mut u: App, code: u32, mods: u8) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if code == terminal.KEY_ESCAPE { u.tab = .Overview; return false }
     if code == terminal.KEY_ENTER { execute_console(mut u); return false }
     if code == terminal.KEY_UP { console_history_prev(mut u); return false }
@@ -100,7 +100,7 @@ priv fn console_key(mut u: App, code: u32, mods: u8) -> bool needs { std.sys.Net
     false
 }
 
-pub fn App.on_event(mut u: App, ev: terminal.Event) -> bool needs { std.sys.Net } {
+pub fn App.on_event(mut u: App, ev: terminal.Event) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let .Some((code, mods)) = key_of(ev) else { return false }
     if (mods & terminal.MOD_CTRL) != 0 && (code == 'c' || code == 'C' || code == 3) { return true }
     if code >= terminal.KEY_F1 && code < terminal.KEY_F1 + 6 {

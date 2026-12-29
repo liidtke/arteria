@@ -176,13 +176,16 @@ pub fn publish_reply(conn: u64, corr: u32, move outcomes: Vec<arteria.wire.Outco
     Out { conn, frame: .Some(arteria.wire.Frame { corr: 0, body: .Error { code, text: "publish refused" } }), released }
 }
 
-priv fn delivery(b: Broker, si: u64, move a: arteria.subs.Assign) -> Option<arteria.wire.Delivery> needs { std.sys.Fs } {
+priv fn delivery(b: Broker, si: u64, move a: arteria.subs.Assign) -> Result<Option<arteria.wire.Delivery>, arteria.store.Error> needs { std.sys.Fs } {
     let ti = b.subs[si].stream_topics[a.stream]
     let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(a.partition, a.offset, 1, 0)
-    let .Ok(records) = got else { return .None }
-    let .Some(r) = records.try_pop() else { return .None }
-    if r.offset != a.offset { return .None }
-    .Some(arteria.wire.Delivery {
+    let records = match got {
+        .Ok(found) => found,
+        .Err(e) => return .Err(e),
+    }
+    let .Some(r) = records.try_pop() else { return .Ok(.None) }
+    if r.offset != a.offset { return .Ok(.None) }
+    .Ok(.Some(arteria.wire.Delivery {
         tag: a.tag,
         subscription: b.subs[si].spec.name.clone(),
         topic: a.topic,
@@ -194,7 +197,7 @@ priv fn delivery(b: Broker, si: u64, move a: arteria.subs.Assign) -> Option<arte
         key: r.key,
         headers: r.headers,
         body: r.body,
-    })
+    }))
 }
 
 /// The broker is stopping: from now on `settle_async` confirms and journals but delivers nothing, so
@@ -222,8 +225,11 @@ priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
         for a in move assigned {
             let tag = a.tag
             let consumer = a.consumer
+            let stream = a.stream
+            let partition = a.partition
+            let offset = a.offset
             match delivery(b, si, move a) {
-                .Some(d) => {
+                .Ok(.Some(d)) => {
                     b.subs[si].delivered += 1
                     let body: arteria.wire.Body = match peer_cid(consumer) {
                         .Some(cid) => .PeerDeliver { consumer: cid, delivery: d },
@@ -232,8 +238,15 @@ priv fn deliver(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
                     b.out.push(Out { conn: consumer_conn(consumer), frame: .Some(arteria.wire.Frame { corr: 0, body }) })
                 },
                 // Deleted by retention since the subscription saw it: nothing to deliver.
-                .None => {
+                .Ok(.None) => {
                     let _ = b.subs[si].sub.ack(tag, consumer)
+                },
+                // A storage read failed: keep the message, log it, and fail the lease so it retries.
+                .Err(e) => {
+                    let sub_name = b.subs[si].spec.name.clone()
+                    let topic = b.subs[si].sub.topic(stream)
+                    b.events.push(LogEvent.error(EVENT_STORAGE_READ_FAILED, "read failed", [("arteria.subscription.name", sub_name), ("arteria.topic.name", topic), ("arteria.partition.index", "$partition"), ("arteria.offset", "$offset"), ("error.message", std.text.show(e))]))
+                    let _ = b.subs[si].sub.nack(tag, consumer, .Retry, 0, "storage read failed", now_ms)
                 },
             }
         }
@@ -276,7 +289,13 @@ priv fn bury(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
             let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[ti].read_from(letter.partition, letter.offset, 1, 0)
             let records: Vec<arteria.store.Record> = match move got {
                 .Ok(found) => found,
-                .Err(_) => [],
+                .Err(e) => {
+                    let sub_name = b.subs[si].spec.name.clone()
+                    let topic = letter.topic.clone()
+                    b.events.push(LogEvent.error(EVENT_STORAGE_READ_FAILED, "read failed", [("arteria.subscription.name", sub_name), ("arteria.topic.name", topic), ("arteria.partition.index", "${letter.partition}"), ("arteria.offset", "${letter.offset}"), ("error.message", std.text.show(e))]))
+                    b.subs[si].sub.restore_dead(letter)
+                    continue
+                },
             }
             let .Some(record) = records.try_pop() else {
                 // Gone already: nothing to keep.

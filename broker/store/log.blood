@@ -644,6 +644,7 @@ priv fn read_records(log: Log, from: u64, max_records: u64, max_bytes: u64, ids_
                 file_at += at
                 at = 0
                 let _ = read_at(s.fd, file_at + buf.len(), read_size, mut buf)?
+                if buf.len() - at < RECORD_HEADER_LEN { fail .Corrupt("${s.path}: record header past the end of the file") }
             }
             let len = std.bytes.load_u32_be(buf, at).to_u64()
             if buf.len() - at < RECORD_HEADER_LEN + len {

@@ -270,6 +270,52 @@ test "a bad record in a sealed segment fails its read, and open once its summary
     }
 }
 
+test "a truncated record with a huge header count fails as corrupt" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let raw = std.bytes.Bytes.new()
+        push_segment_header(mut raw, 0)
+        let at = raw.len()
+        raw.push_u32_be(0)
+        raw.push_u32_be(0)
+        raw.push_u64_be(0)
+        raw.push_u64_be(1000)
+        raw.push_u64_be(7)
+        raw.push_u64_be(0)
+        raw.push_u16_be(0)
+        raw.push_u16_be(65_535)
+        let payload = at + RECORD_HEADER_LEN
+        let len = raw.len() - payload
+        let crc = std.hash.crc32c(raw.view_of()[payload..])
+        raw.put_u32_be(at, len.to_u32())
+        raw.put_u32_be(at + 4, crc)
+        std.sys.Fs.make_dir_all("/data/p0")?
+        std.sys.Fs.write(std.path.join("/data/p0", segment_name(0)), std.bytes.Bytes.into_vec(move raw))?
+        let log = Log.open("/data/p0", Options {})?
+        let read: Result<Vec<Record>, Error> = try log.read_from(0, 1, 0)
+        assert is_corrupt(read)
+        log.close()
+    }
+}
+
+test "a segment truncated behind a record header fails as corrupt" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let opts = Options { segment_bytes: 512, index_every: 128, tail_bytes: 0 }
+        let log = Log.open("/data/p0", opts)?
+        for i in 0..40 {
+            let _ = put(mut log, i)?
+        }
+        log.sync()?
+        let path = std.path.join("/data/p0", segment_name(0))
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let cut: Result<(), std.sys.IoError> = try std.sys.Fs.truncate(fd, SEGMENT_HEADER_LEN + 4)
+        std.sys.Fs.close_quiet(move fd)
+        cut?
+        let read: Result<Vec<Record>, Error> = try log.read_from(0, 1, 0)
+        assert is_corrupt(read)
+        log.close()
+    }
+}
+
 test "sealed segments get summaries that open trusts only when they fit" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let log = Log.open("/data/p0", small())?

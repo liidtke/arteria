@@ -190,6 +190,63 @@ test "a failed journal write keeps its changes for the next one" {
     }
 }
 
+test "a read I/O error does not ack a delivery" {
+    let fired: u64 = 0
+    for k in 1..80 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+            let b = Broker.open(Config { tail_cache_bytes: 0, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+            setup(mut b)
+            req(mut b, 1, 0, 7, .Publish([msg("T", 1)]), 0)
+            let _ = settle_now(mut b, 0)
+            let _ = b.take_events()
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: k })
+            req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 1 }, 0)
+            let outs = settle_now(mut b, 0)
+            let events = b.take_events()
+            let fired_here = events.any { e => e.event == EVENT_STORAGE_READ_FAILED }
+            if fired_here {
+                fired += 1
+                assert deliveries(to(outs, 2)).is_empty()
+                assert b.lag("works-b") == 1
+            }
+            b.close()
+        }
+    }
+    assert fired > 0
+}
+
+test "a read I/O error does not drop a dead letter" {
+    let fired: u64 = 0
+    for k in 1..80 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+            let b = Broker.open(Config { tail_cache_bytes: 0, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+            setup(mut b)
+            req(mut b, 1, 0, 7, .Publish([msg("T", 1)]), 0)
+            let _ = settle_now(mut b, 0)
+            req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 1 }, 0)
+            let ds = deliveries(to(settle_now(mut b, 0), 2))
+            assert ds.len() == 1
+            req(mut b, 2, 0, 9, .Nack { tag: ds[0].tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
+            let _ = b.take_events()
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0, read_eio_at: k })
+            let _ = settle_now(mut b, 10)
+            let events = b.take_events()
+            let fired_here = events.any { e => e.event == EVENT_STORAGE_READ_FAILED }
+            if fired_here {
+                fired += 1
+                assert b.stored("$$dlq.works-b") == 0
+                assert b.lag("works-b") == 1
+                no_faults()
+                let _ = settle_now(mut b, 20)
+                assert b.stored("$$dlq.works-b") == 1
+                assert b.lag("works-b") == 0
+            }
+            b.close()
+        }
+    }
+    assert fired > 0
+}
+
 test "a topic named twice in a subscription is read once" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
         let b = open_broker()?

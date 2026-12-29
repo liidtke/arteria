@@ -287,6 +287,14 @@ priv fn short() -> Error {
     Error.new(.Protocol, "frame ended early")
 }
 
+/// Smallest wire size of one element in each list the decoder pre-allocates for, so a bogus
+/// count in a tiny frame cannot reserve memory for elements the remaining bytes cannot hold.
+priv const HEADER_MIN_BYTES: u64 = 4
+priv const TOPIC_MIN_BYTES: u64 = 2
+priv const MESSAGE_MIN_BYTES: u64 = 26
+priv const OUTCOME_MIN_BYTES: u64 = 12
+priv const TAG_BYTES: u64 = 8
+
 priv fn get_u8(mut r: std.bytes.Reader) -> u8 fails { Error } {
     r.u8() ?? fail short()
 }
@@ -323,7 +331,7 @@ priv fn get_id(mut r: std.bytes.Reader) -> Id fails { Error } {
 
 priv fn get_headers(mut r: std.bytes.Reader) -> Vec<Header> fails { Error } {
     let n = get_u16(mut r)?.to_u64()
-    let out: Vec<Header> = Vec.with_capacity(n)
+    let out: Vec<Header> = Vec.with_capacity(std.num.min(n, r.remaining() / HEADER_MIN_BYTES))
     for _ in 0..n {
         let key = get_str(mut r)?
         let value = get_str(mut r)?
@@ -430,7 +438,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         0x11 => {
             let name = get_str(mut r)?
             let n = get_u16(mut r)?.to_u64()
-            let topics: Vec<str> = Vec.with_capacity(n)
+            let topics: Vec<str> = Vec.with_capacity(std.num.min(n, r.remaining() / TOPIC_MIN_BYTES))
             for _ in 0..n {
                 topics.push(get_str(mut r)?)
             }
@@ -440,7 +448,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         },
         0x20 => {
             let n = get_u16(mut r)?.to_u64()
-            let messages: Vec<Message> = Vec.with_capacity(n)
+            let messages: Vec<Message> = Vec.with_capacity(std.num.min(n, r.remaining() / MESSAGE_MIN_BYTES))
             for _ in 0..n {
                 messages.push(get_message(mut r)?)
             }
@@ -448,7 +456,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         },
         0x21 => {
             let n = get_u16(mut r)?.to_u64()
-            let outcomes: Vec<Outcome> = Vec.with_capacity(n)
+            let outcomes: Vec<Outcome> = Vec.with_capacity(std.num.min(n, r.remaining() / OUTCOME_MIN_BYTES))
             for _ in 0..n {
                 let code = get_u16(mut r)?
                 let partition = get_u16(mut r)?
@@ -470,7 +478,7 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
         0x32 => .Deliver(get_delivery(mut r)?),
         0x33 => {
             let n = get_u16(mut r)?.to_u64()
-            let tags: Vec<u64> = Vec.with_capacity(n)
+            let tags: Vec<u64> = Vec.with_capacity(std.num.min(n, r.remaining() / TAG_BYTES))
             for _ in 0..n {
                 tags.push(get_u64(mut r)?)
             }

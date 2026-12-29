@@ -2,35 +2,67 @@
 /// calls return `.None` so the alarm never crashes on an unusual platform.
 namespace arteria
 
-/// The leading fields of `struct statvfs`; both Linux and macOS use 64-bit `unsigned long`
-/// / `u64` for the first five fields. Padding covers the rest of the C struct.
+/// The leading fields of `struct statvfs` on Linux, where `fsblkcnt_t` is 64 bits. Padding
+/// covers the rest of the C struct.
 @repr(C)
-priv struct StatvfsBuf {
-    bsize: u64,
-    frsize: u64,
-    blocks: u64,
-    bfree: u64,
-    bavail: u64,
-    rest: [u64; 27],
+priv struct LinuxStatvfsBuf {
+    bsize: u64 = 0,
+    frsize: u64 = 0,
+    blocks: u64 = 0,
+    bfree: u64 = 0,
+    bavail: u64 = 0,
+    rest: [u64; 27] = [0; 27],
+}
+
+/// `struct statvfs` on macOS, where `fsblkcnt_t` and `fsfilcnt_t` are 32 bits; the Linux
+/// layout would read the inode counters as `bavail`. Padding covers the rest of the C struct.
+@repr(C)
+priv struct MacosStatvfsBuf {
+    bsize: u64 = 0,
+    frsize: u64 = 0,
+    blocks: u32 = 0,
+    bfree: u32 = 0,
+    bavail: u32 = 0,
+    files: u32 = 0,
+    ffree: u32 = 0,
+    favail: u32 = 0,
+    rest: [u64; 24] = [0; 24],
 }
 
 @target(os: "linux", os: "macos")
 priv extern service DiskFreeSys {
-    fn statvfs(path: std.ffi.CStr, mut buf: StatvfsBuf) -> i32 = "statvfs";
+    @target(os: "linux") fn statvfs_linux(path: std.ffi.CStr, mut buf: LinuxStatvfsBuf) -> i32 = "statvfs";
+    @target(os: "macos") fn statvfs_macos(path: std.ffi.CStr, mut buf: MacosStatvfsBuf) -> i32 = "statvfs";
+}
+
+priv fn statvfs_free_linux(path: str) -> Option<u64> needs { DiskFreeSys, std.mem.Arena } {
+    let buf = LinuxStatvfsBuf {}
+    let called = try {
+        let cpath = std.ffi.CStr.from_str(path)?
+        DiskFreeSys.statvfs_linux(cpath, mut buf) == 0
+    } catch { std.Malformed { .. } => false }
+    if !called { return .None }
+    let block = if buf.frsize > 0 { buf.frsize } else { buf.bsize }
+    .Some(std.u64.saturating_mul(buf.bavail, block))
+}
+
+priv fn statvfs_free_macos(path: str) -> Option<u64> needs { DiskFreeSys, std.mem.Arena } {
+    let buf = MacosStatvfsBuf {}
+    let called = try {
+        let cpath = std.ffi.CStr.from_str(path)?
+        DiskFreeSys.statvfs_macos(cpath, mut buf) == 0
+    } catch { std.Malformed { .. } => false }
+    if !called { return .None }
+    let block = if buf.frsize > 0 { buf.frsize } else { buf.bsize }
+    .Some(std.u64.saturating_mul(buf.bavail.to_u64(), block))
 }
 
 /// Bytes free for unprivileged writes on the file system holding `path`, or `.None` when the
 /// platform has no `statvfs` or the call failed.
 pub fn disk_free_bytes(path: str) -> Option<u64> needs { DiskFreeSys, std.mem.Arena } {
     if std.os.target() is .Windows || std.os.target() is .Wasm { return .None }
-    let buf = StatvfsBuf { bsize: 0, frsize: 0, blocks: 0, bfree: 0, bavail: 0, rest: [0; 27] }
-    let called = try {
-        let cpath = std.ffi.CStr.from_str(path)?
-        DiskFreeSys.statvfs(cpath, mut buf) == 0
-    } catch { std.Malformed { .. } => false }
-    if !called { return .None }
-    let block = if buf.frsize > 0 { buf.frsize } else { buf.bsize }
-    .Some(buf.bavail * block)
+    if std.os.target() is .MacOs { return statvfs_free_macos(path) }
+    statvfs_free_linux(path)
 }
 
 /// `disk_free_bytes` with its own arena, for the server's periodic probe.

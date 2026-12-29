@@ -125,6 +125,20 @@ test "malformed frames are refused" {
     assert refusal(hex("00000009040000000000630000"), 1024) == Code.Protocol
 }
 
+test "truncated high-count frames are refused without trusting the count" {
+    // DECLARE_SUBSCRIPTION with 65535 topics and none present.
+    assert refusal(hex("0000000911000000000000ffff"), 1024) == Code.Protocol
+    // PUBLISH with 65535 messages and none present.
+    assert refusal(hex("000000072000000000ffff"), 1024) == Code.Protocol
+    // CONFIRM with 65535 outcomes and none present.
+    assert refusal(hex("000000072100000000ffff"), 1024) == Code.Protocol
+    // ACK with 65535 tags and none present.
+    assert refusal(hex("000000073300000000ffff"), 1024) == Code.Protocol
+    // PUBLISH with one message whose header count is 65535 and no headers follow.
+    let huge_headers = "0000001d2000000000010000000000000000000000000000000000ffff"
+    assert refusal(hex(huge_headers), 1024) == Code.Protocol
+}
+
 test "encode refuses strings over 65535 bytes and leaves the buffer as it was" {
     let out = std.bytes.Bytes.new()
     encode(Frame { corr: 1, body: .Ping }, mut out)?

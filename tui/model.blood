@@ -123,7 +123,7 @@ const CONSOLE_MAX_LINES: u64 = 2000
 // ---- admin data ----
 
 /// The list at `path`; a failure names `label`, the panel it was for.
-priv fn fetch_json<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Vec<T> needs { std.sys.Net } fails { arteria.cli.CliError } {
+priv fn fetch_json<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Vec<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { arteria.cli.CliError } {
     try { arteria.cli.decode_json<Vec<T>>(arteria.cli.admin_ok(a, "GET", path)?)? } catch { arteria.cli.CliError { text } => fail arteria.cli.CliError { text: "$label: $text" } }
 }
 
@@ -262,7 +262,7 @@ priv fn clamp_all(mut u: App) {
 }
 
 /// Pulls every panel from the admin server and advances the one-second rate samples.
-pub fn App.refresh(mut u: App) needs { std.sys.Net } {
+pub fn App.refresh(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let auth = arteria.cli.AdminAuth { admin: u.admin.clone(), token: u.token.clone() }
     let fetched: Result<(Vec<arteria.cli.TopicInfo>, Vec<arteria.cli.SubscriptionInfo>, Vec<arteria.cli.ClientInfo>, Vec<arteria.cli.LogEntry>), arteria.cli.CliError> = try {
         let topics = fetch_json<arteria.cli.TopicInfo>(auth, "/api/topics", "topics")?

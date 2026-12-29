@@ -47,6 +47,30 @@ priv fn code_of(f: arteria.wire.Frame) -> Option<arteria.wire.Code> {
     if f.body is .Error { code, .. } { .Some(code) } else { .None }
 }
 
+/// Opens the broker with no tail cache, so every delivery reads the segment file.
+priv fn open_broker_disk_reads() -> Broker needs { std.sys.Fs } fails { OpenError } {
+    Broker.open(Config { tail_cache_bytes: 0, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+}
+
+/// Flips a byte inside the first record's payload of the segment at `path`; returns the old byte.
+priv fn flip_record_byte(path: str) -> u8 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.sys.Fs.read(path)?
+    let old = raw[arteria.store.SEGMENT_HEADER_LEN + arteria.store.RECORD_HEADER_LEN]
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let wrote: Result<u64, std.sys.IoError> = try std.sys.Fs.write_at(fd, arteria.store.SEGMENT_HEADER_LEN + arteria.store.RECORD_HEADER_LEN, [old ^ 0xff])
+    std.sys.Fs.close_quiet(move fd)
+    assert wrote? == 1
+    old
+}
+
+/// Puts back the byte `flip_record_byte` changed.
+priv fn restore_record_byte(path: str, old: u8) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    let wrote: Result<u64, std.sys.IoError> = try std.sys.Fs.write_at(fd, arteria.store.SEGMENT_HEADER_LEN + arteria.store.RECORD_HEADER_LEN, [old])
+    std.sys.Fs.close_quiet(move fd)
+    assert wrote? == 1
+}
+
 /// Declares topic `T` and subscriptions `works-a` and `works-b` bound to it.
 priv fn setup(mut b: Broker) needs { std.sys.Fs, std.tasks.Tasks } {
     req(mut b, 1, 0, 1, .DeclareTopic { name: "T", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
@@ -276,6 +300,54 @@ test "dead-lettered logs keep the message trace context" {
         let events = b.take_events()
         let logged = events.filter { e => e.event == EVENT_MESSAGE_DEAD_LETTERED }
         assert logged.len() == 1 && logged[0].trace_id == "4bf92f3577b34da6a3ce929d0e0e4736" && logged[0].span_id == "00f067aa0ba902b7" && logged[0].trace_flags == 1
+        b.close()
+    }
+}
+
+test "a corrupt record read error does not ack a delivery" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker_disk_reads()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
+        let confirm = to(settle_now(mut b, 0), 1)
+        let .Confirm(outcomes) = confirm[0].body else { fail OpenError { text: "no confirm" } }
+        assert outcomes.len() == 1 && outcomes[0].code == 0
+        let path = "/data/topics/T/${outcomes[0].partition}/00000000000000000000.log"
+        let _ = flip_record_byte(path)?
+        let _ = b.take_events()
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-a", credit: 1 }, 0)
+        let outs = settle_now(mut b, 0)
+        assert deliveries(to(outs, 2)).is_empty()
+        assert b.lag("works-a") == 1
+        let events = b.take_events()
+        assert events.filter { e => e.event == EVENT_STORAGE_READ_FAILED }.len() == 1
+        b.close()
+    }
+}
+
+test "a corrupt record read error does not drop a dead letter" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker_disk_reads()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
+        let confirm = to(settle_now(mut b, 0), 1)
+        let .Confirm(outcomes) = confirm[0].body else { fail OpenError { text: "no confirm" } }
+        let path = "/data/topics/T/${outcomes[0].partition}/00000000000000000000.log"
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-b", credit: 1 }, 0)
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
+        assert ds.len() == 1
+        req(mut b, 2, 0, 3, .Nack { tag: ds[0].tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
+        let old = flip_record_byte(path)?
+        let _ = b.take_events()
+        let _ = settle_now(mut b, 10)
+        assert b.stored("$$dlq.works-b") == 0
+        assert b.lag("works-b") == 1
+        let events = b.take_events()
+        assert events.filter { e => e.event == EVENT_STORAGE_READ_FAILED }.len() == 1
+        restore_record_byte(path, old)?
+        let _ = settle_now(mut b, 20)
+        assert b.stored("$$dlq.works-b") == 1
+        assert b.lag("works-b") == 0
         b.close()
     }
 }

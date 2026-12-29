@@ -3,6 +3,12 @@
 /// the text formatting both print.
 namespace arteria.cli
 
+/// How long connecting to the admin server may take.
+priv const CONNECT_TIMEOUT_MS: u64 = 5_000
+
+/// How long sending the request and reading the whole answer may take.
+priv const EXCHANGE_TIMEOUT_MS: u64 = 10_000
+
 /// Why `ctl` or `tui` could not do what was asked, as the text to show.
 @derive(Eq, Show)
 pub struct CliError {
@@ -21,23 +27,123 @@ pub struct AdminAuth {
     pub token: str,
 }
 
+priv fn ms_timespec(ms: u64) -> std.os.Timespec {
+    std.os.Timespec {
+        sec: (ms / 1000).to_i64(),
+        nsec: ((ms % 1000) * 1_000_000).to_i64(),
+    }
+}
+
+priv fn raw_set_nonblocking(fd: i32, on: bool) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(f, on)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_send_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f, tx, from)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(f, mut into, max)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_close(fd: i32) needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    std.sys.Net.close_quiet(move f)
+}
+
+priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, writable: bool) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: 1 }
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    try {
+        std.sys.Poll.modify(mut poll, fd, token, interest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => try {
+            std.sys.Poll.register(mut poll, fd, token, interest)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        },
+    }
+}
+
+priv fn wait_io(mut poll: std.sys.Poller, fd: i32, writable: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    if !watch_fd(mut poll, fd, writable) { return false }
+    let ready = Vec.with_capacity(1)
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= deadline_ns { return false }
+        let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(deadline_ns - now))
+        if got is .Err(_) { return false }
+        for ev in ready {
+            if ev.error { return false }
+            if writable && ev.writable { return true }
+            if !writable && ev.readable { return true }
+        }
+        continue
+    }
+}
+
+priv fn expiry_why(deadline_ns: u64) -> str needs { std.sys.Clock } {
+    if std.sys.Clock.now() >= deadline_ns { "timed out" } else { "socket error" }
+}
+
 /// Status code and body of one HTTP exchange with the admin server.
-priv fn admin_exchange(a: AdminAuth, method: str, target: str) -> (u16, str) needs { std.sys.Net } fails { CliError } {
+priv fn admin_exchange(a: AdminAuth, method: str, target: str) -> (u16, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
     let admin = a.admin
     let addr = std.sys.SocketAddr.parse(admin) ?? fail cli_err("--admin must be IP:PORT, not $admin")
-    let fd = try { std.sys.Net.connect(addr, .None)? } catch { e => fail cli_err("cannot reach the admin server at $admin: ${std.text.show(e.kind)}") }
-    defer std.sys.Net.close_quiet(move fd)
+    let dialed: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .Some(ms_timespec(CONNECT_TIMEOUT_MS)))
+    let fd = match move dialed {
+        .Ok(f) => std.os.into_raw(move f),
+        .Err(e) => fail cli_err("cannot reach the admin server at $admin: ${std.text.show(e.kind)}"),
+    }
+    defer raw_close(fd)
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poll = match move opened {
+        .Ok(p) => p,
+        .Err(e) => fail cli_err("cannot wait on the admin server at $admin: ${std.text.show(e)}"),
+    }
+    defer { std.sys.Poll.close(mut poll) ?? () }
+    if raw_set_nonblocking(fd, true) is .Err(e) { fail cli_err("admin request failed: ${std.text.show(e)}") }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), EXCHANGE_TIMEOUT_MS * 1_000_000)
     let auth = if a.token.is_empty() { "" } else { "Authorization: Bearer ${a.token}\r\n" }
     let req = "$method $target HTTP/1.1\r\nHost: $admin\r\n${auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
-    let got = std.bytes.Bytes.new()
-    let read: Result<(), std.sys.IoError> = try {
-        std.sys.Net.send(fd, std.bytes.of_str(req))?
-        loop {
-            if std.sys.Net.recv_upto(fd, mut got, 65536)? == 0 { break }
-            continue
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(req)
+    let sent = loop (at: u64 = 0) {
+        if at >= tx.len() { break true }
+        if !wait_io(mut poll, fd, true, deadline) { break false }
+        match raw_send_from(fd, tx, at) {
+            .Ok(n) => if n == 0 { break false } else { continue(at + n) },
+            .Err(e) => match e.kind {
+                .WouldBlock => continue(at),
+                _ => break false,
+            },
         }
     }
-    if read is .Err(e) { fail cli_err("admin request failed: ${std.text.show(e.kind)}") }
+    if !sent { fail cli_err("admin request ${expiry_why(deadline)}") }
+    let got = std.bytes.Bytes.new()
+    let read_ok = loop {
+        if !wait_io(mut poll, fd, false, deadline) { break false }
+        match raw_recv(fd, mut got, 65536) {
+            .Ok(0) => break true,
+            .Ok(_) => continue,
+            .Err(e) => match e.kind {
+                .WouldBlock => continue,
+                _ => break false,
+            },
+        }
+    }
+    if !read_ok { fail cli_err("admin response ${expiry_why(deadline)}") }
     let text = std.text.from_utf8_lossy(got)
     let head_end = (try text.find("\r\n\r\n")).ok() ?? fail cli_err("the admin server sent no HTTP response")
     let status_line = text[0..head_end].clone().split("\r\n")[0].clone()
@@ -53,7 +159,7 @@ priv fn expect_ok(status: u16, body: str) -> str fails { CliError } {
 }
 
 /// The body of `method target`, which the server must answer with 200.
-pub fn admin_ok(a: AdminAuth, method: str, target: str) -> str needs { std.sys.Net } fails { CliError } {
+pub fn admin_ok(a: AdminAuth, method: str, target: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
     let (status, body) = admin_exchange(a, method, target)?
     expect_ok(status, body)?
 }

@@ -180,7 +180,7 @@ pub struct CtlReport {
 }
 
 /// Runs one `ctl` command on every admin address in `a`.
-pub fn run_ctl(a: CtlArgs) -> CtlReport needs { std.sys.Net } fails { CliError } {
+pub fn run_ctl(a: CtlArgs) -> CtlReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
     let admins = a.admins()
     if admins.len() <= 1 { return CtlReport { out: run_one(a)? } }
     let (method, target) = ctl_request(a)?
@@ -208,7 +208,7 @@ priv struct NodeAnswer {
     pub topics: str = "",
 }
 
-priv fn ask_node(auth: AdminAuth, command: str, method: str, target: str) -> NodeAnswer needs { std.sys.Net } fails { CliError } {
+priv fn ask_node(auth: AdminAuth, command: str, method: str, target: str) -> NodeAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
     let (cs, cb) = admin_exchange(auth, "GET", "/api/cluster")?
     let id = if cs == 200 { (try std.json.decode<ClusterInfo>(cb)).ok() ?? ClusterInfo {} } else { ClusterInfo {} }
     let node = if id.node.is_empty() { auth.admin.clone() } else { id.node.clone() }
@@ -292,7 +292,7 @@ priv fn merge_answers(a: CtlArgs, answers: [NodeAnswer]) -> str fails { CliError
 }
 
 /// Runs one `ctl` command on one admin server and returns what to print.
-priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net } fails { CliError } {
+priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
     let (method, target) = ctl_request(a)?
     let body = admin_ok(auth_of(a), method, target)?
     if a.command == "status" {
@@ -317,7 +317,7 @@ priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net } fails { CliError } {
 }
 
 /// Runs `arteria ctl` with the arguments after `ctl` and returns the exit status.
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let done: Result<CtlReport, CliError> = try {
         let a = parse_ctl(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))?
         if a.command == "help" { fail CliError { text: CTL_USAGE } }

@@ -39,8 +39,8 @@ pub struct Session {
     priv pinged_ns: u64 = 0,
     /// Since when the inbox has held the start of a frame that has not all arrived.
     priv partial_since: Option<u64> = .None,
-    /// The server watches the socket for writes (outbox not empty) instead of reads.
-    priv writing: bool = false,
+    /// Which readiness the server registered for the socket: 0 readable, 1 both, 2 writable.
+    priv interest: u8 = 0,
     /// Outbox reached `max_outbox_bytes`: the server stops reading until it drains below half.
     priv paused: bool = false,
 }

@@ -61,7 +61,7 @@ struct TuiSession {
     next_refresh: u64,
 }
 
-priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs { std.sys.Net } {
+priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for i in 0..events.len() {
         let ev = events[i]
         let _ = s.rt.route_event(ev)
@@ -82,7 +82,7 @@ priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs {
     false
 }
 
-priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let cfg = tui.RunConfig { alt_screen: true, mouse: false, kitty: false, probes: true, title: "arteria admin" }
     let host: terminal.Host = tui.open_host(cfg)
     if !host.is_tty() {
@@ -133,7 +133,7 @@ priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Stdio
 
 /// Runs `arteria tui` with the arguments after `tui`, with the terminal host provided by the
 /// binary's `main`, and returns the exit status.
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } {
     let parsed: Result<TuiArgs, TuiError> = try { parse_tui_args(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))? }
     match parsed {
         .Ok(a) => run_tui(a.admin, a.token),

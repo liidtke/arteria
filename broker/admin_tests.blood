@@ -174,7 +174,7 @@ test "events are unique, severities map to OTel numbers, and entries stay bounde
     for name in LOG_EVENTS {
         assert seen.insert(name.clone())
     }
-    assert LOG_EVENTS.len() == 29
+    assert LOG_EVENTS.len() == 30
     assert severity_number("debug") == 5 && severity_number("info") == 9 && severity_number("warn") == 13 && severity_number("error") == 17
     let many: Vec<(str, str)> = []
     for i in 0..40 {

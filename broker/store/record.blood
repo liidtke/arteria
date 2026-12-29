@@ -151,7 +151,7 @@ priv fn decode_record(raw: [u8], at: u64) -> Record fails { Error } {
     let lo = r.u64_be() ?? fail bad("id")
     let key = get_str(mut r)?
     let count = (r.u16_be() ?? fail bad("header count")).to_u64()
-    let headers: Vec<arteria.wire.Header> = Vec.with_capacity(count)
+    let headers: Vec<arteria.wire.Header> = Vec.with_capacity(std.num.min(count, r.remaining() / 4))
     for _ in 0..count {
         let k = get_str(mut r)?
         let v = get_str(mut r)?
