@@ -40,7 +40,7 @@ Analyzed the current working tree as-is, including the uncommitted cluster phase
 - **`broker/subs/`**: delivery state machine (`sub.blood`), policies (`policy.blood`), durable journal/snapshot (`state.blood`).
 - **`broker/cluster/`**: socket-free router (`router.blood`) with rendezvous placement, forwarding, credit split, topology merge; peer link protocol (`link.blood`).
 - **`broker/admin|manage|ctl|tui.blood`**: admin API, metrics, peek/redrive/purge/snapshot, CLI dashboard.
-- **Clients**: F# client and Wolverine transport under `client/dotnet`; no Blood client in this repo yet.
+- **Clients**: Blood client (`client/blood`) plus feature-matched F# and C# clients and Wolverine transports under `client/dotnet`.
 
 Strengths: clean separation between sockets, protocol, broker core, storage and delivery state; deterministic simulation tests; good crash-test coverage in storage/state; explicit wire/storage format versions.
 

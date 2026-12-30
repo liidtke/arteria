@@ -103,7 +103,7 @@ The Raft options keep every confirmed message through the loss of a disk, but st
 ### 3.8 Clients
 
 - The F# and Blood clients take a list of addresses and connect to one, starting at a random position so clients spread across nodes.
-- A client moves to the next address only when the connection drops, a heartbeat is missed, or the node sends `CLOSE(ShuttingDown)`. It reconnects with backoff as today and replays its declares and consumers on the new node.
+- A client moves to the next address only when the connection drops, a heartbeat is missed, or the node sends `CLOSE(ShuttingDown)` or `CLOSE(Busy)`. It reconnects with backoff as today and replays its declares and consumers on the new node.
 - No other change. Code that uses the clients does not change.
 
 ### 3.9 Operations
@@ -166,7 +166,7 @@ peer = true
 - `consumer` is chosen by the entry node and unique on its link. Tags in `PEER_DELIVER` are unique per link, so `ACK`, `NACK` and `EXTEND` on a peer link stay as they are.
 - `PUBLISH`, `CONFIRM`, declares, `PING`, `PONG` and `CLOSE` on peer links are the client frames.
 - Clients see no new frame and no new error code.
-- In one commit with `docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs` and golden frames in `testdata/frames/`. The F# codec gets the peer frames for the golden tests only.
+- In one commit with `docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs`, `client/dotnet/Arteria.Client.CSharp/Wire.cs` and golden frames in `testdata/frames/`. The F# codec gets the peer frames for the golden tests only.
 
 ### 3.12 Changes to the broker code
 
@@ -226,7 +226,7 @@ Each phase ends with `blood check`, `blood lint` and its tests passing (and `dot
    - Live: three local nodes pass the Blood and F# live tests against each node, and `live: a cluster delivers on one node what another node took` publishes 60 messages on one node and consumes them on another, with all nodes up, with one killed (`kill -9`), and after it restarts and its links reconnect.
 4. **Clients:** address lists in the F# and Blood clients. Done when the live tests pass.
 
-   Status: done for F#. `ClientOptions.nodes` lists `host:port` entries; the client starts at a random node, moves to the next after a failed connect or a lost connection, and backs off only after every node failed once in a row (`Nodes.parse`, `Nodes.ofOptions`, and a live test that skips a node that refuses connections). The F# and Wolverine live tests pass against a node of a three-node cluster. This repository has no Blood client yet (`plan.md` 6.4 builds on `works.events` in the Works repository); it gets the same address list when it lands.
+   Status: done for Blood, F#, and C#. `nodes` lists `host:port` entries; clients start at a random node, move to the next after a failed connect, a lost connection, or `CLOSE(Busy)`, and back off only after every node failed once in a row. Blood (`client/blood`), F# (`Arteria.Client`), and C# (`Arteria.Client.CSharp`) implement the same address list; the F# and Blood live tests pass against a three-node cluster.
 5. **Operations:** `ctl` over many nodes, `ctl cluster status`, metrics, logs, a three-node example in `deploy/`, the benchmark.
 
    Status: done.

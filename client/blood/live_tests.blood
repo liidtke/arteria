@@ -290,6 +290,77 @@ test "live: one publish fans out to two subscriptions" {
     }
 }
 
+test "live: one connection consumes two subscriptions with separate credits" {
+    provide { std.sys.Host } {
+        let found_target = test_target()
+        let .Some(target) = found_target else {
+            assert found_target.is_none()
+            return
+        }
+        let cfg = Config {
+            nodes: [Address.parse(target)?],
+            name: "live-blood",
+            token: test_token(),
+        }
+        let client = Client.new(cfg)
+        let run = std.time.wall_ns().to_u64()
+        let ran: Result<(), Error> = try {
+            client.declare_topic("LiveBloodCreditSplit", 1)?
+            let topics: Vec<str> = ["LiveBloodCreditSplit"]
+            let sub_a = "live-credit-$run-a"
+            let sub_b = "live-credit-$run-b"
+            client.declare_subscription(sub_a, topics)?
+            client.declare_subscription(sub_b, topics)?
+            let messages: Vec<arteria.wire.Message> = []
+            for k in 1..5 {
+                messages.push(arteria.wire.Message {
+                    topic: "LiveBloodCreditSplit",
+                    id: arteria.wire.Id { hi: run, lo: k },
+                    body: std.bytes.of_str("split-$k"),
+                })
+            }
+            let outcomes = client.publish_batch(move messages)?
+            if outcomes.len() != 4 { fail Error.Protocol("expected 4 outcomes") }
+            client.subscribe(sub_a, 1)?
+            client.subscribe(sub_b, 4)?
+            let a_tags: Vec<u64> = []
+            let b_tags: Vec<u64> = []
+            loop (steps: u64 = 0) {
+                let next = client.next_delivery(.Some(300))?
+                let .Some(d) = next else { break }
+                if d.subscription == sub_a {
+                    a_tags.push(d.tag)
+                } else if d.subscription == sub_b {
+                    b_tags.push(d.tag)
+                } else {
+                    fail Error.Protocol("delivery for an unknown subscription ${d.subscription}")
+                }
+                if steps >= 1_000 { fail Error.Protocol("too many deliveries") }
+                continue(steps + 1)
+            }
+            if a_tags.len() != 1 || b_tags.len() != 4 {
+                fail Error.Protocol("separate credit windows: a=${a_tags.len()} b=${b_tags.len()}")
+            }
+            client.ack(a_tags[0])?
+            let second_a = loop (steps: u64 = 0) {
+                let next = client.next_delivery(.Some(1_000))?
+                let .Some(d) = next else { fail Error.Protocol("no delivery after ack") }
+                if d.subscription == sub_a { break d }
+                client.ack(d.tag)?
+                if steps >= 1_000 { fail Error.Protocol("second subscription a delivery not seen") }
+                continue(steps + 1)
+            }
+            client.ack(second_a.tag)?
+            for tag in b_tags { client.ack(tag)? }
+        }
+        Client.close(move client)
+        match ran {
+            .Ok(_) => {},
+            .Err(e) => fail e,
+        }
+    }
+}
+
 test "live: credit bounds unacked deliveries and ack returns credit" {
     provide { std.sys.Host } {
         let found_target = test_target()

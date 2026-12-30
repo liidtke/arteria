@@ -61,8 +61,8 @@ type private Consumer =
     onDelivery: Delivery -> unit }
 
 /// A connection to the broker that comes back after failures. Declares and consumers are
-/// replayed on every new connection. Publishes are batched: concurrent `PublishAsync` calls
-/// share one PUBLISH frame and one broker fsync.
+/// replayed on every new connection. Publishes are batched into PUBLISH frames and pipelined up
+/// to the broker's `max_inflight`, so concurrent `PublishAsync` calls share one broker fsync.
 ///
 /// While the broker is unreachable, `PublishAsync` fails at once with BrokerError, so a caller
 /// with an outbox can store the message; it does not wait for the reconnect.
@@ -166,12 +166,12 @@ type ArteriaClient(options: ClientOptions) =
     for p in batch do
       p.reply.TrySetException e |> ignore
 
-  let sendBatch (batch: PendingPublish list) =
+  let awaitConfirm (batch: PendingPublish list) (reply: Task<Body>) =
     task {
       try
-        let c = connected ()
+        let! body = reply
 
-        match! c.Request(Publish(batch |> List.map _.message)) with
+        match body with
         | Confirm outcomes when outcomes.Length = batch.Length ->
           for p, o in List.zip batch outcomes do
             if o.code = 0us then
@@ -197,7 +197,14 @@ type ArteriaClient(options: ClientOptions) =
           while batch.Count < options.maxBatch && queue.Reader.TryRead(&more) do
             batch.Add more
 
-          sendBatch (List.ofSeq batch) |> ignore
+          let sent = List.ofSeq batch
+
+          try
+            let c = connected ()
+            let! reply = c.SendRequest(Publish(sent |> List.map _.message))
+            awaitConfirm sent reply |> ignore
+          with e ->
+            failAll sent e
       with :? OperationCanceledException ->
         ()
     }
@@ -230,11 +237,29 @@ type ArteriaClient(options: ClientOptions) =
     }
 
   /// Creates topic `name` if missing; `0` takes the broker default.
-  member this.DeclareTopicAsync(name: string, ?partitions: uint16) : Task =
-    this.Declare(DeclareTopic(name, defaultArg partitions 0us, 0UL, 0UL))
+  member this.DeclareTopicAsync(name: string) : Task =
+    this.Declare(DeclareTopic(name, 0us, 0UL, 0UL, 0UL))
+
+  /// Creates topic `name` if missing; `0` partitions takes the broker default.
+  member this.DeclareTopicAsync(name: string, partitions: uint16) : Task =
+    this.Declare(DeclareTopic(name, partitions, 0UL, 0UL, 0UL))
+
+  /// Creates topic `name` if missing with explicit limits; `0` takes the broker default. `minAgeMs`
+  /// keeps sealed segments for replay after every subscription ACKed them.
+  member this.DeclareTopicAsync(name: string, partitions: uint16, maxBytes: uint64, maxAgeMs: uint64, minAgeMs: uint64) : Task =
+    this.Declare(DeclareTopic(name, partitions, maxBytes, maxAgeMs, minAgeMs))
 
   member this.DeclareSubscriptionAsync(name: string, topics: string list, ?mode: Mode, ?retry: Retry) : Task =
     this.Declare(DeclareSubscription(name, List.sort topics, defaultArg mode Mode.Shared, defaultArg retry Retry.Default))
+
+  /// Declares subscription `name` from any string sequence (C#-friendly overload).
+  member this.DeclareSubscriptionAsync(name: string, topics: IEnumerable<string>, mode: Mode, retry: Retry) : Task =
+    let sorted = topics |> Seq.sort |> List.ofSeq
+    this.Declare(DeclareSubscription(name, sorted, mode, retry))
+
+  /// Declares a shared subscription with the default retry policy (C#-friendly overload).
+  member this.DeclareSubscriptionAsync(name: string, topics: IEnumerable<string>) : Task =
+    this.DeclareSubscriptionAsync(name, topics, Mode.Shared, Retry.Default)
 
   /// Publishes `message` and returns once the broker stored it durably. A refusal raises
   /// BrokerError with the broker's code.
@@ -262,6 +287,48 @@ type ArteriaClient(options: ClientOptions) =
         id = defaultArg id (Id.New())
         headers = defaultArg headers []
         body = body }
+
+  /// Publishes an explicit ordered batch in one or more PUBLISH frames and returns the broker's
+  /// outcomes in message order; a refused message has a non-zero `code` in its outcome.
+  member this.PublishBatchAsync(messages: Message seq) : Task<Outcome list> =
+    let all = List.ofSeq messages
+
+    task {
+      if all.IsEmpty then
+        return []
+      else
+        let maxBatch = max 1 options.maxBatch
+        let results = ResizeArray<Outcome>()
+
+        let mutable offset = 0
+        while offset < all.Length do
+          let c = connected ()
+          let chunkSize = max 1 (min maxBatch (int c.Session.maxInflight))
+          let chunk = all |> List.skip offset |> List.truncate chunkSize
+          let w = window
+          let mutable permits = 0
+
+          try
+            for _ in chunk do
+              do! w.WaitAsync()
+              permits <- permits + 1
+
+            let c = connected ()
+            let! reply = c.Request(Publish chunk)
+
+            match reply with
+            | Confirm outcomes when outcomes.Length = chunk.Length ->
+              for o in outcomes do
+                results.Add o
+            | other -> raise (BrokerError(Code.Protocol, $"expected CONFIRM, got {other}"))
+          finally
+            for _ in 1 .. permits do
+              w.Release() |> ignore
+
+          offset <- offset + chunk.Length
+
+        return List.ofSeq results
+    }
 
   /// Receives deliveries of `subscription` with `onDelivery`, called on the connection's read
   /// loop. The caller acks or nacks each tag. Survives reconnects; tags of a lost connection are

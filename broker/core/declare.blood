@@ -16,15 +16,15 @@ priv fn deny(mut b: Broker, conn: u64, corr: u32, code: arteria.wire.Code, text:
 
 // ---- declares ----
 
-priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64) needs { std.sys.Fs } {
+priv fn on_declare_topic(mut b: Broker, conn: u64, corr: u32, tok: Token, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64) needs { std.sys.Fs } {
     if !arteria.wire.is_name(name) { return deny(mut b, conn, corr, .Invalid, "invalid topic name") }
     if !tok.can_declare() { return deny(mut b, conn, corr, .Denied, "token ${tok.name} may not declare") }
     if partitions > 1024 { return deny(mut b, conn, corr, .Invalid, "at most 1024 partitions") }
     if b.topic_index.lookup(name) is .Some(i) {
-        if topic_agrees(b.topic_specs[i], partitions, max_bytes, max_age_ms) { return accept(mut b, conn, corr) }
+        if topic_agrees(b.topic_specs[i], partitions, max_bytes, max_age_ms, min_age_ms) { return accept(mut b, conn, corr) }
         return deny(mut b, conn, corr, .Conflict, "topic $name exists with other settings")
     }
-    let spec = resolve_topic(b.cfg, name, partitions, max_bytes, max_age_ms)
+    let spec = resolve_topic(b.cfg, name, partitions, max_bytes, max_age_ms, min_age_ms)
     let opened: Result<(), arteria.store.Error> = try open_topic(mut b, spec)
     if opened is .Err(e) { return deny(mut b, conn, corr, store_code(e), std.text.show(e)) }
     b.topology.topics.push(spec.clone())

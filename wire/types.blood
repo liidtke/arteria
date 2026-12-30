@@ -32,10 +32,11 @@ pub enum Code {
     UnknownTag
     ShuttingDown
     Internal
+    Busy
 }
 
 /// Wire value `i + 1` is `CODES[i]`.
-priv const CODES: [Code; 13] = [
+priv const CODES: [Code; 14] = [
     Code.Protocol,
     Code.UnsupportedVersion,
     Code.Unauthorized,
@@ -49,6 +50,7 @@ priv const CODES: [Code; 13] = [
     Code.UnknownTag,
     Code.ShuttingDown,
     Code.Internal,
+    Code.Busy,
 ]
 
 pub fn Code.to_u16(c: Code) -> u16 {

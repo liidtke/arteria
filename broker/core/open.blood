@@ -38,18 +38,19 @@ priv fn store_options(cfg: Config, spec: TopicSpec) -> arteria.store.Options {
     arteria.store.Options { segment_bytes: cfg.segment_bytes, max_bytes: spec.max_bytes, tail_bytes: cfg.tail_cache_bytes }
 }
 
-priv fn resolve_topic(cfg: Config, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64) -> TopicSpec {
+priv fn resolve_topic(cfg: Config, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64) -> TopicSpec {
     TopicSpec {
         name: name.clone(),
         partitions: if partitions == 0 { cfg.partitions } else { partitions },
         max_bytes: if max_bytes == 0 { cfg.max_bytes } else { max_bytes },
         max_age_ms: if max_age_ms == 0 { cfg.max_age_ms } else { max_age_ms },
+        min_age_ms: if min_age_ms == 0 { cfg.min_age_ms } else { min_age_ms },
     }
 }
 
 /// Whether a declare asking for `want` (`0` fields: anything) agrees with `have`.
-priv fn topic_agrees(have: TopicSpec, partitions: u16, max_bytes: u64, max_age_ms: u64) -> bool {
-    (partitions == 0 || partitions == have.partitions) && (max_bytes == 0 || max_bytes == have.max_bytes) && (max_age_ms == 0 || max_age_ms == have.max_age_ms)
+priv fn topic_agrees(have: TopicSpec, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64) -> bool {
+    (partitions == 0 || partitions == have.partitions) && (max_bytes == 0 || max_bytes == have.max_bytes) && (max_age_ms == 0 || max_age_ms == have.max_age_ms) && (min_age_ms == 0 || min_age_ms == have.min_age_ms)
 }
 
 priv fn open_topic(mut b: Broker, spec: TopicSpec) needs { std.sys.Fs } fails { arteria.store.Error } {
@@ -66,7 +67,7 @@ priv fn open_topic(mut b: Broker, spec: TopicSpec) needs { std.sys.Fs } fails { 
 /// The topic `name`, opening a broker topic (`$dlq.x`, `$redrive.x`) with one partition.
 priv fn ensure_internal_topic(mut b: Broker, name: str) -> u64 needs { std.sys.Fs } fails { arteria.store.Error } {
     if b.topic_index.lookup(name) is .Some(i) { return i }
-    open_topic(mut b, TopicSpec { name: name.clone(), partitions: 1, max_bytes: b.cfg.max_bytes, max_age_ms: b.cfg.max_age_ms })?
+    open_topic(mut b, TopicSpec { name: name.clone(), partitions: 1, max_bytes: b.cfg.max_bytes, max_age_ms: b.cfg.max_age_ms, min_age_ms: b.cfg.min_age_ms })?
     b.topics.len() - 1
 }
 
@@ -134,11 +135,11 @@ priv fn open_sub(mut b: Broker, spec: SubSpec) needs { std.sys.Fs } fails { Open
 /// that differs from what clients declared earlier is refused.
 priv fn merge_config(cfg: Config, mut t: Topology) fails { OpenError } {
     for c in cfg.topics {
-        let want = resolve_topic(cfg, c.name, c.partitions, c.max_bytes, c.max_age_ms)
+        let want = resolve_topic(cfg, c.name, c.partitions, c.max_bytes, c.max_age_ms, c.min_age_ms)
         let found = t.topics.filter { s => s.name == c.name }
         if found.is_empty() {
             t.topics.push(want)
-        } else if !topic_agrees(found[0], c.partitions, c.max_bytes, c.max_age_ms) {
+        } else if !topic_agrees(found[0], c.partitions, c.max_bytes, c.max_age_ms, c.min_age_ms) {
             fail open_err("topic ${c.name} in the config differs from the stored one")
         }
     }
@@ -253,6 +254,11 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey, now_ms: u64) -> Broker n
         draining: false,
         flushing: .None,
         next_flush: 1,
+        aux_jobs: [],
+        next_aux: 1,
+        state_sync_flight: .None,
+        dlq_flights: [],
+        dir_flights: [],
         fsync_micros: Histogram {},
         settle_micros: Histogram {},
     }

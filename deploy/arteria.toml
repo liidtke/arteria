@@ -2,7 +2,7 @@
 # `arteria serve` also accepts ARTERIA_* environment overrides (README.md, Container).
 
 # IPv4 address and port to listen on. There is no TLS yet: keep it on localhost or a
-# private network (WireGuard, or a TLS terminator in front).
+# private network (WireGuard, or an Envoy/stunnel TLS terminator in front; docs/tls.md).
 listen = "127.0.0.1:5680"
 
 # Admin HTTP: /health, /ready, /metrics (open) and /api/* for `arteria ctl` (an admin token).
@@ -32,7 +32,7 @@ max_outbox_bytes = 8388608   # outbox high-water mark; past it reads pause until
 disk_free_limit = 1073741824 # refuse publishes with Full below this much free disk (0 = off)
 heartbeat_ms = 10000         # idle time before the broker pings; three without reply close
 hello_timeout_ms = 5000      # time a connection has to send HELLO
-max_connections = 1024
+max_connections = 1024   # past this, new HELLO is answered CLOSE(Busy) (up to 64 greetings)
 dedup_window_ms = 600000     # how long a message id is remembered
 dedup_max = 100000           # how many message ids are remembered
 
@@ -41,6 +41,7 @@ dedup_max = 100000           # how many message ids are remembered
 partitions = 1
 max_bytes = 0                # per partition; 0 is no limit
 max_age_ms = 604800000       # 7 days; older sealed segments are deleted even if unacked
+min_age_ms = 0               # keep sealed segments at least this long after their newest record, acked or not
 segment_bytes = 67108864
 tail_cache_bytes = 131072    # newest records kept in memory per partition for deliveries; 0 is none
 
@@ -88,6 +89,9 @@ admin = false
 # [[topic]]
 # name = "PaymentConfirmed"
 # partitions = 1
+# max_bytes = 0
+# max_age_ms = 604800000
+# min_age_ms = 172800000     # e.g. 48h replay window even after every subscription ACKs
 #
 # [[subscription]]
 # name = "works-accounting"

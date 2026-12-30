@@ -15,7 +15,7 @@ One binary, one TOML file and one data directory. Durable topics, fanout and com
 - **Operations included.** Admin HTTP API, Prometheus `/metrics`, structured logs with optional OTLP export, `arteria ctl`, `arteria tui` and consistent snapshots.
 - **Bounded memory and safe disks.** Outbox byte high-water marks pause reading slow connections and peer links, and a free-disk watermark refuses publishes with `Full` and reports `/ready` as not ready.
 - **Scale out when needed.** Optional shared-nothing cluster across several nodes ([`docs/cluster.md`](docs/cluster.md)).
-- **Clients for Blood and .NET.** `arteria.client` in Blood and `Arteria.Client` + `Arteria.Wolverine` for F#/.NET.
+- **Clients for Blood, F# and C#.** `arteria.client` for Blood, `Arteria.Client` + `Arteria.Wolverine` for F#, and `Arteria.Client.CSharp` + `Arteria.Wolverine.CSharp` for C# (same wire protocol and feature set).
 - **Written in Blood.** The broker, wire codec and Blood client are all Blood packages; the toolchain version is pinned in [`workspace.blood`](workspace.blood).
 
 ## Quick start
@@ -37,7 +37,7 @@ blood build arteria.main -o arteria
 ./arteria serve deploy/arteria.toml
 ```
 
-[`deploy/arteria.toml`](deploy/arteria.toml) lists every setting with its default and comments. Without any `[[token]]`, every client is refused. There is no TLS yet: listen on localhost or a private network. `SIGTERM` or `SIGINT` stops the broker cleanly.
+[`deploy/arteria.toml`](deploy/arteria.toml) lists every setting with its default and comments. Without any `[[token]]`, every client is refused. There is no TLS yet: listen on localhost or a private network, or put an Envoy/stunnel TLS terminator in front ([`docs/tls.md`](docs/tls.md)). `SIGTERM` or `SIGINT` stops the broker cleanly.
 
 ### Container
 
@@ -99,6 +99,7 @@ topic PaymentConfirmed
 - **Retries and dead letters:** failed deliveries retry with backoff (`max_attempts` default 5), then go to `$dlq.<subscription>`. `NACK(dead)` dead-letters immediately.
 - **Sync policies:** `interval` (default) confirms once written and fsyncs every 100 ms; `group` fsyncs before confirming; `off` is for tests and throwaway data. File flushes use `SyncMode.Ordered` (`fdatasync` on Linux, `F_BARRIERFSYNC` on macOS): on macOS that is cheaper than `SyncMode.Stable` (`F_FULLFSYNC`) but does not force the drive's own write cache, so a power loss can lose recent confirmed writes; use Linux or accept that trade-off when macOS power-loss durability matters.
 - **Flow control:** consumers use credit windows; producers are bounded by `max_inflight`; every limit has an explicit config key.
+- **Per-subscription control:** credit, retry policy, `shared`/`ordered` mode and dead-letter state belong to the subscription. One connection can consume several subscriptions at once, each with its own credit, so a busy message type can get a dedicated subscription with a larger or smaller window while other types share a default one (bind the default subscription to all types except that one). Subscriptions fan out: a topic bound to two subscriptions is delivered to both, which is useful only when two independent handlers should each get every message.
 
 ## Use it
 
@@ -147,11 +148,13 @@ let next = client.next_delivery(.Some(1_000))?
 arteria.client.Client.close(move client)
 ```
 
-`Client` is linear and reconnecting: declarations and consumers replay after a reconnect, nodes in `Config.nodes` are tried in order with exponential backoff, and `publish_batch` pipelines confirmed publishes. Settle deliveries with `ack`, `nack` (retry or dead-letter) or `extend`.
+`Client` is linear and reconnecting: declarations and consumers replay after a reconnect, the starting node is chosen at random and the client rotates to the next node on `CLOSE(ShuttingDown)` or `CLOSE(Busy)`, nodes are tried with exponential backoff, and `publish_batch` pipelines confirmed publishes. `declare_topic_with` passes `max_bytes`, `max_age_ms` and the `min_age_ms` retention floor used for replay windows. Settle deliveries with `ack`, `nack` (retry or dead-letter) or `extend`.
 
-### F# / .NET client
+### F# and C# clients
 
-[`client/dotnet`](client/dotnet/README.md) contains `Arteria.Client` and the Wolverine 6.63 transport `Arteria.Wolverine`:
+[`client/dotnet`](client/dotnet/README.md) contains feature-matched F# (`Arteria.Client`, `Arteria.Wolverine`) and C# (`Arteria.Client.CSharp`, `Arteria.Wolverine.CSharp`) clients, both with the Wolverine 6.63 transport and the same wire protocol:
+
+F#:
 
 ```fsharp
 let client =
@@ -163,10 +166,32 @@ do! client.StartAsync()
 do! client.DeclareTopicAsync("PaymentConfirmed")
 do! client.DeclareSubscriptionAsync("works-accounting", [ "PaymentConfirmed" ])
 let! outcome = client.PublishAsync("PaymentConfirmed", body, key = "org-2")
+let! outcomes = client.PublishBatchAsync messages          // explicit ordered batch
 do! client.SubscribeAsync("works-accounting", 32u, fun d -> task { ... })   // ack on success, retry on exception
 ```
 
-With Wolverine, `UseArteria` replaces RabbitMQ routing: message types map to topics, each app gets a shared subscription, and handler failures are retried by the broker.
+
+C#:
+
+```csharp
+await using var client = new ArteriaClient(new ClientOptions
+{
+    Connection = new ConnectionOptions { Host = "127.0.0.1", Port = 5680, Name = "works-app", Token = token },
+    Nodes = { "arteria-1:5680", "arteria-2:5680" },
+});
+
+await client.StartAsync();
+await client.DeclareTopicAsync("PaymentConfirmed");
+await client.DeclareSubscriptionAsync("works-accounting", new[] { "PaymentConfirmed" });
+var outcome = await client.PublishAsync("PaymentConfirmed", body, key: "org-2");
+await client.SubscribeAsync("works-accounting", 32, delivery =>
+{
+    // process delivery; return normally to ACK, throw for NACK retry/dead-letter
+    return Task.CompletedTask;
+});
+```
+
+With Wolverine, `UseArteria` replaces RabbitMQ routing (F# `opts.UseArteria(fun a -> ...)` or C# `opts.UseArteria(a => ...)`): message types map to topics, each app gets a shared subscription, and handler failures are retried by the broker. `AddSubscription` gives one message type its own subscription (and credit, mode and retry policy) in the same host; alternatively run a separate Wolverine host per subscription (`client/dotnet/README.md` covers both layouts).
 
 ## Built with Blood
 
@@ -208,6 +233,8 @@ arteria ctl peek PaymentConfirmed --count 5
 arteria ctl dlq works-accounting            # pending dead letters with x-reason, x-attempts, x-topic
 arteria ctl redrive works-accounting        # back to that subscription only (or --offset N for one)
 arteria ctl purge works-accounting          # drop pending dead letters
+arteria ctl replay works-accounting --from-ms 1766000000000   # rewind an idle subscription to replay retained records
+arteria ctl replay works-accounting --earliest
 arteria ctl snapshot                        # copy data_dir to backup_dir/arteria-<ms>, consistent
 ```
 
@@ -268,6 +295,43 @@ Arteria against RabbitMQ 4.3.5 (durable classic queues, publisher confirms) with
 
 Arteria uses a fraction of RabbitMQ's CPU and memory on this traffic. With the default `sync = "interval"` it also publishes faster, with the same durability as RabbitMQ classic queues: a machine crash can lose what was confirmed in the last interval. `sync = "group"` waits for fsync before every confirm, so a confirm survives a power loss; that costs throughput and about 1 ms of latency.
 
+### Arteria vs Kafka, limited to 6 CPUs and 2 GiB
+
+The same harness also runs against Apache Kafka 4.4.0 (`apache/kafka:4.4.0`, single-node KRaft, one 6-partition durable topic per event topic, one consumer group per subscription, `acks=all`, no per-message fsync). Each broker's cgroup was limited to **6 CPUs and 2048 MiB of RAM**; neither broker reached the cap in this workload. Medians of 3 quick runs on the same machine; method, Kafka settings and full tables: [`bench/results/kafka-6cpu-2g/tables.md`](bench/results/kafka-6cpu-2g/tables.md) and [`bench/README.md`](bench/README.md#kafka-6-cpus-and-2-gib).
+
+| | Arteria, group | Arteria, interval | Kafka |
+| --- | ---: | ---: | ---: |
+| Idle memory (RSS) | 7.1 MiB | 7.1 MiB | 367 MiB |
+| Peak memory after a backlog | 11.8 MiB | 12.0 MiB | 583 MiB |
+| CPU for 500 msg/s over 7 s | 0.32 s | 0.15 s | 2.71 s |
+| Confirm p50 at 500 msg/s | 1.04 ms | 0.04 ms | 5.34 ms |
+| CPU for a 10,000 message burst | 0.09 s | 0.06 s | 0.14 s |
+| Burst publish rate | 76,052 msg/s | 165,933 msg/s | 31,566 msg/s |
+| Backlog drain rate | 209,467 msg/s | 229,271 msg/s | 81,547 msg/s |
+| Start to first connection | 9 ms | 17 ms | 1,491 ms |
+| Binary or image | 3.3 MB | 3.3 MB | 460.4 MB |
+
+Kafka's `acks=all` confirms after the log append without an fsync, like RabbitMQ classic queues and `arteria-interval`; compare it with `arteria-interval`. Arteria used 8x to 18x less CPU at steady 500 msg/s, stayed under 13 MiB RSS against Kafka's 367 to 583 MiB, and published 5x to 8x faster in bursts and backlog with `sync = "interval"`. Kafka's default 5 ms batching linger showed in confirm latency, and its idled image and startup cost 460 MB and 1.5 s against 3.3 MB and milliseconds.
+
+### 3-node clusters on separate drives, 6 CPUs and 2 GiB per node
+
+The harness can run three-node `arteria-cluster` and `kafka-cluster` setups with each node's data on a different drive. This run puts node `a` on the NVMe btrfs root, node `b` on `/media/Backup/podman-volume` (XFS SATA SSD) and node `c` on `/media/Storage/arteria-bench` (ext4 SATA HDD), with each node cgroup limited to **6 CPUs and 2048 MiB**. Both clusters use replication factor 1 (Kafka partitions spread over the three brokers without replicas) so the comparison is like-for-like with Arteria's partition ownership. Medians of 3 quick runs; full tables, drives and method: [`bench/README.md`](bench/README.md), [`bench/results/cluster-3-drives/tables.md`](bench/results/cluster-3-drives/tables.md).
+
+| | Arteria interval (1) | Arteria cluster (3) | Kafka (1) | Kafka cluster (3) |
+| --- | ---: | ---: | ---: | ---: |
+| Idle memory (RSS, all nodes) | 7.3 MiB | 22.0 MiB | 366 MiB | 1,218 MiB |
+| Peak memory after backlog | 12.0 MiB | 29.0 MiB | 576 MiB | 1,539 MiB |
+| CPU for 500 msg/s over 7 s | 0.17 s | 0.29 s | 2.95 s | 5.14 s |
+| Confirm p50 at 500 msg/s | 0.04 ms | 0.05 ms | 5.37 ms | 5.39 ms |
+| CPU for a 10,000 message burst | 0.06 s | 0.14 s | 0.14 s | 0.24 s |
+| Burst publish rate | 173,926 msg/s | 190,588 msg/s | 31,456 msg/s | 43,774 msg/s |
+| Backlog publish rate | 286,473 msg/s | 209,024 msg/s | 44,292 msg/s | 44,344 msg/s |
+| Backlog drain rate | 215,339 msg/s | 158,083 msg/s | 84,267 msg/s | 82,510 msg/s |
+| Start to first connection | 9 ms | 359 ms | 1,502 ms | 3,529 ms |
+| Binary or image | 3.3 MB | 3.3 MB | 460.4 MB | 460.4 MB |
+
+The extra Arteria nodes cost about 1.7x steady CPU and 3x idle memory, made the burst 10% faster, and were about 27% slower on backlog publish and drain because deliveries cross peer links. Kafka's three brokers cost 1.7x steady CPU, 3.3x idle memory, 2.3x startup and 7x stop time; they improved burst publish by 39% and left drain about level. Against `kafka-cluster`, `arteria-cluster` used 18x less CPU at 500 msg/s, idled at 22 MiB against 1.22 GiB RSS, and published 4.4x to 4.7x faster in bursts and backlog. Even the clusters stayed below the 6 CPU / 2 GiB caps: peak summed CPU was 2.64 cores and peak summed RSS was 1.50 GiB.
+
 ## Project layout and docs
 
 | Path | What |
@@ -277,7 +341,7 @@ Arteria uses a fraction of RabbitMQ's CPU and memory on this traffic. With the d
 | [`ctl/`](ctl/) | Blood package `arteria.cli`: `arteria ctl` and the shared admin HTTP client |
 | [`tui/`](tui/) | Blood package `arteria.dashboard`: `arteria tui` terminal dashboard |
 | [`client/blood/`](client/blood/) | Blood client `arteria.client` and its unit and live tests |
-| [`client/dotnet/`](client/dotnet/) | F# client `Arteria.Client`, Wolverine transport `Arteria.Wolverine`, and their tests |
+| [`client/dotnet/`](client/dotnet/) | F# (`Arteria.Client`, `Arteria.Wolverine`) and C# (`Arteria.Client.CSharp`, `Arteria.Wolverine.CSharp`) clients and their tests |
 | [`deploy/arteria.toml`](deploy/arteria.toml) | Example config with every key and its default |
 | [`deploy/Containerfile`](deploy/Containerfile), [`deploy/container.toml`](deploy/container.toml) | Local host-built container image and its default config |
 | [`testdata/frames/`](testdata/frames/) | Golden frames every codec must match byte for byte |
@@ -286,7 +350,9 @@ Arteria uses a fraction of RabbitMQ's CPU and memory on this traffic. With the d
 | Doc | What |
 | --- | --- |
 | [`docs/plan.md`](docs/plan.md) | Design, phases, decisions and status |
+| [`docs/group-mode-plan.md`](docs/group-mode-plan.md) | Draft plan for `sync = "group"` optimizations (items 2–6) |
 | [`docs/protocol.md`](docs/protocol.md) | Wire protocol byte layout |
+| [`docs/tls.md`](docs/tls.md) | TLS terminator pattern for AWS / multi-host deployments |
 | [`docs/cluster.md`](docs/cluster.md) | Cluster design and operations |
 | [`docs/admin.md`](docs/admin.md) | Admin HTTP API, `ctl` and `tui` |
 | [`docs/logging.md`](docs/logging.md) | Log formats, event catalog and OTLP export |
@@ -295,7 +361,7 @@ Arteria uses a fraction of RabbitMQ's CPU and memory on this traffic. With the d
 
 ```sh
 blood test                                   # all Blood packages
-cd client/dotnet && dotnet test              # F# client
+cd client/dotnet && dotnet test              # F# + C# clients
 ```
 
 Default tests use small seed and trial counts for a quick loop. Set `ARTERIA_TEST_FULL=1` to run the full property and crash matrices (CI):
@@ -315,17 +381,17 @@ ARTERIA_TEST=127.0.0.1:5680 dotnet test client/dotnet
 
 `ARTERIA_TEST_CLUSTER=host:port,host:port,...` runs the cluster live test: it publishes through the first node and consumes everything through the last.
 
-After a deliberate protocol change, rewrite the golden frames with `ARTERIA_WRITE_GOLDEN=1 blood test wire/ -k golden`, then update the F# samples in `client/dotnet/Arteria.Client.Tests/WireTests.fs`.
+After a deliberate protocol change, rewrite the golden frames with `ARTERIA_WRITE_GOLDEN=1 blood test wire/ -k golden`, then update the F# and C# samples in `client/dotnet/Arteria.Client.Tests/WireTests.fs` and `client/dotnet/Arteria.Client.CSharp.Tests/WireTests.cs`.
 
 ## Status and limitations
 
-The broker works: declares, confirmed publish, credit-based consume, ack/nack/extend, retries and dead letters, shared and ordered subscriptions, token permissions, cluster mode, structured logs, Prometheus metrics, admin API, `ctl`, `tui`, snapshots and containers. Both client libraries work against it.
+The broker works: declares, confirmed publish, credit-based consume, ack/nack/extend, retries and dead letters, shared and ordered subscriptions, token permissions, cluster mode, structured logs, Prometheus metrics, admin API, `ctl`, `tui`, snapshots and containers. All client libraries (Blood, F# and C#) work against it.
 
 Not yet done: collecting concurrent Blood publishes into shared frames and the `works.events` integration (phase 4).
 
 Known boundaries:
 
-- **No TLS yet** on the client or admin ports. Keep them on localhost or a private network (WireGuard or a TLS terminator).
+- **No TLS yet** on the client or admin ports. Keep them on localhost or a private network (WireGuard or a TLS terminator; see [`docs/tls.md`](docs/tls.md)).
 - **At-least-once, not exactly-once.** Handlers should be idempotent; producer deduplication softens retries and outbox replays within its window.
 - **`sync = "interval"`** can lose the last interval on a machine crash (power loss or kernel panic); a broker crash loses nothing. Use `sync = "group"` when every confirm must survive power loss.
 - **No automatic replication/failover.** A node's stored messages stay on that node until it returns; use `arteria ctl snapshot` for backups.

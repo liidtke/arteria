@@ -16,7 +16,7 @@ Scope: make Arteria's structured logs carry the OpenTelemetry log data model (se
 - OTLP metrics. Prometheus `/metrics` stays; move or mirror metrics later if needed.
 - A vendor SDK or Datadog/Elastic-specific payloads.
 - On-disk log spooling or durable delivery of logs. Logs are best-effort telemetry; the collector owns durable buffering, sampling and routing.
-- Changing the wire protocol. Message headers already accept arbitrary `traceparent` values; HELLO/declare trace context would be a protocol change (`docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs`, `testdata/frames/`) and is deferred.
+- Changing the wire protocol. Message headers already accept arbitrary `traceparent` values; HELLO/declare trace context would be a protocol change (`docs/protocol.md`, `wire/`, `client/dotnet/Arteria.Client/Wire.fs`, `client/dotnet/Arteria.Client.CSharp/Wire.cs`, `testdata/frames/`) and is deferred.
 
 ## 2. Current state
 

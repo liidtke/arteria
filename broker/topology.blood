@@ -9,6 +9,9 @@ pub struct TopicSpec {
     pub partitions: u16,
     pub max_bytes: u64,
     pub max_age_ms: u64,
+    /// Sealed segments are kept at least this long for replay even after every subscription
+    /// acknowledged them; `0` keeps the default queue behaviour.
+    pub min_age_ms: u64 = 0,
 }
 
 /// A subscription with every default resolved, as `topology.json` keeps it.

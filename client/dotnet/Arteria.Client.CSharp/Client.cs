@@ -1,0 +1,448 @@
+using System.Collections.Concurrent;
+using System.Threading.Channels;
+using Arteria.Wire;
+
+namespace Arteria;
+
+/// <summary>
+/// A reconnecting Arteria client: remembers declarations and consumers, replays them on every
+/// connection, batches concurrent publishes and delivers with credit. It rotates across broker
+/// nodes on disconnects and <c>CLOSE(Busy)</c>/<c>CLOSE(ShuttingDown)</c>.
+/// </summary>
+public sealed class ArteriaClient : IAsyncDisposable
+{
+    private sealed record Consumer(string Subscription, uint Credit, System.Action<Delivery> OnDelivery);
+    private sealed record PendingPublish(Message Message, TaskCompletionSource<Outcome> Reply);
+
+    private readonly ClientOptions _options;
+    private readonly Action<string> _log;
+    private readonly List<Body> _declares = new();
+    private readonly object _declareLock = new();
+    private readonly ConcurrentDictionary<string, Consumer> _consumers = new();
+    private readonly Channel<PendingPublish> _queue =
+        Channel.CreateUnbounded<PendingPublish>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly TaskCompletionSource _firstConnect = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly CancellationTokenSource _stop = new();
+    private Connection? _current;
+    private SemaphoreSlim _window = new(256, 256);
+    private Task[] _loops = Array.Empty<Task>();
+    private int _disposed;
+
+    public ArteriaClient(ClientOptions options)
+    {
+        _options = options ?? throw new ArgumentNullException(nameof(options));
+        _log = options.Log ?? (_ => { });
+    }
+
+    public bool IsConnected => _current is { IsOpen: true };
+
+    private Connection Connected()
+    {
+        var c = _current;
+        if (c is { IsOpen: true })
+        {
+            return c;
+        }
+        throw new BrokerException(Code.Protocol, "not connected to the broker");
+    }
+
+    private void Route(Delivery delivery)
+    {
+        if (_consumers.TryGetValue(delivery.Subscription, out var consumer))
+        {
+            consumer.OnDelivery(delivery);
+        }
+    }
+
+    private async Task AttachAsync(Connection connection, Consumer consumer)
+    {
+        _ = await connection.RequestAsync(new Subscribe(consumer.Subscription, consumer.Credit)).ConfigureAwait(false);
+    }
+
+    private async Task SetUpAsync(Connection connection)
+    {
+        connection.OnDelivery = Route;
+        connection.OnError = (code, text) => _log($"broker error {code}: {text}");
+        List<Body> replay;
+        lock (_declareLock)
+        {
+            replay = new List<Body>(_declares);
+        }
+        foreach (var declaration in replay)
+        {
+            _ = await connection.RequestAsync(declaration).ConfigureAwait(false);
+        }
+        foreach (var consumer in _consumers.Values)
+        {
+            await AttachAsync(connection, consumer).ConfigureAwait(false);
+        }
+        var max = checked((int)connection.Session.MaxInflight);
+        if (max <= 0)
+        {
+            max = 1;
+        }
+        _window = new SemaphoreSlim(max, max);
+        _current = connection;
+    }
+
+    private async Task ConnectLoopAsync()
+    {
+        var nodes = Nodes.OfOptions(_options).ToArray();
+        var delay = _options.ReconnectMin;
+        var at = Random.Shared.Next(nodes.Length);
+        var failed = 0;
+        while (!_stop.IsCancellationRequested)
+        {
+            var (host, port) = nodes[at % nodes.Length];
+            try
+            {
+                var connection = await Connection.ConnectAsync(CloneConnection(host, port), _stop.Token).ConfigureAwait(false);
+                try
+                {
+                    await SetUpAsync(connection).ConfigureAwait(false);
+                }
+                catch
+                {
+                    await connection.CloseAsync().ConfigureAwait(false);
+                    throw;
+                }
+                _firstConnect.TrySetResult();
+                _log($"connected to {host}:{port}");
+                delay = _options.ReconnectMin;
+                failed = 0;
+                var why = await connection.Closed.ConfigureAwait(false);
+                _current = null;
+                at++;
+                if (!_stop.IsCancellationRequested)
+                {
+                    _log($"connection to {host}:{port} lost: {why.Message}");
+                }
+            }
+            catch (OperationCanceledException) when (_stop.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (Exception e)
+            {
+                _log($"cannot connect to {host}:{port}: {e.Message}");
+                at++;
+                failed++;
+                if (failed >= nodes.Length)
+                {
+                    failed = 0;
+                    try
+                    {
+                        await Task.Delay(delay, _stop.Token).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                    }
+                    delay = TimeSpan.FromTicks(Math.Min(_options.ReconnectMax.Ticks, delay.Ticks * 2));
+                }
+            }
+        }
+    }
+
+    private ConnectionOptions CloneConnection(string host, int port)
+    {
+        var clone = _options.Connection.Clone();
+        clone.Host = host;
+        clone.Port = port;
+        return clone;
+    }
+
+    private static void FailAll(IEnumerable<PendingPublish> batch, Exception error)
+    {
+        foreach (var pending in batch)
+        {
+            pending.Reply.TrySetException(error);
+        }
+    }
+
+    private static async Task AwaitConfirmAsync(IReadOnlyList<PendingPublish> batch, Task<Body> reply)
+    {
+        try
+        {
+            var body = await reply.ConfigureAwait(false);
+            if (body is Confirm confirm && confirm.Outcomes.Count == batch.Count)
+            {
+                for (var i = 0; i < batch.Count; i++)
+                {
+                    var outcome = confirm.Outcomes[i];
+                    if (outcome.Code == 0)
+                    {
+                        batch[i].Reply.TrySetResult(outcome);
+                    }
+                    else
+                    {
+                        batch[i].Reply.TrySetException(
+                            new BrokerException((Code)outcome.Code, $"publish to {batch[i].Message.Topic} refused"));
+                    }
+                }
+            }
+            else
+            {
+                FailAll(batch, new BrokerException(Code.Protocol, $"expected CONFIRM, got {body.GetType().Name}"));
+            }
+        }
+        catch (Exception e)
+        {
+            FailAll(batch, e);
+        }
+    }
+
+    private async Task PublishLoopAsync()
+    {
+        try
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                var first = await _queue.Reader.ReadAsync(_stop.Token).ConfigureAwait(false);
+                var batch = new List<PendingPublish> { first };
+                while (batch.Count < _options.MaxBatch && _queue.Reader.TryRead(out var more))
+                {
+                    batch.Add(more);
+                }
+                try
+                {
+                    var c = Connected();
+                    var reply = await c.SendRequestAsync(new Publish(batch.Select(p => p.Message).ToList())).ConfigureAwait(false);
+                    // Do not await the confirm here: keep writing frames up to max_inflight, like the F# client.
+                    _ = AwaitConfirmAsync(batch, reply);
+                }
+                catch (Exception e)
+                {
+                    FailAll(batch, e);
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+    }
+
+    public async Task StartAsync(TimeSpan? timeout = null, CancellationToken ct = default)
+    {
+        lock (_loops)
+        {
+            if (_loops.Length == 0)
+            {
+                _loops = new[]
+                {
+                    Task.Run(ConnectLoopAsync),
+                    Task.Run(PublishLoopAsync),
+                };
+            }
+        }
+        var wait = timeout ?? TimeSpan.FromSeconds(10);
+        try
+        {
+            await _firstConnect.Task.WaitAsync(wait, ct).ConfigureAwait(false);
+        }
+        catch (TimeoutException)
+        {
+            throw new BrokerException(
+                Code.Protocol,
+                $"broker at {_options.Connection.Host}:{_options.Connection.Port} not reachable in {wait}");
+        }
+    }
+
+    private async Task DeclareAsync(Body body)
+    {
+        lock (_declareLock)
+        {
+            if (!_declares.Contains(body))
+            {
+                _declares.Add(body);
+            }
+        }
+        _ = await Connected().RequestAsync(body).ConfigureAwait(false);
+    }
+
+    public Task DeclareTopicAsync(string name) =>
+        DeclareAsync(new DeclareTopic(name, 0, 0, 0, 0));
+
+    public Task DeclareTopicAsync(string name, ushort partitions) =>
+        DeclareAsync(new DeclareTopic(name, partitions, 0, 0, 0));
+
+    public Task DeclareTopicAsync(string name, ushort partitions, ulong maxBytes, ulong maxAgeMs, ulong minAgeMs) =>
+        DeclareAsync(new DeclareTopic(name, partitions, maxBytes, maxAgeMs, minAgeMs));
+
+    public Task DeclareSubscriptionAsync(
+        string name,
+        IEnumerable<string> topics,
+        Mode mode = Mode.Shared,
+        Retry? retry = null)
+    {
+        var sorted = topics.OrderBy(t => t, StringComparer.Ordinal).ToList();
+        return DeclareAsync(new DeclareSubscription(name, sorted, mode, retry ?? Retry.Default));
+    }
+
+    public async Task<Outcome> PublishAsync(Message message)
+    {
+        _ = Connected();
+        var window = _window;
+        await window.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var reply = new TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
+            if (!_queue.Writer.TryWrite(new PendingPublish(message, reply)))
+            {
+                throw new BrokerException(Code.ShuttingDown, "client is stopping");
+            }
+            return await reply.Task.ConfigureAwait(false);
+        }
+        finally
+        {
+            window.Release();
+        }
+    }
+
+    public Task<Outcome> PublishAsync(
+        string topic,
+        byte[] body,
+        string key = "",
+        IReadOnlyList<Header>? headers = null,
+        Id? id = null) =>
+        PublishAsync(new Message(topic, key, id ?? Id.New(), headers ?? Array.Empty<Header>(), body));
+
+    public async Task<IReadOnlyList<Outcome>> PublishBatchAsync(IEnumerable<Message> messages)
+    {
+        var all = messages.ToList();
+        if (all.Count == 0)
+        {
+            return Array.Empty<Outcome>();
+        }
+        var maxBatch = Math.Max(1, _options.MaxBatch);
+        var results = new List<Outcome>();
+        var offset = 0;
+        while (offset < all.Count)
+        {
+            var c = Connected();
+            var chunkSize = Math.Max(1, Math.Min(maxBatch, checked((int)c.Session.MaxInflight)));
+            var chunk = all.Skip(offset).Take(chunkSize).ToList();
+            var window = _window;
+            var permits = 0;
+            try
+            {
+                for (var i = 0; i < chunk.Count; i++)
+                {
+                    await window.WaitAsync().ConfigureAwait(false);
+                    permits++;
+                }
+                var c2 = Connected();
+                var reply = await c2.RequestAsync(new Publish(chunk)).ConfigureAwait(false);
+                if (reply is Confirm confirm && confirm.Outcomes.Count == chunk.Count)
+                {
+                    results.AddRange(confirm.Outcomes);
+                }
+                else
+                {
+                    throw new BrokerException(Code.Protocol, $"expected CONFIRM, got {reply.GetType().Name}");
+                }
+            }
+            finally
+            {
+                for (var i = 0; i < permits; i++)
+                {
+                    window.Release();
+                }
+            }
+            offset += chunk.Count;
+        }
+        return results;
+    }
+
+    public async Task ConsumeAsync(string subscription, uint credit, System.Action<Delivery> onDelivery)
+    {
+        ArgumentNullException.ThrowIfNull(onDelivery);
+        var consumer = new Consumer(subscription, credit, onDelivery);
+        _consumers[subscription] = consumer;
+        if (_current is { IsOpen: true } live)
+        {
+            await AttachAsync(live, consumer).ConfigureAwait(false);
+        }
+    }
+
+    public Task Consume(string subscription, uint credit, System.Action<Delivery> onDelivery) =>
+        ConsumeAsync(subscription, credit, onDelivery);
+
+    public async Task StopConsumingAsync(string subscription)
+    {
+        _consumers.TryRemove(subscription, out _);
+        if (_current is { IsOpen: true } live)
+        {
+            _ = await live.RequestAsync(new Unsubscribe(subscription)).ConfigureAwait(false);
+        }
+    }
+
+    public Task AckAsync(ulong tag) => Connected().SendAsync(new Ack(new[] { tag }));
+
+    public Task NackAsync(ulong tag, bool deadLetter, string reason, TimeSpan? delay = null)
+    {
+        var delayMs = delay is null ? 0u : (uint)Math.Max(0, delay.Value.TotalMilliseconds);
+        var text = reason.Length > 1000 ? reason[..1000] : reason;
+        return Connected().SendAsync(new Nack(tag, deadLetter ? Arteria.Wire.Action.Dead : Arteria.Wire.Action.Retry, delayMs, text));
+    }
+
+    public Task ExtendAsync(ulong tag, TimeSpan lease)
+    {
+        var leaseMs = (uint)Math.Max(0, lease.TotalMilliseconds);
+        return Connected().SendAsync(new Extend(tag, leaseMs));
+    }
+
+    public Task SubscribeAsync(string subscription, uint credit, Func<Delivery, Task> handler)
+    {
+        ArgumentNullException.ThrowIfNull(handler);
+        var run = async (Delivery delivery) =>
+        {
+            try
+            {
+                try
+                {
+                    await handler(delivery).ConfigureAwait(false);
+                    await AckAsync(delivery.Tag).ConfigureAwait(false);
+                }
+                catch (DeadLetterException dead)
+                {
+                    await NackAsync(delivery.Tag, true, dead.Reason).ConfigureAwait(false);
+                }
+                catch (Exception e)
+                {
+                    await NackAsync(delivery.Tag, false, e.Message).ConfigureAwait(false);
+                }
+            }
+            catch (Exception e)
+            {
+                _log($"cannot settle delivery {delivery.Tag}: {e.Message}");
+            }
+        };
+        return ConsumeAsync(subscription, credit, delivery => _ = Task.Run(() => run(delivery)));
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+        {
+            return;
+        }
+        _stop.Cancel();
+        _queue.Writer.TryComplete();
+        if (_current is { } current)
+        {
+            try { await current.CloseAsync().ConfigureAwait(false); } catch { }
+        }
+        Task[] loops;
+        lock (_loops)
+        {
+            loops = _loops;
+        }
+        try
+        {
+            await Task.WhenAll(loops).ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+    }
+}

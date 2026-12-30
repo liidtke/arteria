@@ -7,6 +7,7 @@
 
   <ItemGroup>
     <Compile Include="WireTests.fs" />
+    <Compile Include="ConnectionTests.fs" />
     <Compile Include="LiveTests.fs" />
   </ItemGroup>
 

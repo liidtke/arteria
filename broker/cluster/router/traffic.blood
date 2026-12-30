@@ -10,7 +10,7 @@ pub fn Router.handle(mut r: Router, mut b: arteria.Broker, conn: u64, token: u64
     let .Some(tok) = r.cfg.token(token) else { return deny_client(mut r, conn, corr, .Unauthorized, "unknown token") }
     match move f.body {
         .Publish(messages) => on_publish(mut r, mut b, conn, corr, tok, move messages),
-        .DeclareTopic { name, partitions, max_bytes, max_age_ms } => on_declare(mut r, mut b, conn, corr, tok, .DeclareTopic { name, partitions, max_bytes, max_age_ms }),
+        .DeclareTopic { name, partitions, max_bytes, max_age_ms, min_age_ms } => on_declare(mut r, mut b, conn, corr, tok, .DeclareTopic { name, partitions, max_bytes, max_age_ms, min_age_ms }),
         .DeclareSubscription { name, topics, mode, retry } => on_declare(mut r, mut b, conn, corr, tok, .DeclareSubscription { name, topics, mode, retry }),
         .Subscribe { subscription, credit } => on_subscribe(mut r, mut b, conn, corr, tok, subscription, credit),
         .Credit { subscription, credit } => on_credit(mut r, mut b, conn, corr, subscription, credit),

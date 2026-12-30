@@ -1,0 +1,349 @@
+module Arteria.Client.Tests.ConnectionTests
+
+open System
+open System.Collections.Generic
+open System.IO
+open System.Net
+open System.Net.Sockets
+open System.Text
+open System.Threading.Tasks
+open NUnit.Framework
+open Arteria
+open Arteria.Wire
+
+let private readFrame (stream: NetworkStream) (buffer: ResizeArray<byte>) (maxFrame: uint32) =
+  task {
+    let mutable frame: Frame option = None
+
+    while frame.IsNone do
+      let bytes = buffer.ToArray()
+
+      match frameLen bytes bytes.Length maxFrame with
+      | Some n ->
+        let f = decodeAt bytes 0 n
+        buffer.RemoveRange(0, n)
+        frame <- Some f
+      | None ->
+        let chunk = Array.zeroCreate<byte> 65536
+        let! got = stream.ReadAsync(chunk, 0, chunk.Length)
+
+        if got = 0 then
+          raise (EndOfStreamException "connection closed before the next frame")
+
+        buffer.AddRange(chunk[0 .. got - 1])
+
+    return frame.Value
+  }
+
+let private writeFrame (stream: NetworkStream) (frame: Frame) =
+  task {
+    let bytes = encode frame
+    do! stream.WriteAsync(bytes, 0, bytes.Length)
+  }
+
+[<Test>]
+let ``publishes pipeline several PUBLISH frames before the first confirm`` () =
+  task {
+    let listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+    let received = ResizeArray<string>()
+
+    let broker =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          tcp.NoDelay <- true
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+
+          match hello.body with
+          | Hello _ -> ()
+          | other -> failwithf "expected HELLO, got %A" other
+
+          do!
+            writeFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+
+          let publishes = ResizeArray<Frame>()
+
+          // Hold every confirm until all four frames arrive: a client that waits for each
+          // confirm before sending the next frame cannot make progress.
+          while publishes.Count < 4 do
+            let! f = readFrame stream inbox 1_048_576u
+
+            match f.body with
+            | Publish messages ->
+              for m in messages do
+                received.Add(Encoding.UTF8.GetString m.body)
+
+              publishes.Add f
+            | other -> failwithf "expected PUBLISH, got %A" other
+
+          let mutable offset = 0UL
+
+          for f in publishes do
+            match f.body with
+            | Publish messages ->
+              let outcomes =
+                [ for _ in messages ->
+                    { code = 0us
+                      partition = 0us
+                      offset = offset } ]
+
+              offset <- offset + uint64 messages.Length
+              do! writeFrame stream { corr = f.corr; body = Confirm outcomes }
+            | _ -> ()
+        finally
+          listener.Stop()
+      }
+
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "pipeline-test"
+                  token = "test" }
+            maxBatch = 1 }
+      )
+
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+
+    let publishes =
+      [ for i in 1 .. 4 -> c.PublishAsync("t", Encoding.UTF8.GetBytes $"m{i}") ]
+
+    let! outcomes = Task.WhenAll(publishes).WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! broker.WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That((List.ofSeq received = [ "m1"; "m2"; "m3"; "m4" ]), Is.True)
+    Assert.That((outcomes |> Array.map _.offset = [| 0UL; 1UL; 2UL; 3UL |]), Is.True)
+    do! c.DisposeAsync()
+  }
+
+let private startListener () =
+  let listener = new TcpListener(IPAddress.Loopback, 0)
+  listener.Start()
+  listener, (listener.LocalEndpoint :?> IPEndPoint).Port
+
+[<Test>]
+let ``PublishBatchAsync sends ordered chunks and returns outcomes in order`` () =
+  task {
+    let listener, port = startListener()
+    let received = ResizeArray<string>()
+    let chunkSizes = ResizeArray<int>()
+
+    let broker =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          tcp.NoDelay <- true
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+
+          do!
+            writeFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+
+          let mutable next = 0UL
+
+          for expected in [ 2; 2; 1 ] do
+            let! f = readFrame stream inbox 1_048_576u
+
+            match f.body with
+            | Publish messages ->
+              Assert.That(messages.Length, Is.EqualTo expected)
+              chunkSizes.Add messages.Length
+
+              for m in messages do
+                received.Add(Encoding.UTF8.GetString m.body)
+
+              let outcomes =
+                [ for i in 0 .. messages.Length - 1 ->
+                    { code = 0us
+                      partition = 0us
+                      offset = next + uint64 i } ]
+
+              next <- next + uint64 messages.Length
+              do! writeFrame stream { corr = f.corr; body = Confirm outcomes }
+            | other -> failwithf "expected PUBLISH, got %A" other
+        finally
+          listener.Stop()
+      }
+
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "batch-test"
+                  token = "test" }
+            maxBatch = 2 }
+      )
+
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+
+    let messages =
+      [ for i in 1 .. 5 ->
+          { topic = "batch"
+            key = ""
+            id = Id.New()
+            headers = []
+            body = Encoding.UTF8.GetBytes $"m{i}" } ]
+
+    let! outcomes = c.PublishBatchAsync messages
+    Assert.That((outcomes |> List.map _.offset = [ 0UL; 1UL; 2UL; 3UL; 4UL ]), Is.True)
+    Assert.That((List.ofSeq received = [ "m1"; "m2"; "m3"; "m4"; "m5" ]), Is.True)
+    Assert.That((List.ofSeq chunkSizes = [ 2; 2; 1 ]), Is.True)
+    do! broker.WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! c.DisposeAsync()
+  }
+
+[<Test>]
+let ``Client rotates to another node when the first sends CLOSE(Busy)`` () =
+  task {
+    let l0, p0 = startListener ()
+    let l1, p1 = startListener ()
+    let gate = obj()
+    let mutable claimed = 0
+    let mutable rejected = -1
+    let mutable served = -1
+
+    let listen (listener: TcpListener) (index: int) =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          tcp.NoDelay <- true
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+
+          let shed =
+            lock gate (fun () ->
+              if claimed = 0 then
+                claimed <- 1
+                true
+              else
+                false)
+
+          if shed then
+            rejected <- index
+            do! writeFrame stream { corr = hello.corr; body = Close(uint16 Code.Busy, "broker busy") }
+          else
+            served <- index
+
+            do!
+              writeFrame
+                stream
+                { corr = hello.corr
+                  body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+
+            try
+              while true do
+                let! f = readFrame stream inbox 1_048_576u
+
+                match f.body with
+                | Close _ -> do! writeFrame stream { corr = f.corr; body = Close(0us, "") }
+                | Ping -> do! writeFrame stream { corr = f.corr; body = Pong }
+                | _ -> ()
+            with _ ->
+              ()
+        with _ ->
+          ()
+
+        listener.Stop()
+      }
+
+    let b0 = listen l0 0
+    let b1 = listen l1 1
+
+    let options =
+      let connection =
+        { ConnectionOptions.Default with
+            host = "127.0.0.1"
+            port = p0
+            name = "busy-test"
+            token = "test" }
+
+      { ClientOptions.Default with
+          connection = connection
+          nodes = [ $"127.0.0.1:{p0}"; $"127.0.0.1:{p1}" ]
+          reconnectMin = TimeSpan.FromMilliseconds 10.0 }
+
+    let c = new ArteriaClient(options)
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    do! c.DisposeAsync()
+    do! Task.WhenAll([ b0 :> Task; b1 :> Task ]).WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(rejected, Is.GreaterThanOrEqualTo 0, "no node rejected the first connection")
+    Assert.That(served, Is.GreaterThanOrEqualTo 0, "no node served the client")
+    Assert.That(served, Is.Not.EqualTo rejected)
+  }
+
+[<Test>]
+let ``DeclareTopicAsync sends min_age_ms and DeclareSubscriptionAsync accepts a sequence`` () =
+  task {
+    let listener, port = startListener ()
+    let seen = ResizeArray<string>()
+
+    let broker =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          tcp.NoDelay <- true
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+
+          do!
+            writeFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+
+          for _ in 1..2 do
+            let! f = readFrame stream inbox 1_048_576u
+
+            match f.body with
+            | DeclareTopic(name, partitions, maxBytes, maxAgeMs, minAgeMs) ->
+              seen.Add $"topic:{name}:{partitions}:{maxBytes}:{maxAgeMs}:{minAgeMs}"
+            | DeclareSubscription(name, topics, mode, _) ->
+              let joined = String.concat "," topics
+              seen.Add $"sub:{name}:{joined}:{int mode}"
+            | other -> failwithf "unexpected frame %A" other
+
+            do! writeFrame stream { corr = f.corr; body = Ok }
+        finally
+          listener.Stop()
+      }
+
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "declare-test"
+                  token = "test" } }
+      )
+
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    do! c.DeclareTopicAsync("T", 2us, 10UL, 20UL, 30UL)
+    do! c.DeclareSubscriptionAsync("s", [| "T" |], Mode.Shared, Retry.Default)
+    Assert.That((List.ofSeq seen = [ "topic:T:2:10:20:30"; "sub:s:T:0" ]), Is.True)
+    do! broker.WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! c.DisposeAsync()
+  }

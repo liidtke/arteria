@@ -96,6 +96,11 @@ priv fn session_release(mut srv: Server, fd: i32, slot: u64) {
 /// Admin connections open at once; more are closed at accept.
 priv const MAX_ADMIN_CONNS: u64 = 64
 
+/// Connections past `max_connections`, or accepted while the disk alarm is on, are still
+/// accepted to answer `HELLO` with `CLOSE(Busy)` instead of a bare close; beyond this many of
+/// them they are closed at accept.
+priv const MAX_BUSY_GREETINGS: u64 = 64
+
 /// How long an admin connection may take to send its request and read the answer.
 priv const ADMIN_TIMEOUT_NS: u64 = 10_000_000_000
 
@@ -231,13 +236,16 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) nee
         let _ = std.os.into_raw(move l)
         let .Some(client) = next else { break }
         let fd = std.os.into_raw(move client)
-        if srv.conn_count >= srv.cfg.max_connections {
+        let busy = srv.conn_count >= srv.cfg.max_connections || srv.broker.disk_alarm()
+        if busy && srv.conn_count >= srv.cfg.max_connections + MAX_BUSY_GREETINGS {
             close_fd(fd)
         } else if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
             let id = srv.next_id
             srv.next_id += 1
             srv.fds.insert(id, fd)
-            session_add(mut srv, fd, Session.new(id, std.sys.Clock.now()))
+            let s = Session.new(id, std.sys.Clock.now())
+            if busy { s.mark_busy() }
+            session_add(mut srv, fd, s)
             srv.broker.client_opened(id, srv.clock.now_ms())
         } else {
             close_fd(fd)
@@ -467,6 +475,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
         let ended = std.sys.Clock.now()
         srv.broker.observe_settle((ended - std.num.min(ended, started)) / 1000)
         if job is .Some(j) { hand_off(mut srv, flusher, j) }
+        submit_aux_jobs(mut srv, flusher)
         let events = srv.broker.take_events()
         log_events(mut srv, events)
         to_sessions(mut srv, mut poll, outs)
@@ -508,13 +517,28 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
 
 /// Gives `job` to the flush thread, or runs it here when the thread has stopped.
 priv fn hand_off(mut srv: Server, flusher: Flusher, move job: FlushJob) needs { std.sys.Fs, std.tasks.Tasks } {
-    if flusher.submit(move job) is .Some(back) { srv.broker.flushed(run_flush(back)) }
+    if flusher.submit_flush(move job) is .Some(back) { srv.broker.flushed(run_flush(back)) }
 }
 
-/// Applies the flushes the flush thread finished.
+/// Gives an auxiliary job to the flush thread, or runs it here when the thread has stopped.
+priv fn hand_off_aux(mut srv: Server, flusher: Flusher, move job: AuxJob) needs { std.sys.Fs, std.tasks.Tasks } {
+    if flusher.submit_aux(move job) is .Some(back) { srv.broker.aux_done(run_aux(back)) }
+}
+
+/// Hands every queued auxiliary job to the flush thread.
+priv fn submit_aux_jobs(mut srv: Server, flusher: Flusher) needs { std.sys.Fs, std.tasks.Tasks } {
+    for job in move srv.broker.take_aux_jobs() {
+        hand_off_aux(mut srv, flusher, move job)
+    }
+}
+
+/// Applies the flushes and auxiliary jobs the flush thread finished.
 priv fn take_flushes(mut srv: Server, flusher: Flusher) needs { std.sys.Fs } {
     for d in move flusher.take() {
-        srv.broker.flushed(move d)
+        match move d {
+            .Flush(done) => srv.broker.flushed(move done),
+            .Aux(done) => srv.broker.aux_done(move done),
+        }
     }
 }
 
@@ -702,9 +726,9 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
     }
 }
 
-/// Whether a flush runs, or a session still waits for confirms or has bytes to write.
+/// Whether a flush or auxiliary sync runs, or a session still waits for confirms or has bytes to write.
 priv fn busy(srv: Server) -> bool {
-    if srv.broker.flushing() { return true }
+    if srv.broker.flushing() || srv.broker.aux_busy() { return true }
     for fd in srv.conn_slots.keys_view() {
         let .Some(slot) = srv.conn_slots.lookup(fd) else { continue }
         let .Some(entry) = srv.conns.get_view(slot) else { continue }

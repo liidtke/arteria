@@ -128,6 +128,70 @@ let ``live: a failing handler gets the message again with the next attempt`` () 
   }
 
 [<Test>]
+let ``live: one connection consumes two subscriptions with separate credits`` () =
+  task {
+    let! c = client ()
+    let topic = unique "LiveDotnetMulti"
+    let subA = unique "live-dotnet-a"
+    let subB = unique "live-dotnet-b"
+    do! c.DeclareTopicAsync topic
+    do! c.DeclareSubscriptionAsync(subA, [ topic ])
+    do! c.DeclareSubscriptionAsync(subB, [ topic ])
+
+    let gotA = Collections.Concurrent.ConcurrentQueue<Delivery>()
+    let gotB = Collections.Concurrent.ConcurrentQueue<Delivery>()
+    let aFirst = Threading.Tasks.TaskCompletionSource()
+    let aSecond = Threading.Tasks.TaskCompletionSource()
+    let bAll = Threading.Tasks.TaskCompletionSource()
+
+    do!
+      c.Consume(
+        subA,
+        1u,
+        fun d ->
+          gotA.Enqueue d
+
+          match gotA.Count with
+          | 1 -> aFirst.TrySetResult() |> ignore
+          | 2 -> aSecond.TrySetResult() |> ignore
+          | _ -> ()
+      )
+
+    do!
+      c.Consume(
+        subB,
+        4u,
+        fun d ->
+          gotB.Enqueue d
+          if gotB.Count = 4 then bAll.TrySetResult() |> ignore
+      )
+
+    let! outcomes =
+      [ for i in 1..4 -> c.PublishAsync(topic, Text.Encoding.UTF8.GetBytes $"m{i}") ]
+      |> Threading.Tasks.Task.WhenAll
+
+    Assert.That(outcomes |> Array.forall (fun o -> o.code = 0us), Is.True)
+    do! bAll.Task.WaitAsync(TimeSpan.FromSeconds(10.0))
+    do! aFirst.Task.WaitAsync(TimeSpan.FromSeconds(10.0))
+    do! Threading.Tasks.Task.Delay 200
+    Assert.That(gotA.Count, Is.EqualTo 1)
+    Assert.That(gotB.Count, Is.EqualTo 4)
+
+    let firstA = gotA.ToArray() |> Array.head
+    do! c.AckAsync firstA.tag
+    do! aSecond.Task.WaitAsync(TimeSpan.FromSeconds(10.0))
+    Assert.That(gotA.Count, Is.EqualTo 2)
+
+    for d in gotA.ToArray() do
+      do! c.AckAsync d.tag
+
+    for d in gotB.ToArray() do
+      do! c.AckAsync d.tag
+
+    do! c.DisposeAsync()
+  }
+
+[<Test>]
 let ``live: publishing to an unknown topic is refused with its code`` () =
   task {
     let! c = client ()

@@ -271,9 +271,8 @@ let disposeAll (xs: #IAsyncDisposable seq) =
 
 let runScenario (kind: Kind) (run: int) (sampler: SamplerHandle) (sc: Scenario) =
   task {
-    let names =
-      { topic = $"bench-{sc.id}"
-        subscription = $"bench-{sc.id}-sub" }
+    let topic = $"bench-{sc.id}"
+    let names = { topic = topic; subscription = $"bench-{sc.id}-sub"; topics = [ topic ] }
 
     do! declare kind names
     let! pubs = Task.WhenAll [ for i in 0 .. sc.publishers - 1 -> publisher kind names sc.size i ]

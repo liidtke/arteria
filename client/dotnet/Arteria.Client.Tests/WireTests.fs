@@ -21,7 +21,7 @@ let samples: (string * Frame) list =
     "ping", { corr = 4u; body = Ping }
     "pong", { corr = 4u; body = Pong }
     "close", { corr = 0u; body = Close(0us, "bye") }
-    "declare_topic", { corr = 5u; body = DeclareTopic("PaymentConfirmed", 4us, 0UL, 604_800_000UL) }
+    "declare_topic", { corr = 5u; body = DeclareTopic("PaymentConfirmed", 4us, 0UL, 604_800_000UL, 86_400_000UL) }
     "declare_subscription",
     { corr = 6u
       body =

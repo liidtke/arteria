@@ -59,7 +59,7 @@ test "live: publish, deliver and ack through a running broker" {
         let buf = std.bytes.Bytes.new()
         send_frame(fd, 1, .Hello { version: arteria.wire.VERSION, features: 0, name: "live-test", token })?
         let _ = read_frame(fd, mut buf)?
-        send_frame(fd, 2, .DeclareTopic { name: "LiveTopic", partitions: 1, max_bytes: 0, max_age_ms: 0 })?
+        send_frame(fd, 2, .DeclareTopic { name: "LiveTopic", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 })?
         assert read_frame(fd, mut buf)?.body == arteria.wire.Body.Ok
         let topics: Vec<str> = ["LiveTopic"]
         send_frame(fd, 3, .DeclareSubscription { name: "live-sub", topics, mode: .Shared, retry: arteria.wire.Retry {} })?
@@ -104,7 +104,7 @@ test "live: a cluster delivers on one node what another node took" {
         let p = std.sys.Net.connect(std.sys.SocketAddr.parse(nodes[0])?, .None)?
         defer std.sys.Net.close_quiet(move p)
         hello_live(p, token, mut pbuf)?
-        send_frame(p, 2, .DeclareTopic { name: "LiveCluster", partitions: 6, max_bytes: 0, max_age_ms: 0 })?
+        send_frame(p, 2, .DeclareTopic { name: "LiveCluster", partitions: 6, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 })?
         assert read_frame(p, mut pbuf)?.body == arteria.wire.Body.Ok
         let topics: Vec<str> = ["LiveCluster"]
         send_frame(p, 3, .DeclareSubscription { name: "live-cluster", topics, mode: .Shared, retry: arteria.wire.Retry {} })?

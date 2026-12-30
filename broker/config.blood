@@ -45,6 +45,7 @@ pub struct TopicConfig {
     pub partitions: u16 = 0,
     pub max_bytes: u64 = 0,
     pub max_age_ms: u64 = 0,
+    pub min_age_ms: u64 = 0,
 }
 
 /// A subscription declared in the config file.
@@ -177,6 +178,8 @@ pub struct Config {
     pub partitions: u16 = 1,
     pub max_bytes: u64 = 0,
     pub max_age_ms: u64 = 604_800_000,
+    /// Sealed segments are kept at least this long after their newest record, acked or not.
+    pub min_age_ms: u64 = 0,
     pub segment_bytes: u64 = 67_108_864,
     /// Bytes of each partition's newest records kept in memory for deliveries.
     pub tail_cache_bytes: u64 = 131_072,
@@ -449,6 +452,7 @@ priv fn parse_defaults(d: toml.Value, mut cfg: Config) fails { ConfigError } {
     cfg.partitions = int_in(d, "partitions", 1, 1024, cfg.partitions.to_u64())?.to_u16()
     cfg.max_bytes = int_in(d, "max_bytes", 0, std.i64.MAX.to_u64(), cfg.max_bytes)?
     cfg.max_age_ms = int_in(d, "max_age_ms", 0, std.i64.MAX.to_u64(), cfg.max_age_ms)?
+    cfg.min_age_ms = int_in(d, "min_age_ms", 0, std.i64.MAX.to_u64(), cfg.min_age_ms)?
     cfg.segment_bytes = int_in(d, "segment_bytes", 1_048_576, 1_073_741_824, cfg.segment_bytes)?
     cfg.tail_cache_bytes = int_in(d, "tail_cache_bytes", 0, 67_108_864, cfg.tail_cache_bytes)?
 }
@@ -460,6 +464,7 @@ priv fn parse_topic(t: toml.Value) -> TopicConfig fails { ConfigError } {
         partitions: int_in(t, "partitions", 0, 1024, 0)?.to_u16(),
         max_bytes: int_in(t, "max_bytes", 0, std.i64.MAX.to_u64(), 0)?,
         max_age_ms: int_in(t, "max_age_ms", 0, std.i64.MAX.to_u64(), 0)?,
+        min_age_ms: int_in(t, "min_age_ms", 0, std.i64.MAX.to_u64(), 0)?,
     }
 }
 

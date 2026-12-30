@@ -66,7 +66,7 @@ pub fn Broker.has_subscription(b: Broker, name: str) -> bool {
 pub fn Broker.declares(b: Broker) -> Vec<arteria.wire.Body> {
     let out: Vec<arteria.wire.Body> = []
     for t in b.topology.topics {
-        out.push(.DeclareTopic { name: t.name.clone(), partitions: t.partitions, max_bytes: t.max_bytes, max_age_ms: t.max_age_ms })
+        out.push(.DeclareTopic { name: t.name.clone(), partitions: t.partitions, max_bytes: t.max_bytes, max_age_ms: t.max_age_ms, min_age_ms: t.min_age_ms })
     }
     for s in b.topology.subscriptions {
         let backoff: arteria.wire.Backoff = if s.backoff == "fixed" { .Fixed } else { .Exponential }

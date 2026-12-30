@@ -56,7 +56,7 @@ priv struct FsyncRun {
 priv fn fsync_run(k: u64) -> FsyncRun needs { std.sim.TapeCtrl, std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { OpenError, AdminError } {
     let b = open_broker()?
     setup(mut b)
-    req(mut b, 1, 0, 4, .DeclareTopic { name: "U", partitions: 1, max_bytes: 0, max_age_ms: 0 }, 0)
+    req(mut b, 1, 0, 4, .DeclareTopic { name: "U", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
     let both: Vec<str> = ["T", "U"]
     req(mut b, 1, 0, 5, .DeclareSubscription { name: "works-all", topics: both, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
     req(mut b, 2, 0, 6, .Subscribe { subscription: "works-all", credit: 100 }, 0)
@@ -119,13 +119,13 @@ priv fn declare_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.
     let b = open_broker()?
     setup(mut b)
     fail_op(k)
-    req(mut b, 1, 0, 4, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
+    req(mut b, 1, 0, 4, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
     let first = to(settle_now(mut b, 0), 1)
     no_faults()
     let refused = !is_ok(first[0], 4)
     // A refused declare left nothing behind that a retry would take for done.
     if refused { assert b.partitions_of("V").is_none() }
-    req(mut b, 1, 0, 5, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0 }, 0)
+    req(mut b, 1, 0, 5, .DeclareTopic { name: "V", partitions: 2, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
     assert is_ok(to(settle_now(mut b, 0), 1)[0], 5)
     b.close()
     let again = open_broker()?
@@ -318,13 +318,24 @@ test "a redrive that fails partway can run again without copying a dead letter t
     assert failed > 0
 }
 
+test "a topology.json from before min_age_ms loads with min_age_ms 0" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        std.sys.Fs.make_dir_all("/data")?
+        std.sys.write_text("/data/topology.json", "{\"version\":1,\"topics\":[{\"name\":\"T\",\"partitions\":1,\"max_bytes\":0,\"max_age_ms\":0}],\"subscriptions\":[]}")?
+        let b = open_broker()?
+        let infos = b.topic_infos()
+        assert infos.len() == 1 && infos[0].name == "T" && infos[0].min_age_ms == 0
+        b.close()
+    }
+}
+
 test "a topology.json with an unknown mode or backoff is refused" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         std.sys.Fs.make_dir_all("/data")?
         let bad: Vec<(str, str)> = [("sharded", "fixed"), ("shared", "linear")]
         for pair in bad {
             let spec = SubSpec { name: "works-x", topics: ["T"], mode: pair.0.clone(), max_attempts: 3, backoff: pair.1.clone(), min_ms: 10, max_ms: 10, lease_ms: 1000 }
-            let t = Topology { topics: [TopicSpec { name: "T", partitions: 1, max_bytes: 0, max_age_ms: 0 }], subscriptions: [spec] }
+            let t = Topology { topics: [TopicSpec { name: "T", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }], subscriptions: [spec] }
             std.sys.write_text("/data/topology.json", std.json.encode(t))?
             let opened: Result<Broker, OpenError> = try open_broker()
             let refused = match move opened {

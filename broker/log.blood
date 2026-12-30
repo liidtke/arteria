@@ -9,6 +9,7 @@ pub const EVENT_CLIENT_CLOSED: str = "arteria.client.closed"
 pub const EVENT_CLIENT_REFUSED: str = "arteria.client.refused"
 pub const EVENT_TOPIC_DECLARED: str = "arteria.topic.declared"
 pub const EVENT_SUBSCRIPTION_DECLARED: str = "arteria.subscription.declared"
+pub const EVENT_SUBSCRIPTION_REPLAYED: str = "arteria.subscription.replayed"
 pub const EVENT_MESSAGE_DEAD_LETTERED: str = "arteria.message.dead_lettered"
 pub const EVENT_MESSAGE_EXPIRED: str = "arteria.message.expired"
 pub const EVENT_DEAD_LETTERS_REDRIVEN: str = "arteria.dead_letters.redriven"
@@ -36,12 +37,13 @@ pub const EVENT_CLUSTER_PEER_TIMEOUT: str = "arteria.cluster.peer_timeout"
 pub const EVENT_CLUSTER_TOPOLOGY_MERGE_REFUSED: str = "arteria.cluster.topology_merge_refused"
 
 /// The complete event catalog; tests check it has no duplicates.
-pub const LOG_EVENTS: [str; 30] = [
+pub const LOG_EVENTS: [str; 31] = [
     EVENT_CLIENT_CONNECTED,
     EVENT_CLIENT_CLOSED,
     EVENT_CLIENT_REFUSED,
     EVENT_TOPIC_DECLARED,
     EVENT_SUBSCRIPTION_DECLARED,
+    EVENT_SUBSCRIPTION_REPLAYED,
     EVENT_MESSAGE_DEAD_LETTERED,
     EVENT_MESSAGE_EXPIRED,
     EVENT_DEAD_LETTERS_REDRIVEN,

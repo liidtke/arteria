@@ -99,6 +99,55 @@ test "dead letters can be peeked, redriven to their subscription only, and purge
     }
 }
 
+test "an idle subscription can be replayed by timestamp or from the earliest record" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        req(mut b, 1, 0, 1, .DeclareTopic { name: "R", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
+        let topics: Vec<str> = ["R"]
+        req(mut b, 1, 0, 2, .DeclareSubscription { name: "works-r", topics, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        req(mut b, 1, 0, 3, .Publish([msg("R", 1)]), 1000)
+        let _ = settle_now(mut b, 1000)
+        req(mut b, 1, 0, 4, .Publish([msg("R", 2)]), 2000)
+        let _ = settle_now(mut b, 2000)
+        req(mut b, 1, 0, 5, .Publish([msg("R", 3)]), 3000)
+        let _ = settle_now(mut b, 3000)
+        req(mut b, 2, 0, 6, .Subscribe { subscription: "works-r", credit: 10 }, 3000)
+        let ds = deliveries(to(settle_now(mut b, 3000), 2))
+        assert ds.len() == 3
+        let tags: Vec<u64> = [d.tag for d in ds]
+        req(mut b, 2, 0, 7, .Ack(tags), 3000)
+        let _ = settle_now(mut b, 3000)
+        assert b.lag("works-r") == 0
+        let _ = b.take_events()
+        // Replay from timestamp 2000 starts at offset 1 (records 2 and 3).
+        let r = post(mut b, "/api/subscriptions/works-r/replay?from_ms=2000", "ops")
+        assert r.status == 200 && r.body.contains("\"offset\":1")
+        let events = b.take_events()
+        assert events.filter { e => e.event == EVENT_SUBSCRIPTION_REPLAYED }.len() == 1
+        assert b.lag("works-r") == 2
+        // The reset is checkpointed: survives a restart.
+        b.close()
+        let again = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        assert again.lag("works-r") == 2
+        req(mut again, 3, 0, 8, .Subscribe { subscription: "works-r", credit: 10 }, 4000)
+        let replayed = deliveries(to(settle_now(mut again, 4000), 3))
+        assert replayed.len() == 2 && replayed[0].id.lo == 2 && replayed[1].id.lo == 3
+        // An in-flight delivery blocks replay.
+        let blocked = post(mut again, "/api/subscriptions/works-r/replay?earliest=true", "ops")
+        assert blocked.status == 409
+        let tags: Vec<u64> = [d.tag for d in replayed]
+        req(mut again, 3, 0, 9, .Ack(tags), 4000)
+        let _ = settle_now(mut again, 4000)
+        let all = post(mut again, "/api/subscriptions/works-r/replay?earliest=true", "ops")
+        assert all.status == 200 && all.body.contains("\"offset\":0")
+        assert again.lag("works-r") == 3
+        assert post(mut again, "/api/subscriptions/works-r/replay", "ops").status == 400
+        assert post(mut again, "/api/subscriptions/works-r/replay?from_ms=1&earliest=true", "ops").status == 400
+        assert post(mut again, "/api/subscriptions/nope/replay?earliest=true", "ops").status == 404
+        again.close()
+    }
+}
+
 test "a snapshot copies the data directory into backup_dir" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
         let b = Broker.open(admin_cfg(), std.crypto.SipKey.from_bytes([0; 16]), 0)?
@@ -174,7 +223,7 @@ test "events are unique, severities map to OTel numbers, and entries stay bounde
     for name in LOG_EVENTS {
         assert seen.insert(name.clone())
     }
-    assert LOG_EVENTS.len() == 30
+    assert LOG_EVENTS.len() == 31
     assert severity_number(LogLevel.Debug) == 5 && severity_number(LogLevel.Info) == 9 && severity_number(LogLevel.Warn) == 13 && severity_number(LogLevel.Error) == 17
     let many: Vec<(str, str)> = []
     for i in 0..40 {

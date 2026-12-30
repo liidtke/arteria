@@ -37,6 +37,7 @@ type Code =
   | UnknownTag = 11us
   | ShuttingDown = 12us
   | Internal = 13us
+  | Busy = 14us
 
 /// A failure to encode or decode, or a refusal from the broker.
 exception WireError of code: Code * text: string
@@ -125,7 +126,7 @@ type Body =
   | Ping
   | Pong
   | Close of code: uint16 * text: string
-  | DeclareTopic of name: string * partitions: uint16 * maxBytes: uint64 * maxAgeMs: uint64
+  | DeclareTopic of name: string * partitions: uint16 * maxBytes: uint64 * maxAgeMs: uint64 * minAgeMs: uint64
   | DeclareSubscription of name: string * topics: string list * mode: Mode * retry: Retry
   | Publish of Message list
   | Confirm of Outcome list
@@ -250,11 +251,12 @@ let private writeBody (w: Writer) body =
   | Close(code, text) ->
     w.U16 code
     w.Str text
-  | DeclareTopic(name, partitions, maxBytes, maxAgeMs) ->
+  | DeclareTopic(name, partitions, maxBytes, maxAgeMs, minAgeMs) ->
     w.Str name
     w.U16 partitions
     w.U64 maxBytes
     w.U64 maxAgeMs
+    w.U64 minAgeMs
   | DeclareSubscription(name, topics, mode, retry) ->
     w.Str name
     w.Count(List.length topics)
@@ -465,7 +467,8 @@ let private readBody (k: byte) (r: Reader) =
     let partitions = r.U16()
     let maxBytes = r.U64()
     let maxAge = r.U64()
-    DeclareTopic(name, partitions, maxBytes, maxAge)
+    let minAge = r.U64()
+    DeclareTopic(name, partitions, maxBytes, maxAge, minAge)
   | 0x11uy ->
     let name = r.Str()
     let topics = r.List(fun () -> r.Str())

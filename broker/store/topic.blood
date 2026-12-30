@@ -216,8 +216,20 @@ pub fn Topic.bytes(t: Topic) -> u64 {
 }
 
 /// `Log.release_before` on one partition.
-pub fn Topic.release_before(mut t: Topic, partition: u16, offset: u64) -> u64 needs { std.sys.Fs } fails { Error } {
-    t.logs[partition.to_u64()].release_before(offset)?
+pub fn Topic.release_before(mut t: Topic, partition: u16, offset: u64, now_ms: u64, min_age_ms: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    t.logs[partition.to_u64()].release_before(offset, now_ms, min_age_ms)?
+}
+
+/// The directory `partition` needs synced after removals, if any.
+pub fn Topic.take_dir_sync(mut t: Topic, partition: u16) -> Option<str> {
+    t.logs[partition.to_u64()].take_dir_sync()
+}
+
+/// `Log.first_at_or_after` on one partition.
+pub fn Topic.first_at_or_after(t: Topic, partition: u16, cutoff_ms: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let p = partition.to_u64()
+    if p >= t.logs.len() { return 0 }
+    t.logs[p].first_at_or_after(cutoff_ms)?
 }
 
 /// `Log.expire_before` on every partition; returns the records deleted.

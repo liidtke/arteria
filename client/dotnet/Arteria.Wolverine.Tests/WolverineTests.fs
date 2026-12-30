@@ -15,6 +15,21 @@ open Arteria.Wolverine
 
 type OrderPlaced = { id: int; run: string }
 
+type LogCreated = { logId: int; run: string }
+
+/// A handler whose first delivery blocks until `Release` is set, holding its subscription's credit.
+type LogSink() =
+  member val Received = ConcurrentQueue<LogCreated>() with get
+  member val Release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) with get
+  member val Block = true with get, set
+
+type LogCreatedHandler(sink: LogSink) =
+  member _.Handle(m: LogCreated) =
+    task {
+      sink.Received.Enqueue m
+      if sink.Block then do! sink.Release.Task
+    }
+
 /// What one host received.
 type Sink(name: string) =
   member _.Name = name
@@ -127,6 +142,102 @@ let ``live: a published event reaches exactly one of two instances of the handli
     for h in [ publisher; h1; h2 ] do
       do! h.StopAsync()
       h.Dispose()
+  }
+
+let private multiHost
+  (serviceName: string)
+  (defaultSubscriptionName: string)
+  (logSubscriptionName: string)
+  (logCredit: uint32)
+  (orderSink: Sink)
+  (logSink: LogSink)
+  =
+  task {
+    let host, port = target ()
+
+    let builder =
+      Host
+        .CreateDefaultBuilder()
+        .UseWolverine(fun opts ->
+          opts.ServiceName <- serviceName
+          opts.Discovery.DisableConventionalDiscovery() |> ignore
+          opts.Discovery.IncludeType<OrderPlacedHandler>() |> ignore
+          opts.Discovery.IncludeType<LogCreatedHandler>() |> ignore
+          opts.Services.AddSingleton(orderSink) |> ignore
+          opts.Services.AddSingleton(logSink) |> ignore
+
+          opts.UseArteria(fun a ->
+            a.SubscriptionName <- defaultSubscriptionName
+            a.Credit <- 8u
+            a.Retry <- { Arteria.Wire.Retry.Default with minMs = 50u; maxMs = 50u }
+            a.AddSubscription(
+              logSubscriptionName,
+              fun s ->
+                s.Credit <- logCredit
+                s.MessageTypes.Add(typeof<LogCreated>)
+            )
+            |> ignore
+
+            a.Client <-
+              { ClientOptions.Default with
+                  connection =
+                    { ConnectionOptions.Default with
+                        host = host
+                        port = port
+                        name = serviceName
+                        token = token () } })
+          |> ignore)
+
+    let h = builder.Build()
+    do! h.StartAsync()
+    return h
+  }
+
+[<Test>]
+let ``live: one Wolverine host consumes two subscriptions with separate settings`` () =
+  task {
+    let run = Guid.NewGuid().ToString("N")
+    let orderSink = Sink "multi-orders"
+    let logSink = LogSink()
+    let defaultSub = $"live-multi-{run}"
+    let logSub = $"live-multi-logs-{run}"
+    let! h = multiHost "multi" defaultSub logSub 1u orderSink logSink
+    let! publisher = host "works" $"live-works-{run}" false (Sink "works")
+    let bus = publisher.Services.GetRequiredService<IMessageBus>()
+
+    for i in 1..3 do
+      do! bus.PublishAsync({ logId = i; run = run })
+
+    let! first = waitFor (fun () -> logSink.Received.Count >= 1) (DateTime.UtcNow.AddSeconds(10.0))
+    Assert.That(first, Is.True, "no LogCreated delivery")
+    do! Task.Delay 300
+    Assert.That(logSink.Received.Count, Is.EqualTo 1, "credit 1 held more than one unacked delivery")
+
+    for i in 1..2 do
+      do! bus.PublishAsync({ id = i; run = run })
+
+    let! orders = waitFor (fun () -> orderSink.Received.Count >= 2) (DateTime.UtcNow.AddSeconds(10.0))
+    Assert.That(orders, Is.True, "default subscription did not receive OrderPlaced")
+
+    logSink.Release.TrySetResult() |> ignore
+    let! allLogs = waitFor (fun () -> logSink.Received.Count >= 3) (DateTime.UtcNow.AddSeconds(10.0))
+    Assert.That(allLogs, Is.True, "LogCreated messages did not drain after release")
+    do! Task.Delay 200
+
+    let logIds =
+      logSink.Received |> Seq.filter (fun m -> m.run = run) |> Seq.map _.logId |> List.ofSeq
+
+    Assert.That(logIds.Length, Is.EqualTo 3)
+    Assert.That(Set.ofList logIds |> Set.count, Is.EqualTo 3)
+
+    let orderIds =
+      orderSink.Received |> Seq.filter (fun m -> m.run = run) |> Seq.map _.id |> List.ofSeq
+
+    Assert.That(orderIds.Length, Is.EqualTo 2)
+
+    for x in [ publisher; h ] do
+      do! x.StopAsync()
+      x.Dispose()
   }
 
 [<Test>]

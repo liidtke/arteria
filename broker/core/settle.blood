@@ -154,6 +154,112 @@ pub fn run_flush(move job: FlushJob) -> FlushDone needs { std.sys.Fs, std.tasks.
     FlushDone { id: job.id, failures }
 }
 
+/// Runs `job`: component fsyncs at once, or directory syncs in turn. The flush thread calls it,
+/// and helper drivers run it in place when no thread is running.
+pub fn run_aux(move job: AuxJob) -> AuxDone needs { std.sys.Fs, std.tasks.Tasks } {
+    let failures: Vec<Option<str>> = []
+    let id: u64 = match move job {
+        .Fds { id, fds } => {
+            for r in arteria.fsio.sync_all(fds) {
+                failures.push(if r is .Some(e) { .Some(std.text.show(e)) } else { .None })
+            }
+            id
+        },
+        .Dirs { id, dirs } => {
+            for dir in move dirs {
+                let r: Result<(), std.sys.IoError> = try { arteria.fsio.sync_dir(dir)? }
+                failures.push(match move r {
+                    .Ok(_) => .None,
+                    .Err(e) => .Some(std.text.show(e)),
+                })
+            }
+            id
+        },
+    }
+    AuxDone { id, failures }
+}
+
+/// Queued auxiliary fsync jobs, for the server to hand to the flush thread.
+pub fn Broker.take_aux_jobs(mut b: Broker) -> Vec<AuxJob> {
+    std.mem.take(mut b.aux_jobs)
+}
+
+/// Whether an auxiliary fsync is queued or running.
+pub fn Broker.aux_busy(b: Broker) -> bool {
+    !b.aux_jobs.is_empty() || b.state_sync_flight.is_some() || !b.dlq_flights.is_empty() || !b.dir_flights.is_empty()
+}
+
+/// The flusher finished an auxiliary job: mark synced state, finish dead letters, or log a
+/// directory sync failure.
+pub fn Broker.aux_done(mut b: Broker, move done: AuxDone) needs { std.sys.Fs } {
+    let state_id: u64 = match b.state_sync_flight {
+        .Some(f) => f.id,
+        .None => 0,
+    }
+    if state_id != 0 && state_id == done.id {
+        let .Some(f) = std.mem.take(mut b.state_sync_flight) else { return }
+        let StateSyncFlight { entries, .. } = f
+        for k in 0..entries.len() {
+            let e = entries[k]
+            let failure: Option<str> = if k < done.failures.len() { done.failures[k].clone() } else { .Some("no answer from the flusher") }
+            let .Some(why) = failure else {
+                b.subs[e.sub_idx].state.synced_to(e.seq)
+                continue
+            }
+            b.events.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[e.sub_idx].spec.name.clone()), ("error.message", why)]))
+        }
+        return
+    }
+    let dlq_idx: Option<u64> = loop (i: u64 = 0) {
+        if i == b.dlq_flights.len() { break .None }
+        if b.dlq_flights[i].id == done.id { break .Some(i) }
+        continue(i + 1)
+    }
+    if dlq_idx is .Some(i) {
+        let .Some(flight) = b.dlq_flights.try_remove(i) else { return }
+        let DlqFlight { sub_idx, dlq_topic, parts, letters, .. } = flight
+        let failed = ""
+        for k in 0..parts.len() {
+            let failure: Option<str> = if k < done.failures.len() { done.failures[k].clone() } else { .Some("no answer from the flusher") }
+            if failure is .Some(why) && failed.is_empty() { failed = why.clone() }
+        }
+        if !failed.is_empty() {
+            dlq_write_failed(mut b, sub_idx, dlq_topic, failed)
+            restore_dead_letters(mut b, sub_idx, move letters)
+            b.subs[sub_idx].dlq_syncing = false
+            if b.subs[sub_idx].sub.has_dead() { mark_sub_dirty(mut b, sub_idx) }
+            return
+        }
+        for k in 0..parts.len() {
+            let part = parts[k]
+            b.topics[dlq_topic].flushed_to(part.partition, part.point)
+        }
+        b.subs[sub_idx].dlq_syncing = false
+        dead_letters_done(mut b, sub_idx, move letters)
+        return
+    }
+    let dir_idx: Option<u64> = loop (i: u64 = 0) {
+        if i == b.dir_flights.len() { break .None }
+        if b.dir_flights[i].id == done.id { break .Some(i) }
+        continue(i + 1)
+    }
+    if dir_idx is .Some(i) {
+        let .Some(flight) = b.dir_flights.try_remove(i) else { return }
+        let DirSyncFlight { items, .. } = flight
+        for k in 0..items.len() {
+            let failure: Option<str> = if k < done.failures.len() { done.failures[k].clone() } else { .Some("no answer from the flusher") }
+            let .Some(why) = failure else { continue }
+            let item = items[k]
+            let name = b.topic_specs[item.topic].name.clone()
+            if item.kind == DIR_SYNC_RETENTION {
+                b.events.push(LogEvent.error(EVENT_STORAGE_RETENTION_FAILED, "retention failed", [("arteria.topic.name", name), ("error.message", why)]))
+            } else {
+                b.events.push(LogEvent.error(EVENT_STORAGE_EXPIRY_FAILED, "expiry failed", [("arteria.topic.name", name), ("error.message", why)]))
+            }
+        }
+    }
+}
+
 /// Runs `job` here and now, for `settle_now` and `sync_due_now`.
 priv fn flush_inline(mut b: Broker, move job: Option<FlushJob>) needs { std.sys.Fs, std.tasks.Tasks } {
     let .Some(j) = job else { return }
@@ -352,13 +458,52 @@ priv fn dead_headers(d: arteria.subs.Dead, r: arteria.store.Record, now_ms: u64)
     hs
 }
 
-/// Copies dead letters into each subscription's `$dlq` topic, syncs it, then marks them done.
+priv fn next_aux_id(mut b: Broker) -> u64 {
+    let id = b.next_aux
+    b.next_aux += 1
+    id
+}
+
+/// Cuts what this dead-letter round appended and records the failure.
+priv fn dlq_write_failed(mut b: Broker, si: u64, dlq: u64, why: str) needs { std.sys.Fs } {
+    let undone: Result<(), arteria.store.Error> = try b.topics[dlq].rollback()
+    let rolled = if undone is .Err(undo_err) { std.text.show(undo_err) } else { "" }
+    b.events.push(LogEvent.error(EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED, "dead letter write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", why.clone()), ("arteria.rollback_error", rolled)]))
+}
+
+priv fn restore_dead_letters(mut b: Broker, si: u64, move letters: Vec<(arteria.subs.Dead, TraceContext)>) {
+    for item in move letters {
+        let letter = item.0
+        b.subs[si].sub.restore_dead(move letter)
+    }
+}
+
+/// Marks synced dead letters done and logs them with their trace context.
+priv fn dead_letters_done(mut b: Broker, si: u64, move letters: Vec<(arteria.subs.Dead, TraceContext)>) {
+    for item in move letters {
+        let letter = item.0
+        let trace = item.1
+        b.subs[si].sub.dead_written(letter.stream, letter.offset)
+        b.subs[si].dead += 1
+        let fields: Vec<(str, str)> = [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("arteria.topic.name", letter.topic.clone()), ("arteria.partition.index", "${letter.partition}"), ("arteria.offset", "${letter.offset}"), ("arteria.attempts", "${letter.attempts}"), ("arteria.reason", letter.reason.clone())]
+        let event = LogEvent.warn(EVENT_MESSAGE_DEAD_LETTERED, "dead-lettered", fields)
+        b.events.push(LogEvent { trace_id: trace.trace_id, span_id: trace.span_id, trace_flags: trace.trace_flags, ..event })
+    }
+    mark_sub_dirty(mut b, si)
+}
+
+/// Copies dead letters into each subscription's `$dlq` topic, syncs it on the flusher, then
+/// marks them done when the flusher answers.
 priv fn bury(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } {
     for ai in 0..active.len() {
         let si = active[ai]
+        if b.subs[si].dlq_syncing { continue }
         let dead = b.subs[si].sub.take_dead()
         if dead.is_empty() { continue }
         let .Some(dlq) = b.topic_index.lookup(dlq_name(b.subs[si].spec.name)) else {
+            for letter in move dead {
+                b.subs[si].sub.restore_dead(move letter)
+            }
             mark_sub_dirty(mut b, si)
             continue
         }
@@ -387,33 +532,40 @@ priv fn bury(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } {
             // A full dead letter topic keeps the message in its subscription; it is retried next time.
             if put.is_ok() { written.push((letter, trace)) } else { b.subs[si].sub.restore_dead(letter) }
         }
-        let synced: Result<(), arteria.store.Error> = try b.topics[dlq].sync()
-        if synced is .Err(err) {
-            // Cut what this round appended, so the retry next time does not copy it twice.
-            let undone: Result<(), arteria.store.Error> = try b.topics[dlq].rollback()
-            let rolled = if undone is .Err(undo_err) { std.text.show(undo_err) } else { "" }
-            b.events.push(LogEvent.error(EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED, "dead letter write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err)), ("arteria.rollback_error", rolled)]))
-        }
-        for item in move written {
-            let letter = item.0
-            let trace = item.1
-            if synced.is_ok() {
-                b.subs[si].sub.dead_written(letter.stream, letter.offset)
-                b.subs[si].dead += 1
-                let fields: Vec<(str, str)> = [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("arteria.topic.name", letter.topic.clone()), ("arteria.partition.index", "${letter.partition}"), ("arteria.offset", "${letter.offset}"), ("arteria.attempts", "${letter.attempts}"), ("arteria.reason", letter.reason.clone())]
-                let event = LogEvent.warn(EVENT_MESSAGE_DEAD_LETTERED, "dead-lettered", fields)
-                b.events.push(LogEvent { trace_id: trace.trace_id, span_id: trace.span_id, trace_flags: trace.trace_flags, ..event })
-            } else {
-                b.subs[si].sub.restore_dead(letter)
+        let pending: Vec<(u16, arteria.store.Error)> = b.topics[dlq].write_pending()
+        if !pending.is_empty() {
+            let why = ""
+            for (_, e) in pending {
+                if why.is_empty() { why = std.text.show(e) }
             }
+            dlq_write_failed(mut b, si, dlq, why)
+            restore_dead_letters(mut b, si, move written)
+            if b.subs[si].sub.has_dead() { mark_sub_dirty(mut b, si) }
+            continue
         }
+        let parts = b.topics[dlq].flush_points()
+        if parts.is_empty() {
+            dead_letters_done(mut b, si, move written)
+            if b.subs[si].sub.has_dead() { mark_sub_dirty(mut b, si) }
+            continue
+        }
+        let fds: Vec<i32> = []
+        let flight_parts: Vec<DlqPart> = []
+        for (p, point) in move parts {
+            fds.push(point.fd)
+            flight_parts.push(DlqPart { partition: p, point })
+        }
+        let id = next_aux_id(mut b)
+        b.subs[si].dlq_syncing = true
+        b.dlq_flights.push(DlqFlight { id, sub_idx: si, dlq_topic: dlq, parts: flight_parts, letters: written })
+        b.aux_jobs.push(AuxJob.Fds { id, fds })
         if b.subs[si].sub.has_dead() { mark_sub_dirty(mut b, si) }
     }
 }
 
 /// Journals each subscription's changes; syncs the journals at most every 200 ms, since a lost
 /// ack only means a redelivery, all at once like `commit`.
-priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } {
     let due = now_ms - std.num.min(now_ms, b.last_state_sync_ms) >= JOURNAL_SYNC_MS
     let problems: Vec<LogEvent> = []
     for ai in 0..active.len() {
@@ -433,28 +585,30 @@ priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs, s
         let _ = std.mem.replace(mut b.subs[si].state, st)
     }
     if due && b.cfg.sync != .Off {
-        let fds: Vec<i32> = []
-        let owners: Vec<u64> = []
-        for k in 0..b.state_pending.len() {
-            let si = b.state_pending[k]
-            if b.subs[si].state.unsynced() is .Some(fd) {
-                fds.push(fd)
-                owners.push(si)
+        b.last_state_sync_ms = now_ms
+        if b.state_sync_flight.is_none() {
+            let fds: Vec<i32> = []
+            let entries: Vec<StateFlight> = []
+            for k in 0..b.state_pending.len() {
+                let si = b.state_pending[k]
+                if b.subs[si].state.sync_point() is .Some((fd, seq)) {
+                    fds.push(fd)
+                    entries.push(StateFlight { sub_idx: si, seq })
+                }
             }
-        }
-        let results = arteria.fsio.sync_all(fds)
-        for k in 0..results.len() {
-            let si = owners[k]
-            match results[k] {
-                .None => b.subs[si].state.mark_synced(),
-                .Some(err) => problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err))])),
+            if !entries.is_empty() {
+                let id = next_aux_id(mut b)
+                b.state_sync_flight = .Some(StateSyncFlight { id, entries })
+                b.aux_jobs.push(AuxJob.Fds { id, fds })
             }
         }
     }
     let check: Vec<u64> = []
-    for k in 0..b.state_pending.len() {
-        let si = b.state_pending[k]
-        if b.subs[si].state.should_checkpoint() { check.push(si) }
+    if b.state_sync_flight.is_none() {
+        for k in 0..b.state_pending.len() {
+            let si = b.state_pending[k]
+            if b.subs[si].state.should_checkpoint() { check.push(si) }
+        }
     }
     for si in check {
         let snap = b.subs[si].sub.snapshot()
@@ -475,7 +629,6 @@ priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs, s
     for p in move problems {
         b.events.push(p)
     }
-    if due { b.last_state_sync_ms = now_ms }
 }
 
 /// The dead letter floor when `topic` is a subscription's `$dlq` topic.
@@ -491,8 +644,10 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
     // Deleting a segment closes its descriptor, which a running flush may be using.
     if b.flushing.is_some() { return }
     b.last_retention_ms = now_ms
+    let dir_items: Vec<DirSyncItem> = []
     for ti in 0..b.topics.len() {
         let name = b.topic_specs[ti].name.clone()
+        let min_age = b.topic_specs[ti].min_age_ms
         for p in 0..b.topics[ti].partitions() {
             let floor: Option<u64> = loop (si: u64 = 0, acc: Option<u64> = .None) {
                 if si == b.subs.len() { break acc }
@@ -507,7 +662,12 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
             // A dead letter topic is kept down to its floor: what was redriven or purged.
             let kept: Option<u64> = if floor.is_some() { floor } else { dlq_floor_of(b, name) }
             if kept is .Some(f) {
-                try { let _ = b.topics[ti].release_before(p, f)? } catch { err => b.events.push(LogEvent.error(EVENT_STORAGE_RETENTION_FAILED, "retention failed", [("arteria.topic.name", name.clone()), ("error.message", std.text.show(err))])) }
+                try {
+                    let _ = b.topics[ti].release_before(p, f, now_ms, min_age)?
+                    if b.topics[ti].take_dir_sync(p) is .Some(dir) {
+                        dir_items.push(DirSyncItem { dir, topic: ti, kind: DIR_SYNC_RETENTION })
+                    }
+                } catch { err => b.events.push(LogEvent.error(EVENT_STORAGE_RETENTION_FAILED, "retention failed", [("arteria.topic.name", name.clone()), ("error.message", std.text.show(err))])) }
             }
         }
         let age = b.topic_specs[ti].max_age_ms
@@ -518,8 +678,24 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
                     b.expired[ti] += n
                     b.events.push(LogEvent.warn(EVENT_MESSAGE_EXPIRED, "expired by max_age", [("arteria.topic.name", name.clone()), ("arteria.records", "$n")]))
                 }
+                for p in 0..b.topics[ti].partitions() {
+                    if b.topics[ti].take_dir_sync(p) is .Some(dir) {
+                        dir_items.push(DirSyncItem { dir, topic: ti, kind: DIR_SYNC_EXPIRY })
+                    }
+                }
             } catch { err => b.events.push(LogEvent.error(EVENT_STORAGE_EXPIRY_FAILED, "expiry failed", [("arteria.topic.name", name.clone()), ("error.message", std.text.show(err))])) }
         }
+    }
+    if !dir_items.is_empty() {
+        let id = next_aux_id(mut b)
+        let dirs: Vec<str> = []
+        let items: Vec<DirSyncItem> = []
+        for item in move dir_items {
+            dirs.push(item.dir.clone())
+            items.push(item)
+        }
+        b.dir_flights.push(DirSyncFlight { id, items })
+        b.aux_jobs.push(AuxJob.Dirs { id, dirs })
     }
     for e in mut b.subs {
         for i in 0..e.sub.stream_count() {
@@ -529,19 +705,33 @@ priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
     }
 }
 
-/// Test hook: `settle_async` with its flush run in place before the confirms, so a test gets
-/// in one call what the server gets over a settle, the flush thread and the next settle.
+/// Runs every queued auxiliary job here and now, for the test hooks and socket-free drivers.
+priv fn drain_aux_now(mut b: Broker) needs { std.sys.Fs, std.tasks.Tasks } {
+    loop {
+        let jobs = b.take_aux_jobs()
+        if jobs.is_empty() { break }
+        for job in move jobs {
+            b.aux_done(run_aux(job))
+        }
+    }
+}
+
+/// Test hook: `settle_async` with its flush and auxiliary jobs run in place before the confirms,
+/// so a test gets in one call what the server gets over a settle, the flush thread and the next
+/// settle.
 priv fn settle_now(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, std.tasks.Tasks } {
     let job = start_flush(mut b, now_ms, false)
     flush_inline(mut b, job)
-    settle_rest(mut b, now_ms)
+    let out = settle_rest(mut b, now_ms)
+    drain_aux_now(mut b)
+    out
 }
 
 /// `settle` without waiting for the fsync: returns the frames to send and the flush to run, if
 /// one started. The flusher runs it while the loop goes on reading and storing publishes, which
 /// wait for the next flush; `flushed` hands back its answer, and the confirms it brings go out
 /// with the next settle. Under `sync = "interval"` it starts the interval flush instead.
-pub fn Broker.settle_async(mut b: Broker, now_ms: u64) -> (Vec<Out>, Option<FlushJob>) needs { std.sys.Fs, std.tasks.Tasks } {
+pub fn Broker.settle_async(mut b: Broker, now_ms: u64) -> (Vec<Out>, Option<FlushJob>) needs { std.sys.Fs } {
     let job = start_flush(mut b, now_ms, true)
     (settle_rest(mut b, now_ms), job)
 }
@@ -562,7 +752,7 @@ pub fn Broker.observe_settle(mut b: Broker, us: u64) {
     b.settle_micros.observe(us)
 }
 
-priv fn settle_rest(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, std.tasks.Tasks } {
+priv fn settle_rest(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs } {
     let active = due_subs(mut b, now_ms)
     // Under group commit subscriptions only see records an fsync made durable.
     let durable = b.cfg.sync == .Group

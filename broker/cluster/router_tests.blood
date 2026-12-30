@@ -67,15 +67,32 @@ priv struct Sim {
     sync: arteria.SyncPolicy,
 }
 
-/// A settle as the server runs it: `settle_async`, the flush thread's work, and the settle that
-/// sends the confirms it brings.
+/// Runs queued auxiliary fsyncs in place; returns whether there were any.
+priv fn run_aux_inline(mut b: arteria.Broker) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let jobs = b.take_aux_jobs()
+    let any = !jobs.is_empty()
+    for j in move jobs {
+        b.aux_done(arteria.run_aux(j))
+    }
+    any
+}
+
+/// A settle as the server runs it: `settle_async`, the flush thread's work, auxiliary jobs, and
+/// the settle that sends the confirms they bring.
 priv fn settle_broker(mut b: arteria.Broker, now: u64) -> Vec<arteria.Out> needs { std.sys.Fs, std.tasks.Tasks } {
-    let (outs, job) = b.settle_async(now)
-    let .Some(j) = job else { return outs }
-    b.flushed(arteria.run_flush(j))
-    let (more, _) = b.settle_async(now)
-    for o in move more {
-        outs.push(o)
+    let outs: Vec<arteria.Out> = []
+    for _ in 0..4 {
+        let (more, job) = b.settle_async(now)
+        for o in move more {
+            outs.push(o)
+        }
+        let did = false
+        if job is .Some(j) {
+            b.flushed(arteria.run_flush(j))
+            did = true
+        }
+        if run_aux_inline(mut b) { did = true }
+        if !did { break }
     }
     outs
 }
@@ -215,7 +232,7 @@ priv fn msg(topic: str, key: str, n: u64) -> arteria.wire.Message {
 
 /// Declares topic `T` with `partitions` and subscription `works-s` on it from node 0.
 priv fn declare(mut s: Sim, partitions: u16) needs { std.sys.Fs, std.tasks.Tasks } {
-    request(mut s, 0, 1, 1, .DeclareTopic { name: "T", partitions, max_bytes: 0, max_age_ms: 0 })
+    request(mut s, 0, 1, 1, .DeclareTopic { name: "T", partitions, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 })
     let topics: Vec<str> = ["T"]
     request(mut s, 0, 1, 2, .DeclareSubscription { name: "works-s", topics, mode: .Shared, retry: arteria.wire.Retry { max_attempts: 1000, min_ms: 10, max_ms: 10, lease_ms: 5_000 } })
     let _ = take(mut s, 0, 1)
@@ -503,13 +520,13 @@ test "declares reach every node, and nodes that missed them merge on reconnect" 
         let s = sim(3)?
         close_link(mut s, 0, 2)
         close_link(mut s, 1, 2)
-        request(mut s, 0, 1, 1, .DeclareTopic { name: "X", partitions: 2, max_bytes: 0, max_age_ms: 0 })
+        request(mut s, 0, 1, 1, .DeclareTopic { name: "X", partitions: 2, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 })
         assert take(mut s, 0, 1)[0].body == arteria.wire.Body.Ok
         assert s.brokers[1].partitions_of("X") == .Some(2) && s.brokers[2].partitions_of("X").is_none()
         // Node c, cut off, takes another definition of X.
-        request(mut s, 2, 1, 1, .DeclareTopic { name: "X", partitions: 3, max_bytes: 0, max_age_ms: 0 })
+        request(mut s, 2, 1, 1, .DeclareTopic { name: "X", partitions: 3, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 })
         assert take(mut s, 2, 1)[0].body == arteria.wire.Body.Ok
-        request(mut s, 2, 1, 2, .DeclareTopic { name: "Y", partitions: 1, max_bytes: 0, max_age_ms: 0 })
+        request(mut s, 2, 1, 2, .DeclareTopic { name: "Y", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 })
         open_link(mut s, 0, 2)
         open_link(mut s, 1, 2)
         pump(mut s)
@@ -518,7 +535,7 @@ test "declares reach every node, and nodes that missed them merge on reconnect" 
         }
         assert s.routers[0].info(s.now).conflicts + s.routers[2].info(s.now).conflicts > 0
         // A declare that conflicts somewhere is refused to the client.
-        request(mut s, 0, 1, 3, .DeclareTopic { name: "X", partitions: 2, max_bytes: 0, max_age_ms: 0 })
+        request(mut s, 0, 1, 3, .DeclareTopic { name: "X", partitions: 2, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 })
         let f = take(mut s, 0, 1)
         assert f[0].body is .Error { code: .Conflict, .. }
     }

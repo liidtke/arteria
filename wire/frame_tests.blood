@@ -27,7 +27,7 @@ priv fn samples() -> Vec<Sample> {
         Sample { name: "ping", frame: Frame { corr: 4, body: .Ping } },
         Sample { name: "pong", frame: Frame { corr: 4, body: .Pong } },
         Sample { name: "close", frame: Frame { corr: 0, body: .Close { code: 0, text: "bye" } } },
-        Sample { name: "declare_topic", frame: Frame { corr: 5, body: .DeclareTopic { name: "PaymentConfirmed", partitions: 4, max_bytes: 0, max_age_ms: 604_800_000 } } },
+        Sample { name: "declare_topic", frame: Frame { corr: 5, body: .DeclareTopic { name: "PaymentConfirmed", partitions: 4, max_bytes: 0, max_age_ms: 604_800_000, min_age_ms: 86_400_000 } } },
         Sample { name: "declare_subscription", frame: Frame { corr: 6, body: .DeclareSubscription { name: "works-app", topics: ["PaymentConfirmed", "UserCreated"], mode: .Ordered, retry: Retry { max_attempts: 5, min_ms: 1000, max_ms: 300_000 } } } },
         Sample { name: "publish", frame: Frame { corr: 7, body: .Publish([
             Message { topic: "PaymentConfirmed", key: "org-2", id: id1(), headers: [Header { key: "type", value: "PaymentConfirmed" }], body: std.bytes.of_str("{\"id\":1}") },
@@ -65,10 +65,12 @@ test "kinds are distinct" {
 
 test "codes map to their wire values" {
     assert Code.Protocol.to_u16() == 1
+    assert Code.ShuttingDown.to_u16() == 12
+    assert Code.Busy.to_u16() == 14
     assert Code.Internal.to_u16() == 13
     assert Code.from_u16(8) == .Some(Code.Full)
     assert Code.from_u16(0) == .None
-    assert Code.from_u16(14) == .None
+    assert Code.from_u16(15) == .None
 }
 
 test "a ping is nine bytes" {

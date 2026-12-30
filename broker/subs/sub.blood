@@ -138,6 +138,8 @@ pub enum Change {
     Done { stream: u64, offset: u64 }
     /// A delivery failed: `attempts` failures so far, retry due at `due_ms`, or dead-lettered.
     Failed { stream: u64, offset: u64, attempts: u16, due_ms: u64, dead: bool }
+    /// The stream was rewound for replay: everything from `floor` on starts over.
+    Reset { stream: u64, floor: u64 }
 }
 
 @derive(Copy, Eq, Show)
@@ -274,6 +276,35 @@ pub fn Sub.next_deadline_ms(sub: Sub) -> u64 {
 /// Whether dead letters are waiting for the broker to copy them.
 pub fn Sub.has_dead(sub: Sub) -> bool {
     !sub.dead.is_empty()
+}
+
+/// Whether the subscription can be rewound now: no delivery is in flight and no dead letter is
+/// still being copied.
+pub fn Sub.replay_ready(sub: Sub) -> bool {
+    sub.leases.is_empty() && sub.dead.is_empty()
+}
+
+/// Rewinds every stream to `floors[stream]`, discarding done, failed, ready and dying state
+/// from there on; pending journal changes of the old state are dropped because the resets
+/// supersede them. The consumer attachments and stream ends stay.
+pub fn Sub.replay(mut sub: Sub, floors: [u64]) -> bool {
+    if floors.len() != sub.streams.len() || !sub.replay_ready() { return false }
+    for i in 0..sub.streams.len() {
+        let old = sub.streams[i]
+        let s = Stream.new(old.topic, old.partition)
+        s.end = old.end
+        s.floor = std.num.min(floors[i], old.end)
+        s.cursor = s.floor
+        s.owner = old.owner
+        sub.streams[i] = s
+    }
+    sub.dead.clear()
+    sub.changes.clear()
+    sub.rr = 0
+    sub.needs_rebalance = true
+    sub.earliest_lease_ms = std.u64.MAX
+    sub.earliest_wait_ms = std.u64.MAX
+    true
 }
 
 // ---- log shape ----

@@ -88,6 +88,84 @@ priv fn fake_broker(move listener: std.os.Fd, clients: u64) needs { std.sys.Net 
     std.sys.Net.close_quiet(move listener)
 }
 
+priv fn peer_send(peer: std.os.Fd, frame: arteria.wire.Frame) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    let encoded: Option<()> = try { arteria.wire.encode(frame, mut out)?; .Some(()) } catch { arteria.wire.Error { .. } => .None }
+    if encoded.is_some() {
+        let sent: Option<()> = try { std.sys.Net.send(peer, out.view_of())?; .Some(()) } catch { std.sys.IoError { .. } => .None }
+        assert sent.is_some()
+    }
+}
+
+priv fn peer_read(peer: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<arteria.wire.Frame> needs { std.sys.Net } {
+    loop {
+        let measured: Option<Option<u64>> = try { .Some(arteria.wire.frame_len(inbox.view_of(), 1_114_112)?) } catch { arteria.wire.Error { .. } => .None }
+        match measured {
+            .Some(.Some(size)) => {
+                let decoded: Option<arteria.wire.Frame> = try { .Some(arteria.wire.decode(inbox.view_of()[..size])?) } catch { arteria.wire.Error { .. } => .None }
+                let .Some(frame) = decoded else { return .None }
+                inbox.consume(size)
+                return .Some(frame)
+            },
+            .Some(.None) => {},
+            .None => return .None,
+        }
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(peer, mut inbox, 4096)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(n) = got else { return .None }
+        if n == 0 { return .None }
+        continue
+    }
+}
+
+priv fn peer_eof(peer: std.os.Fd, mut inbox: std.bytes.Bytes) needs { std.sys.Net } {
+    loop {
+        let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(peer, mut inbox, 4096)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(n) = got else { break }
+        if n == 0 { break }
+        continue
+    }
+}
+
+priv fn welcome(version: u16, corr: u32) -> arteria.wire.Frame {
+    arteria.wire.Frame {
+        corr,
+        body: .Welcome { version, features: 0, max_frame: 1_114_112, max_inflight: 256, heartbeat_ms: 10_000 },
+    }
+}
+
+/// Refuses the first connection at HELLO with CLOSE(Busy), then serves the second normally.
+priv fn fake_busy_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        peer_send(peer, arteria.wire.Frame { corr: hello.corr, body: .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" } })
+    }
+    peer_eof(peer, mut inbox)
+    std.sys.Net.close_quiet(move peer)
+    fake_broker(listener, 1)
+}
+
+/// Accepts the first connection, lets a declare succeed, then sheds it with CLOSE(Busy); the
+/// reconnect lands on the same listener again and replays the declaration.
+priv fn fake_shed_then_ok_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let first: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move first else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) { peer_send(peer, welcome(arteria.wire.VERSION, hello.corr)) }
+    if peer_read(peer, mut inbox) is .Some(decl) { peer_send(peer, arteria.wire.Frame { corr: decl.corr, body: .Ok }) }
+    peer_send(peer, arteria.wire.Frame { corr: 0, body: .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" } })
+    peer_eof(peer, mut inbox)
+    std.sys.Net.close_quiet(move peer)
+    fake_broker(listener, 1)
+}
+
 /// A loopback listener on an ephemeral port, closing it if the port lookup fails.
 priv fn loopback_listener() -> Option<(std.os.Fd, u16)> needs { std.sys.Net } {
     let listener = try { std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})? } catch { std.sys.IoError { .. } => return .None }
@@ -98,6 +176,72 @@ priv fn loopback_listener() -> Option<(std.os.Fd, u16)> needs { std.sys.Net } {
         },
     }
     .Some((listener, port))
+}
+
+test "topic declarations carry min_age_ms" {
+    let d = Declaration.Topic { name: "T", partitions: 2, max_bytes: 100, max_age_ms: 300, min_age_ms: 400 }
+    assert body_of(d) == arteria.wire.Body.DeclareTopic { name: "T", partitions: 2, max_bytes: 100, max_age_ms: 300, min_age_ms: 400 }
+}
+
+test "a busy node is skipped at connect and its close rotates to the next address" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_busy_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr.clone(), addr], name: "offline", token: "tok" })
+            let ran: Result<(), Error> = try {
+                c.declare_topic_with("T", 1, 0, 0, 60_000)?
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "CLOSE(Busy) on a live connection rotates and replays declarations" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_shed_then_ok_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr.clone(), addr], name: "offline", token: "tok" })
+            let ran: Result<(), Error> = try {
+                c.declare_topic_with("T", 1, 0, 0, 60_000)?
+                let shed = try { c.ping()?; false } catch {
+                    Error.Closed(code, _) => code == arteria.wire.Code.Busy.to_u16(),
+                    Error.Io(_) => false,
+                    Error.Broker(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert shed
+                // The next request reconnects to the next address, replays T, and succeeds.
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
 }
 
 test "default client config and connection state" {

@@ -63,6 +63,67 @@ pub struct FlushDone {
     pub micros: u64 = 0,
 }
 
+/// An fsync or directory sync that runs on the flush thread beside the topic flushes.
+@derive(Eq, Show)
+pub enum AuxJob {
+    /// `fdatasync` every descriptor in `fds` at once.
+    Fds { id: u64, fds: Vec<i32> }
+    /// Sync every directory in `dirs`.
+    Dirs { id: u64, dirs: Vec<str> }
+}
+
+/// The flusher's answer to an `AuxJob`: per descriptor or directory, in order, `.None` or why it
+/// failed, and how long the whole job took.
+@derive(Eq, Show)
+pub struct AuxDone {
+    pub id: u64,
+    pub failures: Vec<Option<str>>,
+    pub micros: u64 = 0,
+}
+
+/// One subscription journal covered by a `StateSyncFlight`.
+@derive(Copy)
+priv struct StateFlight {
+    sub_idx: u64,
+    seq: u64,
+}
+
+priv struct StateSyncFlight {
+    id: u64,
+    entries: Vec<StateFlight>,
+}
+
+/// One partition a dead-letter sync covers.
+@derive(Copy)
+priv struct DlqPart {
+    partition: u16,
+    point: arteria.store.FlushPoint,
+}
+
+/// A dead-letter topic sync waiting on the flusher, with the letters it answers.
+priv struct DlqFlight {
+    id: u64,
+    sub_idx: u64,
+    dlq_topic: u64,
+    parts: Vec<DlqPart>,
+    letters: Vec<(arteria.subs.Dead, TraceContext)>,
+}
+
+/// The kind of removal a deferred directory sync makes durable.
+priv const DIR_SYNC_RETENTION: u8 = 0
+priv const DIR_SYNC_EXPIRY: u8 = 1
+
+priv struct DirSyncItem {
+    dir: str,
+    topic: u64,
+    kind: u8,
+}
+
+priv struct DirSyncFlight {
+    id: u64,
+    items: Vec<DirSyncItem>,
+}
+
 /// Records a failed flush could not keep: offsets `from..to` of one partition.
 @derive(Copy)
 priv struct Lost {
@@ -112,6 +173,8 @@ priv struct SubEntry {
     dead: u64 = 0,
     /// Offsets of `$dlq.<name>` below this were redriven or purged (`dlq.floor`).
     dlq_floor: u64 = 0,
+    /// A dead-letter topic sync for this subscription is waiting on the flusher.
+    dlq_syncing: bool = false,
 }
 
 /// One log event: a stable `event` name, a level (`debug`, `info`, `warn`, `error`), a human
@@ -292,6 +355,12 @@ pub struct Broker {
     /// The flush the flusher runs now, if any (`settle_async`, `flushed`).
     priv flushing: Option<Flush>,
     priv next_flush: u64,
+    /// Auxiliary fsyncs queued for the flusher, and the state of those it is running.
+    priv aux_jobs: Vec<AuxJob>,
+    priv next_aux: u64,
+    priv state_sync_flight: Option<StateSyncFlight>,
+    priv dlq_flights: Vec<DlqFlight>,
+    priv dir_flights: Vec<DirSyncFlight>,
     /// How long the flusher's flushes took, and the server's settles.
     priv fsync_micros: Histogram,
     priv settle_micros: Histogram,

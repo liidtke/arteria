@@ -53,23 +53,39 @@ let deviceOf (path: string) =
   let parent = runOk "lsblk" [ "-no"; "PKNAME"; dev ]
   if parent = "" then Path.GetFileName dev else parent
 
-let runBroker (s: Settings) (device: string) (kind: Kind) (run: int) (scale: float) (suite: string) =
+/// The block device(s) under a broker's data: one for a single node, every cluster drive for
+/// a three-node cluster.
+let devicesFor (s: Settings) (kind: Kind) =
+  let roots =
+    if kind = ArteriaCluster || kind = KafkaCluster then s.clusterDrives else [ s.dataRoot ]
+
+  roots |> List.map deviceOf |> List.distinct |> String.concat ","
+
+let runBroker (s: Settings) (kind: Kind) (run: int) (scale: float) (suite: string) =
   task {
     log $"== {kind.Name}, run {run}"
+    let devices = devicesFor s kind
 
-    let! r = if kind.IsArteriaBroker then startArteria s kind else createAndStartRabbit s kind
+    let! r =
+      match kind with
+      | k when k.IsArteriaBroker -> startArteria s k
+      | Kafka -> createAndStartKafka s kind
+      | KafkaCluster -> createAndStartKafkaCluster s kind
+      | _ -> createAndStartRabbit s kind
 
     log $"{kind.Name}: accepting connections after {r.startupMs:F0} ms (pid {r.pid}, cgroup {r.cgroup})"
 
     let version, size, selfStart =
-      if kind.IsArteriaBroker then
+      match kind with
+      | k when k.IsArteriaBroker ->
         let rev = runOk "git" [ "-C"; s.benchDir; "describe"; "--always"; "--dirty" ]
         let nodes = if kind = ArteriaCluster then $", {ClusterNodes.Length} nodes" else ""
         $"{kind.Sync} sync{nodes}, checkout {rev}", FileInfo(s.binary).Length, nan
-      else
-        rabbitVersion (), rabbitImageSize (), rabbitSelfReportedStartMs ()
+      | Kafka -> kafkaVersion (), kafkaImageSize (), nan
+      | KafkaCluster -> kafkaClusterVersion (), kafkaImageSize (), nan
+      | _ -> rabbitVersion (), rabbitImageSize (), rabbitSelfReportedStartMs ()
 
-    let sampler = SamplerHandle(r.cgroup, IntervalMs, device, not kind.IsArteriaBroker)
+    let sampler = SamplerHandle(r.cgroup, IntervalMs, devices, not kind.IsArteriaBroker)
     do! sampler.Ready
     let phases = ResizeArray()
     let! p = idle kind run sampler "idle-start" IdleSeconds
@@ -88,20 +104,31 @@ let runBroker (s: Settings) (device: string) (kind: Kind) (run: int) (scale: flo
     let! p = idle kind run sampler "idle-after" IdleSeconds
     phases.Add p
     do! sampler.Stop()
-    let apparent, allocated = diskUsage r.dataPath
+    let apparent, allocated = diskUsageMany r.dataPaths
+
     log $"{kind.Name}: data {apparent / 1048576L} MiB apparent, {allocated / 1048576L} MiB allocated"
 
     let samplesPath = Path.Combine(s.results, $"samples-{kind.Name}-{run}.csv")
 
     File.WriteAllLines(samplesPath, Array.append [| header |] (sampler.Samples |> Array.map toCsv))
 
-    let! stopMs = if kind.IsArteriaBroker then stopArteria r else Task.FromResult(stopRabbit ())
+    let! stopMs =
+      match kind with
+      | k when k.IsArteriaBroker -> stopArteria r
+      | Kafka -> Task.FromResult(stopKafka ())
+      | KafkaCluster -> Task.FromResult(stopKafkaCluster ())
+      | _ -> Task.FromResult(stopRabbit ())
 
     log $"{kind.Name}: stopped in {stopMs:F0} ms; starting again on its data"
 
-    let! r2 = if kind.IsArteriaBroker then startArteria s kind else restartRabbit kind
+    let! r2 =
+      match kind with
+      | k when k.IsArteriaBroker -> startArteria s k
+      | Kafka -> restartKafka kind
+      | KafkaCluster -> restartKafkaCluster s kind
+      | _ -> restartRabbit kind
 
-    let sampler2 = SamplerHandle(r2.cgroup, IntervalMs, device, not kind.IsArteriaBroker)
+    let sampler2 = SamplerHandle(r2.cgroup, IntervalMs, devices, not kind.IsArteriaBroker)
     do! sampler2.Ready
     let! p = idle kind run sampler2 "idle-restarted" IdleSeconds
     phases.Add p
@@ -109,10 +136,23 @@ let runBroker (s: Settings) (device: string) (kind: Kind) (run: int) (scale: flo
 
     if kind.IsArteriaBroker then
       let! _ = stopArteria r2
-      Directory.Delete(r.dataPath, true)
+
+      for d in r.dataPaths do
+        removeDataDir d
     else
-      stopRabbit () |> ignore
-      removeRabbit ()
+      match kind with
+      | Kafka ->
+        stopKafka () |> ignore
+        removeKafka ()
+      | KafkaCluster ->
+        stopKafkaCluster () |> ignore
+        removeKafkaCluster ()
+
+        for d in r.dataPaths do
+          removeDataDir d
+      | _ ->
+        stopRabbit () |> ignore
+        removeRabbit ()
 
     let info =
       { broker = kind.Name
@@ -140,17 +180,36 @@ let environment (s: Settings) =
   let _, clientDiff, _ =
     run "git" [ "-C"; s.benchDir; "diff"; "--stat"; "58f202e"; "--"; "../client/dotnet/Arteria.Client" ]
 
+  let imageInfo (image: string) =
+    let code, out, _ = run "podman" [ "image"; "inspect"; "--format"; "{{.Id}} {{.Created}}"; image ]
+    if code = 0 then out else "not found"
+
+  let limits =
+    let cpus = if s.cpus > 0 then $"{s.cpus} CPUs" else "unlimited"
+    let memory = if s.memoryMb > 0 then $"{s.memoryMb} MiB" else "unlimited"
+    $"per broker/node cgroup: CPU {cpus}, memory {memory}"
+
+  let clusterDrives =
+    s.clusterDrives
+    |> List.mapi (fun i root ->
+      let fs = runOk "findmnt" [ "-no"; "SOURCE,FSTYPE"; "--target"; root ]
+      $"{ClusterNodes[i]}: {root} ({fs})")
+    |> String.concat "; "
+
   [| "date", DateTimeOffset.Now.ToString("o")
      "kernel", runOk "uname" [ "-r" ]
      "cpu", cpu
      "cores", string Environment.ProcessorCount
      "memory", (File.ReadAllLines "/proc/meminfo")[0]
      "filesystem", runOk "findmnt" [ "-no"; "SOURCE,FSTYPE,OPTIONS"; "--target"; s.dataRoot ]
+     "cluster drives", clusterDrives
      "dotnet", Environment.Version.ToString()
      "arteria binary", s.binary
      "arteria sha256", sha
      "arteria client diff vs 58f202e", (if clientDiff = "" then "none" else clientDiff)
-     "rabbitmq image", runOk "podman" [ "image"; "inspect"; "--format"; "{{.Id}} {{.Created}}"; RabbitImage ]
+     "resource limits", limits
+     "rabbitmq image", imageInfo RabbitImage
+     "kafka image", imageInfo KafkaImage
      "podman", runOk "podman" [ "version"; "--format"; "{{.Client.Version}}" ]
      "sample interval ms", string IntervalMs |]
   |> Array.map (fun (k, v) -> { key = k; value = v })
@@ -167,11 +226,28 @@ let bench (argv: string list) =
     let get k d = Map.tryFind k o |> Option.defaultValue d
     let home = Environment.GetFolderPath Environment.SpecialFolder.UserProfile
 
+    let cpus = int (get "cpus" "6")
+    let memoryMb = int (get "memory-mb" "2048")
+    if cpus < 0 || memoryMb < 0 then failwith "--cpus and --memory-mb must be >= 0"
+
+    let dataRoot = get "data" (Path.Combine(home, ".cache/arteria-bench/data"))
+
+    let clusterDrives =
+      match Map.tryFind "cluster-drives" o with
+      | Some v -> v.Split(',', StringSplitOptions.RemoveEmptyEntries) |> Array.toList
+      | None -> [ for _ in ClusterNodes -> dataRoot ]
+
+    if clusterDrives.Length <> ClusterNodes.Length then
+      failwithf "--cluster-drives takes %d comma-separated directories" ClusterNodes.Length
+
     let s =
       { binary = get "binary" (Path.Combine(home, ".cache/arteria-bench/arteria"))
-        dataRoot = get "data" (Path.Combine(home, ".cache/arteria-bench/data"))
+        dataRoot = dataRoot
+        clusterDrives = clusterDrives
         benchDir = Path.GetFullPath(get "bench-dir" ".")
-        results = Path.GetFullPath(get "results" (Path.Combine(get "bench-dir" ".", "results"))) }
+        results = Path.GetFullPath(get "results" (Path.Combine(get "bench-dir" ".", "results")))
+        cpus = cpus
+        memoryMb = memoryMb }
 
     let scale = float (get "scale" "1")
     let runs = int (get "runs" "1")
@@ -189,16 +265,32 @@ let bench (argv: string list) =
         | "arteria-interval" -> ArteriaInterval
         | "arteria-cluster" -> ArteriaCluster
         | "rabbitmq-classic" -> RabbitClassic
+        | "kafka" -> Kafka
+        | "kafka-cluster" -> KafkaCluster
         | x -> failwithf "unknown broker %s" x)
 
-    if (runOk "findmnt" [ "-no"; "FSTYPE"; "--target"; Path.GetDirectoryName s.dataRoot ]) = "tmpfs" then
-      failwith "the data root is on tmpfs; fsync would cost nothing"
+    let roots = s.dataRoot :: s.clusterDrives |> List.distinct
 
-    Directory.CreateDirectory s.dataRoot |> ignore
+    for root in roots do
+      Directory.CreateDirectory root |> ignore
+
+      if (runOk "findmnt" [ "-no"; "FSTYPE"; "--target"; root ]) = "tmpfs" then
+        failwithf "data root %s is on tmpfs; fsync would cost nothing" root
+
     Directory.CreateDirectory s.results |> ignore
     let device = deviceOf s.dataRoot
-    log $"data in {s.dataRoot} on {device}; scale {scale}; runs {runs}; suite {suite}"
+    let clusterDrivesText = String.concat ", " s.clusterDrives
+
+    log
+      $"data in {s.dataRoot} on {device}; cluster drives {clusterDrivesText}; scale {scale}; runs {runs}; suite {suite}; limits {s.cpus} CPUs, {s.memoryMb} MiB"
+
     removeRabbit ()
+    removeKafka ()
+    removeKafkaCluster ()
+
+    for root in s.clusterDrives |> List.distinct do
+      for sub in [ "arteria-cluster"; "kafka-cluster" ] do
+        removeDataDir (Path.Combine(root, sub))
 
     let env = environment s
     log "arteria: direct starts on an empty data dir"
@@ -220,7 +312,7 @@ let bench (argv: string list) =
 
     for run in 1..runs do
       for kind in kinds do
-        let! info, ps = runBroker s device kind run scale suite
+        let! info, ps = runBroker s kind run scale suite
         infos.Add info
         phases.AddRange ps
         save ()

@@ -4,7 +4,7 @@ namespace arteria.client
 
 @derive(Eq, Show)
 priv enum Declaration {
-    Topic { name: str, partitions: u16, max_bytes: u64, max_age_ms: u64 }
+    Topic { name: str, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64 }
     Subscription { name: str, topics: Vec<str>, mode: arteria.wire.Mode, retry: arteria.wire.Retry }
 }
 
@@ -16,11 +16,12 @@ priv struct Consumer {
 
 priv fn body_of(d: Declaration) -> arteria.wire.Body {
     match d {
-        .Topic { name, partitions, max_bytes, max_age_ms } => .DeclareTopic {
+        .Topic { name, partitions, max_bytes, max_age_ms, min_age_ms } => .DeclareTopic {
             name: name.clone(),
             partitions,
             max_bytes,
             max_age_ms,
+            min_age_ms,
         },
         .Subscription { name, topics, mode, retry } => .DeclareSubscription {
             name: name.clone(),
@@ -31,8 +32,9 @@ priv fn body_of(d: Declaration) -> arteria.wire.Body {
     }
 }
 
-/// A connection that follows `cfg.nodes` in order, replays its declares and consumers after a
-/// reconnect and waits with exponential backoff. Close it with `Client.close`.
+/// A connection that starts at a random node in `cfg.nodes`, moves to the next node when shed
+/// or disconnected, replays its declares and consumers after a reconnect and waits with
+/// exponential backoff. Close it with `Client.close`.
 pub linear struct Client {
     priv cfg: Config,
     priv conn: Option<Conn>,
@@ -45,15 +47,17 @@ pub linear struct Client {
     priv backoff_ms: u64,
 }
 
-pub fn Client.new(cfg: Config) -> Client {
+pub fn Client.new(cfg: Config) -> Client needs { std.sys.Random } {
     let held = cfg.clone()
     let backoff = std.num.min(cfg.reconnect_min_ms, cfg.reconnect_max_ms)
+    let n = Config.addresses(cfg).len()
+    let start = if n <= 1 { 0 } else { try { std.rand.below(std.rand.Bound(n))? } catch { std.os.Errno { .. } => 0 } }
     Client {
         cfg: held,
         conn: .None,
         declares: [],
         consumers: [],
-        node: 0,
+        node: start,
         retry_at_ns: 0,
         backoff_ms: backoff,
     }
@@ -89,6 +93,29 @@ priv fn note_failure(mut c: Client) needs { std.sys.Clock } {
     let wait_ms = std.num.max(min_ms, c.backoff_ms)
     c.retry_at_ns = std.sys.Clock.now() + wait_ms * 1_000_000
     c.backoff_ms = if wait_ms >= max_ms / 2 { max_ms } else { wait_ms * 2 }
+}
+
+/// Moves to the next address in `nodes`, wrapping around.
+priv fn rotate_node(mut c: Client) {
+    let n = c.cfg.addresses().len()
+    if n > 1 { c.node = (c.node + 1) % n }
+}
+
+/// A `CLOSE` (including `Busy` and `ShuttingDown`) moves to the next node without waiting for
+/// the reconnect backoff; other transport failures use the backoff.
+priv fn after_transport_error(mut c: Client, e: Error) needs { std.sys.Clock } {
+    let shed = if e is .Closed(_, _) {
+        true
+    } else if e is .Broker(code, _) {
+        code == .Busy || code == .ShuttingDown
+    } else { false }
+    if shed {
+        rotate_node(mut c)
+        c.retry_at_ns = 0
+        c.backoff_ms = std.num.min(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
+    } else {
+        note_failure(mut c)
+    }
 }
 
 /// Takes the current connection out of `c`, leaving none.
@@ -209,7 +236,7 @@ priv fn request_on(mut c: Client, move body: arteria.wire.Body) -> arteria.wire.
         .Err(e) => {
             if is_fatal(e) || live.is_broken() {
                 live.close()
-                note_failure(mut c)
+                after_transport_error(mut c, e)
             } else {
                 put_conn(mut c, move live)
             }
@@ -229,7 +256,7 @@ priv fn send_on(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net
         .Err(e) => {
             if is_fatal(e) || live.is_broken() {
                 live.close()
-                note_failure(mut c)
+                after_transport_error(mut c, e)
             } else {
                 put_conn(mut c, move live)
             }
@@ -249,11 +276,19 @@ priv fn consumer_index(c: Client, subscription: str) -> Option<u64> {
 /// declaration is remembered and replayed on reconnect.
 pub fn Client.declare_topic(mut c: Client, name: str, partitions: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
 {
+    c.declare_topic_with(name, partitions, 0, 0, 0)?
+}
+
+/// Declares topic `name` with its limits (`0` takes the broker default): `max_bytes` per
+/// partition, `max_age_ms` hard expiry and `min_age_ms` retention floor for replay.
+pub fn Client.declare_topic_with(mut c: Client, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+{
     let d = Declaration.Topic {
         name: name.clone(),
         partitions,
-        max_bytes: 0,
-        max_age_ms: 0,
+        max_bytes,
+        max_age_ms,
+        min_age_ms,
     }
     declare(mut c, d)?
 }
@@ -335,7 +370,7 @@ pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Messa
         .Err(e) => {
             if is_fatal(e) || live.is_broken() {
                 live.close()
-                note_failure(mut c)
+                after_transport_error(mut c, e)
             } else {
                 put_conn(mut c, move live)
             }
@@ -534,7 +569,7 @@ pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<ar
             },
             .Err(e) => {
                 live.close()
-                note_failure(mut c)
+                after_transport_error(mut c, e)
                 if !retryable(e) { fail e.clone() }
                 match deadline {
                     .Some(d) => if std.sys.Clock.now() >= d { return .None } else {},

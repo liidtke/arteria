@@ -100,6 +100,12 @@ pub fn RangeSet.take_from(mut s: RangeSet, floor: u64) -> u64 {
     first.to
 }
 
+/// Empties the set.
+pub fn RangeSet.clear(mut s: RangeSet) {
+    s.spans.clear()
+    s.count = 0
+}
+
 /// Takes out every offset below `start`.
 pub fn RangeSet.drop_below(mut s: RangeSet, start: u64) {
     let i = after(s, start)

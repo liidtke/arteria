@@ -10,16 +10,18 @@
 ///     dlq SUBSCRIPTION [--count N]   pending dead letters
 ///     redrive SUBSCRIPTION [--offset N]
 ///     purge SUBSCRIPTION
+///     replay SUBSCRIPTION --from-ms TS | --earliest
+///                                     rewind an idle subscription to replay retained records
 ///     snapshot                       copy the data directory to backup_dir
 ///
 /// `--admin` defaults to `$ARTERIA_ADMIN`, else `127.0.0.1:5681`; `--token` to
 /// `$ARTERIA_ADMIN_TOKEN`. With several addresses (`--admin a:5681,b:5681`), as for the nodes of a
 /// cluster, every command runs on each node: tables get a node column, JSON answers come as one
-/// array entry per node, and writes (`redrive`, `purge`, `snapshot`) happen on every node.
+/// array entry per node, and writes (`redrive`, `purge`, `replay`, `snapshot`) happen on every node.
 namespace arteria.cli
 
 /// What `arteria ctl help` prints.
-pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT[,ADDR:PORT...]] [--token TOKEN] status | topics | subscriptions | clients | cluster | logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID] | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | snapshot"
+pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT[,ADDR:PORT...]] [--token TOKEN] status | topics | subscriptions | clients | cluster | logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID] | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | replay SUBSCRIPTION --from-ms TS | --earliest | snapshot"
 
 /// A parsed `ctl` command line.
 @derive(Eq, Show)
@@ -40,7 +42,10 @@ pub fn parse_ctl(args: [str], env_admin: Option<str>, env_token: Option<str>) ->
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
-        if a.starts_with("--") {
+        if a == "--earliest" {
+            out.options.push(("earliest", "true"))
+            i += 1
+        } else if a.starts_with("--") {
             if i + 1 >= args.len() { fail cli_err("$a needs a value") }
             let v = args[i + 1].clone()
             if a == "--admin" { out.admin = v } else if a == "--token" { out.token = v } else { out.options.push((a[2..].clone(), v)) }
@@ -126,6 +131,14 @@ priv fn ctl_request(a: CtlArgs) -> (str, str) fails { CliError } {
     if c == "purge" {
         let pairs: Vec<(str, Option<str>)> = [("subscription", .Some(arg(a, "subscription")?))]
         return ("POST", "/api/purge${query(pairs)}")
+    }
+    if c == "replay" {
+        let name = arg(a, "subscription")?
+        let from_ms = option(a, "from-ms")
+        let earliest = option(a, "earliest")
+        if from_ms.is_none() == earliest.is_none() { fail cli_err("replay needs --from-ms TS or --earliest") }
+        let pairs: Vec<(str, Option<str>)> = if from_ms.is_some() { [("from_ms", from_ms)] } else { [("earliest", .Some("true"))] }
+        return ("POST", "/api/subscriptions/${percent_encode(name)}/replay${query(pairs)}")
     }
     if c == "snapshot" { return ("POST", "/api/snapshot") }
     fail cli_err("unknown command ${c}\n$CTL_USAGE")

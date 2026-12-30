@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <LangVersion>latest</LangVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);1591</NoWarn>
+    <AssemblyName>Arteria.Wolverine.CSharp</AssemblyName>
+    <RootNamespace>Arteria.Wolverine</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="WolverineFx" Version="6.63.0" />
+  </ItemGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Arteria.Client.CSharp/Arteria.Client.CSharp.csproj" />
+    <InternalsVisibleTo Include="Arteria.Client.CSharp.Tests" />
+    <InternalsVisibleTo Include="Arteria.Cdc.Tests" />
+  </ItemGroup>
+</Project>

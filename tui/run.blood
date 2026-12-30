@@ -143,7 +143,7 @@ priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll,
     let rt = tui.Runtime.new<u64>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
     rt.note_host_size(ws)
     let app = App { admin: admin.clone(), token: token.clone(), width: rt.cols.to_u64(), height: rt.rows.to_u64() }
-    append_console_text(mut app, "Arteria admin console. Type help, or any ctl command (status, clients, logs, peek, dlq, redrive, purge, snapshot).", .Info)
+    append_console_text(mut app, "Arteria admin console. Type help, or any ctl command (status, clients, logs, peek, dlq, redrive, purge, replay, snapshot).", .Info)
     let commands = std.sync.Channel.new<u8>(1)
     let results = std.sync.Channel.new<Result<RefreshSnapshot, str>>(0)
     let auth_ch = std.sync.Channel.new<arteria.cli.AdminAuth>(1)

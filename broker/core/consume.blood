@@ -136,7 +136,7 @@ pub fn Broker.handle(mut b: Broker, conn: u64, token: u64, f: arteria.wire.Frame
     let corr = f.corr
     let .Some(tok) = b.cfg.token(token) else { return deny(mut b, conn, corr, .Unauthorized, "unknown token") }
     match f.body {
-        .DeclareTopic { name, partitions, max_bytes, max_age_ms } => on_declare_topic(mut b, conn, corr, tok, name, partitions, max_bytes, max_age_ms),
+        .DeclareTopic { name, partitions, max_bytes, max_age_ms, min_age_ms } => on_declare_topic(mut b, conn, corr, tok, name, partitions, max_bytes, max_age_ms, min_age_ms),
         .DeclareSubscription { name, topics, mode, retry } => on_declare_subscription(mut b, conn, corr, tok, name, topics, mode, retry),
         .Publish(messages) => on_publish(mut b, conn, corr, tok, messages, now_ms),
         .Subscribe { subscription, credit } => on_subscribe(mut b, conn, corr, tok, subscription, credit),

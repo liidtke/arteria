@@ -160,6 +160,32 @@ test "an older failure in the journal does not reset a newer attempt count" {
     }
 }
 
+test "a replay reset survives the journal and clears earlier state" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let o = State.open("/data/subs/app")?
+        let Opened { state, .. } = move o
+        let sub = two_streams()
+        let tag: u64 = 1
+        sub.attach(1, 10)
+        let got = sub.pump(0, mut tag)
+        assert got.len() == 10
+        for a in got {
+            assert sub.ack(a.tag, 1)
+        }
+        persist(mut state, mut sub)?
+        state.sync()?
+        let resets: Vec<Change> = [.Reset { stream: 0, floor: 4 }, .Reset { stream: 1, floor: 7 }]
+        state.append(resets.view_of())?
+        state.sync()?
+        state.close()
+        let back = reloaded("/data/subs/app")?
+        assert back.floor(0) == 4 && back.floor(1) == 7
+        assert back.lag(0) == 16 && back.lag(1) == 13
+        assert back.snapshot()[0].done.is_empty()
+        assert back.snapshot()[1].done.is_empty()
+    }
+}
+
 test "a damaged snapshot is refused" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let o = State.open("/data/subs/app")?

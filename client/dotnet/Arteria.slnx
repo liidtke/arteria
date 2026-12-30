@@ -3,4 +3,7 @@
   <Project Path="Arteria.Client/Arteria.Client.fsproj" />
   <Project Path="Arteria.Wolverine.Tests/Arteria.Wolverine.Tests.fsproj" />
   <Project Path="Arteria.Wolverine/Arteria.Wolverine.fsproj" />
+  <Project Path="Arteria.Client.CSharp/Arteria.Client.CSharp.csproj" />
+  <Project Path="Arteria.Client.CSharp.Tests/Arteria.Client.CSharp.Tests.csproj" />
+  <Project Path="Arteria.Wolverine.CSharp/Arteria.Wolverine.CSharp.csproj" />
 </Solution>

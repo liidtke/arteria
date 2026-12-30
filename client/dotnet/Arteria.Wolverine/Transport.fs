@@ -1,7 +1,10 @@
 /// Wolverine transport for Arteria. `UseArteria` routes every message type the app does not
-/// handle itself to an Arteria topic named after the type, and listens on one subscription,
-/// named after the app (`ServiceName`), bound to the topics of every type it handles. All
-/// instances of an app share that subscription, so each message reaches one of them.
+/// handle itself to an Arteria topic named after the type, and listens on the app's
+/// subscription (`ServiceName`), bound to the topics of every type it handles. Additional named
+/// subscriptions with their own credit, mode and retry policy can be added with
+/// `ArteriaSettings.AddSubscription` and take the message types listed in their `MessageTypes`.
+/// All instances of an app share the same subscription names, so each message reaches one of
+/// them.
 namespace Arteria.Wolverine
 
 open System
@@ -20,14 +23,59 @@ open Wolverine.Transports
 open Wolverine.Transports.Sending
 open Wolverine.Util
 
+/// Settings for one additional named subscription. Unset `Credit`, `Mode` and `Retry` inherit
+/// the transport-wide values from `ArteriaSettings`.
+type ArteriaSubscriptionSettings() =
+  let mutable credit = 0u
+  let mutable hasCredit = false
+  let mutable mode = Mode.Shared
+  let mutable hasMode = false
+  let mutable retry = Retry.Default
+  let mutable hasRetry = false
+
+  /// Deliveries this subscription may have unacked at once.
+  member _.Credit
+    with get () = credit
+    and set (value: uint32) =
+      credit <- value
+      hasCredit <- true
+
+  member _.Mode
+    with get () = mode
+    and set (value: Mode) =
+      mode <- value
+      hasMode <- true
+
+  member _.Retry
+    with get () = retry
+    and set (value: Retry) =
+      retry <- value
+      hasRetry <- true
+
+  /// Message types bound to this subscription. A handled type not listed in any additional
+  /// subscription goes to the default subscription (`ArteriaSettings.SubscriptionName`).
+  member val MessageTypes = ResizeArray<Type>() with get
+
+  member internal _.Resolve(defaultCredit: uint32, defaultMode: Mode, defaultRetry: Retry) =
+    ((if hasCredit then credit else defaultCredit),
+     (if hasMode then mode else defaultMode),
+     (if hasRetry then retry else defaultRetry))
+
 /// How the transport connects and consumes.
 type ArteriaSettings() =
+  let subscriptions = ConcurrentDictionary<string, ArteriaSubscriptionSettings>()
+
   member val Client = ClientOptions.Default with get, set
-  /// The app's subscription; empty takes `WolverineOptions.ServiceName`.
+  /// The app's default subscription; empty takes `WolverineOptions.ServiceName`. Handled message
+  /// types not listed in an additional subscription are bound to it.
   member val SubscriptionName = "" with get, set
-  /// Deliveries the subscription may have unacked at once.
+  /// Deliveries the default subscription may have unacked at once; additional subscriptions
+  /// inherit it unless they set their own.
   member val Credit = 64u with get, set
+  /// Mode of the default subscription; additional subscriptions inherit it unless they set their own.
   member val Mode = Mode.Shared with get, set
+  /// Retry policy of the default subscription; additional subscriptions inherit it unless they
+  /// set their own.
   member val Retry = Retry.Default with get, set
   /// Partitions for topics this app declares (`0`: the broker default).
   member val Partitions = 0us with get, set
@@ -37,6 +85,35 @@ type ArteriaSettings() =
   member val RetryInBroker = true with get, set
   /// How long startup waits for the first connection.
   member val ConnectTimeout = TimeSpan.FromSeconds 10.0 with get, set
+  /// Optional incoming delivery transform, run before the envelope is mapped and dispatched:
+  /// applications can hydrate CDC `ref` payloads or rewrite headers here. The default returns
+  /// the delivery unchanged.
+  member val TransformDelivery: Func<Delivery, Task<Delivery>> =
+    Func<Delivery, Task<Delivery>>(fun d -> Task.FromResult d)
+    with get, set
+
+  /// Adds a named subscription and returns its settings. Each subscription is its own broker
+  /// subscription with its own credit, retry policy, mode and dead-letter topic, and consumes the
+  /// message types added to its `MessageTypes` on the transport's single connection.
+  member _.AddSubscription(name: string) : ArteriaSubscriptionSettings =
+    if String.IsNullOrWhiteSpace name then
+      invalidArg (nameof name) "a subscription name is required"
+
+    subscriptions.GetOrAdd(name, fun _ -> ArteriaSubscriptionSettings())
+
+  /// Adds a named subscription and configures its settings.
+  member this.AddSubscription(name: string, configure: Action<ArteriaSubscriptionSettings>) : ArteriaSubscriptionSettings =
+    if isNull configure then nullArg (nameof configure)
+    let settings = this.AddSubscription name
+    configure.Invoke settings
+    settings
+
+  member internal _.NamedSubscriptions = subscriptions
+
+  member internal this.ResolveSubscription(name: string) : uint32 * Mode * Retry =
+    match subscriptions.TryGetValue name with
+    | true, settings -> settings.Resolve(this.Credit, this.Mode, this.Retry)
+    | _ -> (this.Credit, this.Mode, this.Retry)
 
 module Naming =
   /// The Arteria topic for a Wolverine message type name: characters a topic name may not hold
@@ -145,7 +222,7 @@ type ArteriaTransport() =
       | Some c -> c.DisposeAsync()
       | None -> ValueTask.CompletedTask
 
-/// The app's subscription: bound to the topic of every message type it handles.
+/// A subscription endpoint: bound to the topics of the message types assigned to it.
 and ArteriaSubscription(transport: ArteriaTransport, name: string) as this =
   inherit ArteriaEndpoint(Uri($"arteria://subscription/{name}"), EndpointRole.Application)
 
@@ -159,6 +236,7 @@ and ArteriaSubscription(transport: ArteriaTransport, name: string) as this =
 
   member val Topics: SortedSet<string> = SortedSet<string>(StringComparer.Ordinal) with get
   member _.SubscriptionName: string = name
+  member _.ResolvedSettings: uint32 * Mode * Retry = transport.Settings.ResolveSubscription name
 
   override this.BuildListenerAsync(_, receiver) =
     ValueTask<IListener>(
@@ -233,7 +311,7 @@ and ArteriaTopic(transport: ArteriaTransport, name: string) as this =
         :> Task
       )
 
-/// Receives the app's subscription and settles deliveries as Wolverine finishes them.
+/// Receives one subscription and settles deliveries as Wolverine finishes them.
 and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, receiver: IReceiver) =
   let mapper = ArteriaMapper(endpoint)
 
@@ -254,22 +332,23 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
     task {
       let client = transport.Client
       let topics = List.ofSeq endpoint.Topics
+      let (credit, mode, retry) = endpoint.ResolvedSettings
 
       for t in topics do
         do! client.DeclareTopicAsync(t, transport.Settings.Partitions)
 
-      do! client.DeclareSubscriptionAsync(endpoint.SubscriptionName, topics, transport.Settings.Mode, transport.Settings.Retry)
+      do! client.DeclareSubscriptionAsync(endpoint.SubscriptionName, topics, mode, retry)
 
       do!
         client.Consume(
           endpoint.SubscriptionName,
-          transport.Settings.Credit,
+          credit,
           fun d ->
-            let e = toEnvelope d
-
             Task.Run(fun () ->
               task {
                 try
+                  let! transformed = transport.Settings.TransformDelivery.Invoke d
+                  let e = toEnvelope transformed
                   do! receiver.ReceivedAsync(this, e :> Envelope)
                 with ex ->
                   transport.Settings.Client.log $"receive failed: {ex.Message}"
@@ -324,12 +403,24 @@ module private Subscriptions =
 
     s
 
-/// Sends each message type no local handler takes to its topic, and binds every handled type
-/// to the app's subscription.
+/// Sends each message type no local handler takes to its topic, and binds every handled type to
+/// its subscription: a named subscription that lists it, else the default subscription.
 type ArteriaRoutingConvention(transport: ArteriaTransport) =
   let handled = HashSet<Type>()
 
-  let subscription (runtime: IWolverineRuntime) =
+  let typeSubscriptions =
+    let map = Dictionary<Type, string>()
+
+    for KeyValue(name, settings) in transport.Settings.NamedSubscriptions do
+      for t in settings.MessageTypes do
+        match map.TryGetValue t with
+        | true, other when other <> name ->
+          invalidOp $"message type {t.FullName} is assigned to subscriptions '{other}' and '{name}'; a message type may belong to only one subscription"
+        | _ -> map[t] <- name
+
+    map
+
+  let defaultSubscription (runtime: IWolverineRuntime) =
     let name =
       if String.IsNullOrEmpty transport.Settings.SubscriptionName then
         Naming.topicFor runtime.Options.ServiceName
@@ -337,7 +428,7 @@ type ArteriaRoutingConvention(transport: ArteriaTransport) =
         transport.Settings.SubscriptionName
 
     transport.Settings.SubscriptionName <- name
-    transport.Subscription name
+    name
 
   interface IMessageRoutingConvention with
     member _.DiscoverListeners(runtime, handledMessageTypes) =
@@ -349,12 +440,24 @@ type ArteriaRoutingConvention(transport: ArteriaTransport) =
         |> Seq.filter (fun t -> not (t.Namespace |> isNull) && not (t.Namespace.StartsWith "Wolverine"))
         |> List.ofSeq
 
-      if not external.IsEmpty then
-        let sub = subscription runtime
+      let defaultName = defaultSubscription runtime
 
-        for t in external do
-          sub.Topics.Add(Naming.topicForType t) |> ignore
+      for KeyValue(t, name) in typeSubscriptions do
+        if not (handled.Contains t) then
+          invalidOp $"subscription '{name}' names message type {t.FullName}, but this host has no handler for it"
 
+      for KeyValue(name, settings) in transport.Settings.NamedSubscriptions do
+        if name <> defaultName && settings.MessageTypes.Count = 0 then
+          invalidOp $"subscription '{name}' has no MessageTypes; add at least one or remove it"
+
+      for t in external do
+        let name =
+          match typeSubscriptions.TryGetValue t with
+          | true, n -> n
+          | _ -> defaultName
+
+        let sub = transport.Subscription name
+        sub.Topics.Add(Naming.topicForType t) |> ignore
         sub.IsListener <- true
 
     member _.DiscoverSenders(messageType, runtime) =

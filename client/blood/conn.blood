@@ -479,6 +479,10 @@ priv fn handshake(mut conn: Conn, cfg: Config)
             conn.broken = true
             fail Error.Broker(code, text.clone())
         },
+        .Close { code, text } => {
+            conn.broken = true
+            fail Error.Closed(code, text.clone())
+        },
         other => {
             conn.broken = true
             fail Error.Protocol("expected WELCOME, got frame kind ${other.kind()}")

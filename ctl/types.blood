@@ -12,6 +12,7 @@ pub struct TopicInfo {
     pub bytes: u64,
     pub max_bytes: u64,
     pub max_age_ms: u64,
+    pub min_age_ms: u64 = 0,
     pub published: u64,
     pub expired: u64,
 }

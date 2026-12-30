@@ -2,7 +2,7 @@
 
 Status: approved (decisions in section 8)
 Date: 2026-12-25
-Scope: a single-binary broker written in Blood, a Blood client package and an F# client library, with enough features to replace RabbitMQ in `~/Projects/works`.
+Scope: a single-binary broker written in Blood, with feature-matched Blood, F# and C# client libraries, with enough features to replace RabbitMQ in `~/Projects/works`.
 
 ## 1. Goal
 
@@ -177,7 +177,7 @@ Frame: `len u32 | kind u8 | corr u32 | payload`, big-endian. `corr` matches a re
 | `ACK([tag])`, `NACK(tag, delay, dead, reason)`, `EXTEND(tag, ms)` | `OK` / `ERROR` |
 | `PING` / `PONG`, `CLOSE(code)` | `PING` / `PONG`, `CLOSE(code)` |
 
-The full byte layout goes in `docs/protocol.md` in phase 0, with golden byte tests shared by the broker, the Blood client and the F# client.
+The full byte layout goes in `docs/protocol.md` in phase 0, with golden byte tests shared by the broker, the Blood client, and the F# and C# clients.
 
 ## 5. Repository layout
 
@@ -206,7 +206,10 @@ arteria/
   client/dotnet/
     Arteria.Client/              F# library (net10.0)
     Arteria.Client.Tests/
-    Arteria.Wolverine/           optional, see 6.5
+    Arteria.Wolverine/           optional F# Wolverine transport, see 6.5
+    Arteria.Client.CSharp/       C# feature-parity client (net10.0)
+    Arteria.Client.CSharp.Tests/
+    Arteria.Wolverine.CSharp/    optional C# Wolverine transport
   testdata/frames/               golden frames for all clients
   Dockerfile, deploy/Containerfile, deploy/container.toml, deploy/arteria.toml
 ```
@@ -277,10 +280,10 @@ Added after phase 6: the files a batch wrote are fsynced at the same time on poo
 
 Status: started. `client/blood` is the `arteria.client` package: `Conn` (handshake, request/reply correlation, heartbeats, timed delivery wait with buffered deliveries, and pipelined `PUBLISH` batches bounded by `max_inflight`) and a linear `Client` (replayed declares and consumers, single and explicit-batch confirmed publishes, subscribe/credit/ack/nack/extend, reconnect with exponential backoff across `Config.nodes`). Unit tests cover address parsing; 8 live tests pass against a running broker (declare/publish/consume/ack, split/pipelined batch publish, nack retry, refused token, node-list failover, `corr = 0` error capture, fanout to two subscriptions, credit bounding unacked deliveries). Remaining: collecting concurrent `publish` calls into shared frames, the `works.events.Arteria` layer and the `works/blood` integration (the client needs a `.Git` package source for the separate works workspace).
 
-### 6.5 F# client and Works integration
+### 6.5 F#/C# clients and Works integration
 
-- `Arteria.Client`: `Connection` (reconnect, heartbeats, TLS-ready), `Publisher` (`PublishAsync` returns after `CONFIRM`), `Consumer` (handler per message, ack on success, nack on exception, `IHostedService` helper), batch fetch helper.
-- `Arteria.Wolverine`: a Wolverine 6.63 transport.
+- `Arteria.Client` / `Arteria.Client.CSharp`: `Connection` (reconnect, heartbeats, TLS-ready), `Publisher` (`PublishAsync` returns after `CONFIRM`), `Consumer` (handler per message, ack on success, nack on exception, `IHostedService` helper), batch fetch helper.
+- `Arteria.Wolverine` / `Arteria.Wolverine.CSharp`: feature-matched Wolverine 6.63 transports.
   - `UseArteria(fun o -> ...)` with conventional routing: each cross-app message type maps to a topic named after the type, and each app gets one subscription bound to the types it handles, named from the Wolverine `ServiceName` and shared by all its instances (replaces `UseRabbitMq` + `UseConventionalRouting` + `AutoProvision`).
   - Sending endpoints publish inline and wait for `CONFIRM`, so `BrokerOutbox` failure policy (inline send, `SendRawMessageAsync` replay, `x-outbox-replay` header) keeps working unchanged. The Wolverine envelope id becomes the Arteria message id, so outbox replays are deduplicated.
   - Listening endpoints map handler success to `ACK`, failure to `NACK` (Arteria's retry policy owns retries and dead-lettering), and Wolverine's own retry rules to `NACK(delay)` when a handler configures them.
@@ -328,7 +331,7 @@ Replication or failover (draft plan for after v1: `docs/cluster.md`), native TLS
 ## 7. Risks
 
 - **Blood is pre-alpha with no back-compat.** Toolchain upgrades can break the broker. Pin the toolchain and upgrade on purpose. Arteria's own disk and wire formats are versioned independently of Blood.
-- **Single-threaded loop.** Fine for Works' request-driven volume. Topic fsyncs moved to a flush thread after v1 (`broker/flusher.blood`); dead letter, journal, segment roll and snapshot fsyncs still run on the loop.
+- **Single-threaded loop.** Fine for Works' request-driven volume. Topic fsyncs, subscription journal syncs, dead-letter syncs and retention directory syncs run on the flush thread (`broker/flusher.blood`); segment roll, state checkpoint and snapshot fsyncs still run on the loop.
 - **Wolverine internals.** The transport depends on Wolverine 6.x transport APIs, which can change between minor versions. Pin Wolverine and run the transport tests on every Wolverine upgrade.
 - **Single node.** A dead disk loses unconsumed messages since the last backup. Accepted for v1; the outbox only covers broker downtime, not data loss on the broker.
 
@@ -336,7 +339,7 @@ Replication or failover (draft plan for after v1: `docs/cluster.md`), native TLS
 
 Decided 2026-12-25:
 
-1. **Languages:** the broker is written in Blood. Clients exist for Blood (`arteria.client`) and F# (`Arteria.Client`).
+1. **Languages:** the broker is written in Blood. Clients exist for Blood (`arteria.client`), F# (`Arteria.Client` + `Arteria.Wolverine`) and C# (`Arteria.Client.CSharp` + `Arteria.Wolverine.CSharp`).
 2. **Wolverine:** option A, a Wolverine transport (`Arteria.Wolverine`). The 6.5 spike checks that the transport API in Wolverine 6.63 supports it; it no longer chooses between A and B.
 3. **Toolchain:** Blood `0.0.25` for Arteria. `works/blood` moves from `0.0.19` to `0.0.25` before phase 6.4, as its own change, with its tests, `blood check` and `blood lint` passing.
 4. **Single node** for v1.

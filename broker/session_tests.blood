@@ -51,6 +51,16 @@ test "HELLO with a known token gets WELCOME" {
     assert s.name == "test"
 }
 
+test "a busy session is shed with CLOSE(Busy) at HELLO" {
+    let s = Session.new(1, 0)
+    s.mark_busy()
+    push(mut s, 7, hello("secret"))?
+    let _ = s.receive(cfg(), 0)
+    let got = drain(mut s)?
+    assert got == [arteria.wire.Frame { corr: 7, body: .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" } }]
+    assert s.phase == .Closing
+}
+
 test "an unknown token is refused and the connection closes" {
     let s = Session.new(1, 0)
     push(mut s, 1, hello("wrong"))?

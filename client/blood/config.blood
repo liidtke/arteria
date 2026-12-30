@@ -57,7 +57,8 @@ priv fn parse_port(text: str) -> u16 fails { Error } {
 /// Where and how to connect.
 @derive(Eq, Show)
 pub struct Config {
-    /// Broker nodes tried in order. Empty means `127.0.0.1:5680`.
+    /// Broker nodes; `Client.new` starts at a random one and rotates on failures or `CLOSE(Busy)`.
+    /// Empty means `127.0.0.1:5680`.
     pub nodes: Vec<Address> = []
     /// Sent in `HELLO` and shown in broker logs.
     pub name: str = "arteria-client"

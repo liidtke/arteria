@@ -70,7 +70,7 @@ priv fn split_words(s: str) -> Vec<str> {
 }
 
 priv fn console_help() -> str {
-    "commands:\n  status                      topics and queues with lag and rates\n  topics | subscriptions      raw JSON\n  clients                     connected sessions\n  logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID]\n  peek TOPIC [--partition N] [--from N] [--count N]\n  dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION\n  snapshot                    copy data_dir to backup_dir\n  clear | refresh | quit\noptions: --admin ADDR:PORT and --token TOKEN are already set for this session"
+    "commands:\n  status                      topics and queues with lag and rates\n  topics | subscriptions      raw JSON\n  clients                     connected sessions\n  logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID]\n  peek TOPIC [--partition N] [--from N] [--count N]\n  dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION\n  replay SUBSCRIPTION --from-ms TS | --earliest\n  snapshot                    copy data_dir to backup_dir\n  clear | refresh | quit\noptions: --admin ADDR:PORT and --token TOKEN are already set for this session"
 }
 
 priv fn execute_console(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {

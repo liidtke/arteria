@@ -11,12 +11,12 @@ type BrokerInfo =
   { broker: string
     run: int
     version: string
-    /// Binary size for Arteria, image size for RabbitMQ.
+    /// Binary size for Arteria, image size for container brokers.
     sizeBytes: int64
     /// Launch to first accepted connection, empty data directory. Arteria: through
-    /// systemd-run; RabbitMQ: `podman start` of a created container.
+    /// systemd-run; RabbitMQ and Kafka: `podman start` of a created container.
     startupMs: float
-    /// RabbitMQ's own "Time to start RabbitMQ" from its log (NaN for Arteria).
+    /// RabbitMQ's own "Time to start RabbitMQ" from its log (NaN for other brokers).
     selfReportedStartupMs: float
     /// The same start on the data the scenarios left behind.
     restartWithDataMs: float
@@ -141,6 +141,14 @@ let markdown (results: Results) =
   if runs > 1 then
     sb.AppendLine($"Each cell is the median of {runs} runs, with the range in parentheses.\n") |> ignore
 
+  match results.environment |> Array.tryFind (fun e -> e.key = "resource limits") with
+  | Some limits -> sb.AppendLine($"Broker limits: {limits.value}.\n") |> ignore
+  | None -> ()
+
+  match results.environment |> Array.tryFind (fun e -> e.key = "cluster drives") with
+  | Some drives -> sb.AppendLine($"Cluster node data: {drives.value}.\n") |> ignore
+  | None -> ()
+
   sb.AppendLine("### Footprint\n") |> ignore
 
   let info (b: string) = r.brokers |> List.filter (fun i -> i.broker = b)
@@ -148,7 +156,7 @@ let markdown (results: Results) =
   let infoRows: (string * int * (BrokerInfo -> float)) list =
     [ "Binary or image size (MB)", 1, (fun i -> float i.sizeBytes / 1e6)
       "Start to first accepted connection, empty data (ms)", 0, _.startupMs
-      "RabbitMQ's own reported start time (ms)", 0, _.selfReportedStartupMs
+      "Broker-reported start time (ms)", 0, _.selfReportedStartupMs
       "Start on the data left by the runs (ms)", 0, _.restartWithDataMs
       "Stop after the runs, SIGTERM to exit (ms)", 0, _.stopMs
       "Data on disk after the runs, apparent (MiB)", 1, (fun i -> float i.diskApparentBytes / 1048576.0)

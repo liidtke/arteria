@@ -298,19 +298,19 @@ let runMixed (kind: Kind) (run: int) (sampler: SamplerHandle) (ws: MixedScenario
   task {
     let subs = [ SubA; SubB ]
     let pubNames = [ PubA; PubB ]
+    let bindings = [ for s in subs -> s, [ for t in Types do if List.contains s t.subscribers then t.topic ] ]
 
-    do!
-      declareTopology
-        kind
-        (Types |> List.map _.topic)
-        [ for s in subs -> s, [ for t in Types do if List.contains s t.subscribers then t.topic ] ]
+    do! declareTopology kind (Types |> List.map _.topic) bindings
+
+    let binding s =
+      bindings |> List.find (fun (name, _) -> name = s) |> snd
 
     let plan = ws.plan
     let maxBody = plan |> Array.map _.body.Length |> Array.max
     let avgBody = plan |> Array.averageBy (fun p -> float p.body.Length) |> int
     // Two publishing connections. The Arteria client batches by count, so a publisher
     // is told the largest body to keep a batch under the broker's frame limit.
-    let dummy = { topic = ""; subscription = "" }
+    let dummy = { topic = ""; subscription = ""; topics = [] }
     let! pubs = Task.WhenAll [ for i, _ in List.indexed subs -> publisher kind dummy maxBody i ]
 
     let online = subs |> List.filter (fun s -> not (List.contains s ws.offline))
@@ -320,7 +320,7 @@ let runMixed (kind: Kind) (run: int) (sampler: SamplerHandle) (ws: MixedScenario
       Task.WhenAll
         [ for s in online do
             for i in 0 .. ConsumersPerSub - 1 -> task {
-              let! c = consumer kind { dummy with subscription = s } i
+              let! c = consumer kind { dummy with subscription = s; topics = binding s } i
               return s, c
             } ]
 
@@ -383,7 +383,7 @@ let runMixed (kind: Kind) (run: int) (sampler: SamplerHandle) (ws: MixedScenario
         Task.WhenAll
           [ for s in ws.offline do
               for i in 0 .. DrainConsumers - 1 -> task {
-                let! c = consumer kind { dummy with subscription = s } (100 + i)
+                let! c = consumer kind { dummy with subscription = s; topics = binding s } (100 + i)
                 return s, c
               } ]
 

@@ -66,6 +66,8 @@ pub struct Log {
     /// first of them goes at file position `pending_pos` of the last segment (`write_pending`).
     priv pending_from: u64,
     priv pending_pos: u64,
+    /// Segments were removed and the directory sync was deferred to the flusher.
+    priv dir_sync_pending: bool = false,
 }
 
 // ---- file helpers over raw descriptors ----
@@ -317,7 +319,7 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
     let last = segments.len() - 1
     let synced_next = segments[last].next
     let synced_size = segments[last].size
-    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, tail: std.bytes.Bytes.new(), tail_pos: [], tail_base: synced_next, pending_from: synced_next, pending_pos: synced_size }
+    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, tail: std.bytes.Bytes.new(), tail_pos: [], tail_base: synced_next, pending_from: synced_next, pending_pos: synced_size, dir_sync_pending: false }
 }
 
 /// Closes every segment file. Unsynced records may be lost; call `sync` first to keep them.
@@ -770,23 +772,59 @@ priv fn drop_first(mut log: Log) -> u64 needs { std.sys.Fs } fails { Error } {
 }
 
 /// Deletes sealed segments whose records all sit below `offset` (every subscription is past
-/// them). Returns how many records were deleted. The last segment is never deleted.
-pub fn Log.release_before(mut log: Log, offset: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+/// them) and whose newest record is at least `min_age_ms` old at `now_ms`. Returns how many
+/// records were deleted. The last segment is never deleted. The caller makes the removals
+/// durable by syncing the directory `take_dir_sync` returns (the broker does it on the flusher
+/// thread); the removed segments are already gone from memory and the file system.
+pub fn Log.release_before(mut log: Log, offset: u64, now_ms: u64, min_age_ms: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     let dropped: u64 = 0
     while log.segments.len() > 1 && log.segments[0].next <= offset {
+        if min_age_ms > 0 && std.u64.saturating_add(log.segments[0].last_ts, min_age_ms) > now_ms { break }
         dropped += drop_first(mut log)?
     }
-    if dropped > 0 { sync_dir(log.dir)? }
+    if dropped > 0 { log.dir_sync_pending = true }
     dropped
 }
 
+/// The directory whose removals need a sync, or `.None` when it has none pending.
+pub fn Log.take_dir_sync(mut log: Log) -> Option<str> {
+    if !log.dir_sync_pending { return .None }
+    log.dir_sync_pending = false
+    .Some(log.dir.clone())
+}
+
+/// The offset of the first record whose timestamp is at or after `cutoff_ms`, or `next_offset`
+/// when no stored record is.
+pub fn Log.first_at_or_after(log: Log, cutoff_ms: u64) -> u64 needs { std.sys.Fs } fails { Error } {
+    let next = log.next_offset()
+    if log.start() >= next { return next }
+    let from = loop (i: u64 = 0) {
+        if i == log.segments.len() { break next }
+        let s = log.segments[i]
+        if s.next > s.base && s.last_ts >= cutoff_ms { break s.base }
+        continue(i + 1)
+    }
+    let at: u64 = from
+    while at < next {
+        let got = read_records(log, at, 1024, 0, true)?
+        if got.is_empty() { break }
+        for r in got {
+            if r.timestamp_ms >= cutoff_ms { return r.offset }
+        }
+        let last = got[got.len() - 1].offset
+        if last + 1 <= at { break }
+        at = last + 1
+    }
+    next
+}
+
 /// Deletes sealed segments whose newest record is older than `cutoff_ms`, acked or not. Returns
-/// how many records were deleted.
+/// how many records were deleted. The caller syncs the directory `take_dir_sync` returns.
 pub fn Log.expire_before(mut log: Log, cutoff_ms: u64) -> u64 needs { std.sys.Fs } fails { Error } {
     let dropped: u64 = 0
     while log.segments.len() > 1 && log.segments[0].last_ts < cutoff_ms {
         dropped += drop_first(mut log)?
     }
-    if dropped > 0 { sync_dir(log.dir)? }
+    if dropped > 0 { log.dir_sync_pending = true }
     dropped
 }

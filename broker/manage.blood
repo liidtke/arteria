@@ -24,6 +24,7 @@ pub struct TopicInfo {
     pub bytes: u64,
     pub max_bytes: u64,
     pub max_age_ms: u64,
+    pub min_age_ms: u64 = 0,
     pub published: u64,
     pub expired: u64,
 }
@@ -142,6 +143,7 @@ pub fn Broker.topic_infos(b: Broker) -> Vec<TopicInfo> {
             bytes: b.topics[i].bytes(),
             max_bytes: s.max_bytes,
             max_age_ms: s.max_age_ms,
+            min_age_ms: s.min_age_ms,
             published: b.published[i],
             expired: b.expired[i],
         })
@@ -341,6 +343,78 @@ priv fn set_dlq_floor(mut b: Broker, si: u64, floor: u64) needs { std.sys.Fs } f
     let wrote: Result<(), std.sys.IoError> = try write_dlq_floor(dir, floor)
     if wrote is .Err(e) { fail admin_err(500, "cannot write dlq.floor: ${std.text.show(e.kind)}") }
     b.subs[si].dlq_floor = floor
+}
+
+/// One stream's new start after a replay.
+@derive(std.Json, Eq, Show)
+pub struct ReplayStream {
+    pub topic: str,
+    pub partition: u16,
+    pub offset: u64,
+}
+
+/// What `POST /api/subscriptions/<name>/replay` answers.
+@derive(std.Json, Eq, Show)
+pub struct ReplayResult {
+    pub subscription: str,
+    pub earliest: bool,
+    pub from_ms: u64,
+    pub streams: Vec<ReplayStream>,
+}
+
+/// Rewinds `subscription` to the first stored record at or after `from_ms` (or the oldest kept
+/// one with `earliest`), clamped to each topic partition's start. Only an idle subscription (no
+/// in-flight delivery and no dead letter waiting to be copied) can be replayed. The reset is
+/// journaled, synced and checkpointed before returning.
+pub fn Broker.replay(mut b: Broker, subscription: str, from_ms: Option<u64>, earliest: bool, now_ms: u64) -> ReplayResult needs { std.sys.Fs } fails { AdminError } {
+    let si = sub_named(b, subscription)?
+    if !b.subs[si].sub.replay_ready() {
+        fail admin_err(409, "subscription $subscription has deliveries in flight or dead letters waiting")
+    }
+    let n = b.subs[si].sub.stream_count()
+    let floors: Vec<u64> = Vec.with_capacity(n)
+    let streams: Vec<ReplayStream> = Vec.with_capacity(n)
+    for i in 0..n {
+        let ti = b.subs[si].stream_topics[i]
+        let p = b.subs[si].sub.partition(i)
+        let start = b.topics[ti].start(p)
+        let floor = if earliest {
+            start
+        } else {
+            let cutoff = from_ms ?? 0
+            let found: Result<u64, arteria.store.Error> = try b.topics[ti].first_at_or_after(p, cutoff)
+            match found {
+                .Ok(o) => std.num.max(o, start),
+                .Err(e) => fail admin_err(500, "cannot scan ${b.topic_specs[ti].name}: ${std.text.show(e)}"),
+            }
+        }
+        floors.push(floor)
+        streams.push(ReplayStream { topic: b.topic_specs[ti].name.clone(), partition: p, offset: floor })
+    }
+    let resets: Vec<arteria.subs.Change> = []
+    for i in 0..n {
+        resets.push(.Reset { stream: i, floor: floors[i] })
+    }
+    let put: Result<(), arteria.subs.StateError> = try b.subs[si].state.append(resets.view_of())
+    if put is .Err(e) { fail admin_err(500, "cannot journal replay: ${std.text.show(e)}") }
+    if !b.subs[si].sub.replay(floors.view_of()) {
+        fail admin_err(409, "subscription $subscription changed while replaying")
+    }
+    let synced: Result<(), arteria.subs.StateError> = try b.subs[si].state.sync()
+    if synced is .Err(e) {
+        note(mut b, LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", subscription.clone()), ("error.message", std.text.show(e))]))
+        fail admin_err(500, "cannot sync replay: ${std.text.show(e)}")
+    }
+    let snapped = b.subs[si].sub.snapshot()
+    let checkpointed: Result<(), arteria.subs.StateError> = try b.subs[si].state.checkpoint(snapped)
+    if checkpointed is .Err(e) {
+        note(mut b, LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", subscription.clone()), ("error.message", std.text.show(e))]))
+    }
+    mark_sub_dirty(mut b, si)
+    sync_sub_timer(mut b, si)
+    let shown = from_ms ?? 0
+    note(mut b, LogEvent.info(EVENT_SUBSCRIPTION_REPLAYED, "subscription replayed", [("arteria.subscription.name", subscription.clone()), ("arteria.replay.earliest", if earliest { "true" } else { "false" }), ("arteria.replay.from_ms", "$shown"), ("arteria.replay.now_ms", "$now_ms")]))
+    ReplayResult { subscription: subscription.clone(), earliest, from_ms: shown, streams }
 }
 
 /// Drops every pending dead letter of `subscription`. Returns how many.

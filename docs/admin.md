@@ -11,7 +11,7 @@ The server is a small GET/POST-only HTTP/1.1 handler in `broker/admin.blood`; it
 | `GET /health` | open | `ok` while the broker is running |
 | `GET /ready` | open | `ready` once recovery has finished and the listeners are open; `503` while `[limits] disk_free_limit` is crossed |
 | `GET /metrics` | open | Prometheus text exposition (version 0.0.4) |
-| `GET /api/topics` | admin | `TopicInfo[]`: name, partitions, stored messages, bytes, limits, `published`, `expired` |
+| `GET /api/topics` | admin | `TopicInfo[]`: name, partitions, stored messages, bytes, limits (`max_bytes`, `max_age_ms`, `min_age_ms`), `published`, `expired` |
 | `GET /api/subscriptions` | admin | `SubscriptionInfo[]`: topics, mode, lag, in-flight, retrying, consumers, delivered, dead-lettered, pending dead letters |
 | `GET /api/clients` | admin | `ClientInfo[]`: open sessions with id, name, token, state, connected time, unconfirmed count and subscriptions |
 | `GET /api/cluster` | admin | `ClusterInfo`: this node's id, every node with its address, link state and how long it has held it (`state_ms`), drain flag, requests in flight there, messages forwarded there with how long their confirms took (`forward_ms` counts per bucket of `arteria_cluster_forward_seconds`, `forward_sum_ms`), and fallbacks past it, plus topology conflicts and client consumers; `node` is empty outside a cluster |
@@ -19,6 +19,7 @@ The server is a small GET/POST-only HTTP/1.1 handler in `broker/admin.blood`; it
 | `GET /api/peek` | admin | `RecordInfo[]`. Query: `topic`, optional `partition`, `from`, `count` (max 1000); it stops after the record whose body takes the total past 4 MiB |
 | `POST /api/redrive` | admin | Copy pending dead letters (or one with `offset`) to the subscription's `$redrive` topic; returns `{ "count": N }` |
 | `POST /api/purge` | admin | Drop pending dead letters of `subscription`; returns `{ "count": N }` |
+| `POST /api/subscriptions/<name>/replay` | admin | Rewind an idle subscription to the first stored record at or after `?from_ms=TS`, or to the oldest retained record with `?earliest=true` (clamped to each partition's start); returns `{ "subscription", "earliest", "from_ms", "streams": [{ "topic", "partition", "offset" }] }`. Refuses with `409` while a delivery is in flight or a dead letter is waiting to be copied. The reset is journaled, synced and checkpointed, and logged as `arteria.subscription.replayed` |
 | `POST /api/snapshot` | admin | Sync and copy `data_dir` to `backup_dir/arteria-<ms>`; returns `{ "path": "..." }` |
 
 Admin refusals are recorded in the same structured log as connection and broker events. The log history is in memory only, holds at most 2,000 lines, and is trimmed to its newest half when full, so `/api/logs` never grows without bound and resets on broker restart. `/metrics` also exposes `arteria_subscription_oldest_unfinished_seconds{subscription}` (age of the oldest stored message not yet acked or dead-lettered, read from its record on each scrape), `arteria_dedup_ids` (ids the deduplication window holds), the histograms `arteria_fsync_seconds` (each group of topic fsyncs on the flush thread) and `arteria_settle_seconds` (each broker settle on the poll loop), `arteria_logs_emitted_total{level}` and, when `[log] otlp_endpoint` is set, `arteria_log_export_sent_total`, `arteria_log_export_failed_total`, `arteria_log_export_dropped_total`, `arteria_log_export_queue` and `arteria_log_export_last_success_timestamp_seconds`.
@@ -48,6 +49,7 @@ arteria ctl peek TOPIC [--partition N] [--from N] [--count N]
 arteria ctl dlq SUBSCRIPTION [--count N]
 arteria ctl redrive SUBSCRIPTION [--offset N]
 arteria ctl purge SUBSCRIPTION
+arteria ctl replay SUBSCRIPTION --from-ms TS | --earliest
 arteria ctl snapshot
 ```
 
@@ -59,7 +61,7 @@ In a cluster, give every node's admin address, separated by commas (`--admin 10.
 - `logs` merges every node's lines by time, each after its node;
 - `cluster` prints each node's view in turn;
 - the JSON commands (`topics`, `subscriptions`, `clients`, `peek`, `dlq`) print an array with one `{"node", "admin", "result"}` entry per node;
-- `redrive`, `purge` and `snapshot` run on every node, which matters because a node's dead letters and data are its own.
+- `redrive`, `purge`, `replay` and `snapshot` run on every node, which matters because a node's dead letters and data are its own.
 
 A node is named by its cluster id, or by its admin address outside a cluster. A node that cannot be reached or refuses the command is reported on stderr after the output of the others, and `ctl` exits with status 1.
 
@@ -96,7 +98,7 @@ The Topics and Queues rates are deltas of the cumulative `published` and `delive
 | Console | Type a command and press `Enter`; `↑`/`↓` browse command history; `PgUp`/`PgDn` scroll output; `Esc` returns to Overview; `Ctrl+L` clears output; `Ctrl+C` quits |
 | Anywhere | `r` refreshes immediately |
 
-The console accepts the same commands as `arteria ctl`, without repeating `arteria ctl` or the connection flags: `status`, `topics`, `subscriptions`, `clients`, `logs`, `peek`, `dlq`, `redrive`, `purge`, `snapshot`; plus `help`, `refresh`, `clear` and `quit`. It prints errors inline and keeps the last 2,000 output lines.
+The console accepts the same commands as `arteria ctl`, without repeating `arteria ctl` or the connection flags: `status`, `topics`, `subscriptions`, `clients`, `logs`, `peek`, `dlq`, `redrive`, `purge`, `replay`, `snapshot`; plus `help`, `refresh`, `clear` and `quit`. It prints errors inline and keeps the last 2,000 output lines.
 
 ### Container example
 
@@ -134,4 +136,4 @@ Captured from a live broker with three topics, three subscriptions, four connect
 
 ## Tests
 
-`broker/admin_tests.blood` covers request parsing, open and protected routes, clients/logs reporting, log rotation/filtering, peek/redrive/purge, snapshots and the disk alarm. `ctl/ctl_tests.blood` covers `ctl` arguments, merging and the admin client; `tui/tui_tests.blood` covers argument parsing, rate sampling and history bounds, console quoting/wrapping, and headless rendering of every view, including charts and the virtual command line.
+`broker/admin_tests.blood` covers request parsing, open and protected routes, clients/logs reporting, log rotation/filtering, peek/redrive/purge, subscription replay, snapshots and the disk alarm. `ctl/ctl_tests.blood` covers `ctl` arguments, merging and the admin client; `tui/tui_tests.blood` covers argument parsing, rate sampling and history bounds, console quoting/wrapping, and headless rendering of every view, including charts and the virtual command line.

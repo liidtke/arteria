@@ -1,0 +1,386 @@
+using System.Collections.Concurrent;
+using System.Net.Sockets;
+using Arteria.Wire;
+
+namespace Arteria;
+
+/// <summary>Connection settings for one broker node.</summary>
+public sealed class ConnectionOptions
+{
+    public string Host { get; set; } = "127.0.0.1";
+    public int Port { get; set; } = 5680;
+    public string Name { get; set; } = "arteria-client";
+    public string Token { get; set; } = "";
+    public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
+
+    public static ConnectionOptions Default => new();
+
+    public ConnectionOptions Clone() => new()
+    {
+        Host = Host,
+        Port = Port,
+        Name = Name,
+        Token = Token,
+        ConnectTimeout = ConnectTimeout,
+    };
+}
+
+/// <summary>Options for the reconnecting Arteria client.</summary>
+public sealed class ClientOptions
+{
+    public ConnectionOptions Connection { get; set; } = ConnectionOptions.Default;
+    public IList<string> Nodes { get; set; } = new List<string>();
+    public TimeSpan ReconnectMin { get; set; } = TimeSpan.FromMilliseconds(200);
+    public TimeSpan ReconnectMax { get; set; } = TimeSpan.FromSeconds(10);
+    public int MaxBatch { get; set; } = 256;
+    public Action<string>? Log { get; set; } = null;
+
+    public static ClientOptions Default => new();
+}
+
+public static class Nodes
+{
+    public static (string Host, int Port) Parse(string node)
+    {
+        var i = node.LastIndexOf(':');
+        if (i > 0 && int.TryParse(node[(i + 1)..], out var port) && port > 0 && port < 65536)
+        {
+            return (node[..i], port);
+        }
+        throw new ArgumentException($"node '{node}' must be host:port", nameof(node));
+    }
+
+    public static IReadOnlyList<(string Host, int Port)> OfOptions(ClientOptions options)
+    {
+        if (options.Nodes.Count == 0)
+        {
+            return new[] { (options.Connection.Host, options.Connection.Port) };
+        }
+        return options.Nodes.Select(Parse).ToList();
+    }
+}
+
+/// <summary>The broker refused a request, or the connection failed.</summary>
+public sealed class BrokerException : Exception
+{
+    public Code Code { get; }
+
+    public BrokerException(Code code, string text) : base(text)
+    {
+        Code = code;
+    }
+}
+
+/// <summary>Throw from a subscribe handler to dead-letter instead of retrying.</summary>
+public class DeadLetterException : Exception
+{
+    public DeadLetterException(string reason) : base(reason)
+    {
+        Reason = reason;
+    }
+
+    public string Reason { get; }
+}
+
+public sealed record Session(uint MaxFrame, uint MaxInflight, TimeSpan Heartbeat);
+
+/// <summary>
+/// One TCP connection to the broker. Requests are matched to replies by correlation id; the
+/// broker's PINGs are answered, and the connection fails after three heartbeats without a frame.
+/// </summary>
+public sealed class Connection : IAsyncDisposable
+{
+    private readonly TcpClient _client;
+    private readonly NetworkStream _stream;
+    private readonly Session _session;
+    private readonly ConcurrentDictionary<uint, TaskCompletionSource<Body>> _pending = new();
+    private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly CancellationTokenSource _stop = new();
+    private readonly TaskCompletionSource<Exception> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private uint _nextCorr;
+    private Action<Delivery> _onDelivery = _ => { };
+    private Action<Code, string> _onError = (_, _) => { };
+
+    private Connection(TcpClient client, NetworkStream stream, Session session)
+    {
+        _client = client;
+        _stream = stream;
+        _session = session;
+    }
+
+    public Session Session => _session;
+    public Task<Exception> Closed => _closed.Task;
+    public bool IsOpen => !_closed.Task.IsCompleted;
+
+    public Action<Delivery> OnDelivery
+    {
+        set => _onDelivery = value ?? (_ => { });
+    }
+
+    public Action<Code, string> OnError
+    {
+        set => _onError = value ?? ((_, _) => { });
+    }
+
+    private void Fail(Exception e)
+    {
+        if (!_closed.TrySetResult(e))
+        {
+            return;
+        }
+        _stop.Cancel();
+        foreach (var pair in _pending)
+        {
+            if (_pending.TryRemove(pair.Key, out var tcs))
+            {
+                tcs.TrySetException(e);
+            }
+        }
+        try { _client.Dispose(); } catch { }
+    }
+
+    private async Task WriteAsync(Frame frame)
+    {
+        var bytes = WireCodec.Encode(frame);
+        await _writeLock.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await _stream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+        }
+        finally
+        {
+            _writeLock.Release();
+        }
+    }
+
+    private async Task DispatchAsync(Frame frame)
+    {
+        switch (frame.Body)
+        {
+            case Ping:
+                await WriteAsync(new Frame(frame.Corr, new Pong())).ConfigureAwait(false);
+                break;
+            case Deliver d:
+                _onDelivery(d.Delivery);
+                break;
+            case Close c when frame.Corr == 0:
+                Fail(new BrokerException((Code)c.Code, $"broker closed the connection: {c.Text}"));
+                break;
+            default:
+                if (_pending.TryRemove(frame.Corr, out var tcs))
+                {
+                    tcs.TrySetResult(frame.Body);
+                }
+                else if (frame.Body is Error error)
+                {
+                    _onError(error.Code, error.Text);
+                }
+                break;
+        }
+    }
+
+    private async Task ReadLoopAsync()
+    {
+        var buf = new byte[65536];
+        var count = 0;
+        var silence = _session.Heartbeat * 3.0;
+        try
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                var n = WireCodec.FrameLen(buf, count, _session.MaxFrame);
+                if (n is not null)
+                {
+                    var frame = WireCodec.DecodeAt(buf, 0, n.Value);
+                    Buffer.BlockCopy(buf, n.Value, buf, 0, count - n.Value);
+                    count -= n.Value;
+                    await DispatchAsync(frame).ConfigureAwait(false);
+                    continue;
+                }
+                if (count == buf.Length)
+                {
+                    Array.Resize(ref buf, buf.Length * 2);
+                }
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+                timeout.CancelAfter(silence);
+                var got = await _stream.ReadAsync(buf.AsMemory(count), timeout.Token).ConfigureAwait(false);
+                if (got == 0)
+                {
+                    throw new BrokerException(Code.Protocol, "broker closed the connection");
+                }
+                count += got;
+            }
+        }
+        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+        {
+            Fail(new BrokerException(Code.Protocol, "no frame from the broker in three heartbeats"));
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+        }
+    }
+
+    private void Start()
+    {
+        _ = Task.Run(ReadLoopAsync);
+    }
+
+    /// <summary>
+    /// Writes <paramref name="body"/> as a request and returns a task for its reply. Awaiting the
+    /// outer task waits only until the frame is written; awaiting the inner task waits for the
+    /// broker's reply.
+    /// </summary>
+    public async Task<Task<Body>> SendRequestAsync(Body body)
+    {
+        if (_closed.Task.IsCompleted)
+        {
+            throw _closed.Task.Result;
+        }
+        uint corr;
+        do
+        {
+            corr = Interlocked.Increment(ref _nextCorr);
+        } while (corr == 0);
+        var tcs = new TaskCompletionSource<Body>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _pending[corr] = tcs;
+        try
+        {
+            var bytes = WireCodec.Encode(new Frame(corr, body));
+            await _writeLock.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                await _stream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
+        }
+        catch (Exception e)
+        {
+            _pending.TryRemove(corr, out _);
+            Fail(e);
+            throw;
+        }
+
+        return ReplyAsync(tcs);
+    }
+
+    private async Task<Body> ReplyAsync(TaskCompletionSource<Body> tcs)
+    {
+        var body = await tcs.Task.ConfigureAwait(false);
+        if (body is Error error)
+        {
+            throw new BrokerException(error.Code, error.Text);
+        }
+        return body;
+    }
+
+    public async Task<Body> RequestAsync(Body body)
+    {
+        var reply = await SendRequestAsync(body).ConfigureAwait(false);
+        return await reply.ConfigureAwait(false);
+    }
+
+    public async Task SendAsync(Body body)
+    {
+        if (_closed.Task.IsCompleted)
+        {
+            throw _closed.Task.Result;
+        }
+        try
+        {
+            await WriteAsync(new Frame(0, body)).ConfigureAwait(false);
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+            throw;
+        }
+    }
+
+    public async Task PingAsync()
+    {
+        var reply = await RequestAsync(new Ping()).ConfigureAwait(false);
+        if (reply is not Pong)
+        {
+            throw new BrokerException(Code.Protocol, $"expected PONG, got {reply.GetType().Name}");
+        }
+    }
+
+    public async Task CloseAsync()
+    {
+        if (IsOpen)
+        {
+            try
+            {
+                _ = await RequestAsync(new Close(0, "")).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        Fail(new BrokerException(Code.Protocol, "connection closed"));
+        await Task.CompletedTask.ConfigureAwait(false);
+    }
+
+    public ValueTask DisposeAsync() => new(CloseAsync());
+
+    public static async Task<Connection> ConnectAsync(ConnectionOptions options, CancellationToken cancel = default)
+    {
+        var client = new TcpClient { NoDelay = true };
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
+            timeout.CancelAfter(options.ConnectTimeout);
+            await client.ConnectAsync(options.Host, options.Port, timeout.Token).ConfigureAwait(false);
+            var stream = client.GetStream();
+            var hello = WireCodec.Encode(new Frame(1, new Hello(WireConstants.Version, 0, options.Name, options.Token)));
+            await stream.WriteAsync(hello, timeout.Token).ConfigureAwait(false);
+
+            var buf = new byte[(int)WireConstants.MaxPreauthFrame];
+            var count = 0;
+            Frame? frame = null;
+            while (frame is null)
+            {
+                var n = WireCodec.FrameLen(buf, count, WireConstants.MaxPreauthFrame);
+                if (n is not null)
+                {
+                    frame = WireCodec.DecodeAt(buf, 0, n.Value);
+                    break;
+                }
+                var got = await stream.ReadAsync(buf.AsMemory(count), timeout.Token).ConfigureAwait(false);
+                if (got == 0)
+                {
+                    throw new BrokerException(Code.Protocol, "broker closed the connection during HELLO");
+                }
+                count += got;
+            }
+
+            switch (frame.Body)
+            {
+                case Welcome welcome:
+                    var session = new Session(
+                        welcome.MaxFrame,
+                        welcome.MaxInflight,
+                        TimeSpan.FromMilliseconds(welcome.HeartbeatMs));
+                    var c = new Connection(client, stream, session);
+                    c.Start();
+                    return c;
+                case Error error:
+                    throw new BrokerException(error.Code, error.Text);
+                case Close close:
+                    var code = Enum.IsDefined(typeof(Code), close.Code) ? (Code)close.Code : Code.Protocol;
+                    throw new BrokerException(code, $"broker closed the connection: {close.Text}");
+                default:
+                    throw new BrokerException(Code.Protocol, $"expected WELCOME, got {frame.Body.GetType().Name}");
+            }
+        }
+        catch
+        {
+            client.Dispose();
+            throw;
+        }
+    }
+}

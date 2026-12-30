@@ -52,6 +52,8 @@ pub struct Session {
     priv interest: u8 = 0,
     /// Outbox reached `max_outbox_bytes`: the server stops reading until it drains below half.
     priv paused: bool = false,
+    /// Accepted while the broker was at its connection limit: answer `HELLO` with `CLOSE(Busy)`.
+    priv busy: bool = false,
 }
 
 /// How long a frame may take to arrive once it started: a client that trickles bytes cannot
@@ -76,6 +78,12 @@ priv fn ms(n: u32) -> u64 {
 /// Whether the session's outbox is over the high-water mark and reads are paused.
 pub fn Session.outbox_paused(s: Session) -> bool {
     s.paused
+}
+
+/// Marks a connection accepted while the broker is over its connection limit or disk watermark to
+/// be shed with `CLOSE(Busy)` at `HELLO`.
+pub fn Session.mark_busy(mut s: Session) {
+    s.busy = true
 }
 
 /// Updates the outbox high/low-water state after sending or flushing: pause at
@@ -124,6 +132,11 @@ priv fn heartbeat_ms(s: Session, cfg: Config) -> u32 {
 priv fn greet(mut s: Session, cfg: Config, corr: u32, move body: arteria.wire.Body) {
     match move body {
         .Hello { version, features, name, token } => {
+            if s.busy {
+                reply(mut s, corr, .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" })
+                s.phase = .Closing
+                return
+            }
             if version != arteria.wire.VERSION {
                 refuse(mut s, corr, arteria.wire.Error.new(.UnsupportedVersion, "broker speaks version ${arteria.wire.VERSION}"))
                 return

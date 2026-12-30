@@ -4,6 +4,7 @@
 ///               record: len u32 | crc32c u32 | payload
 ///               payload: seq u64 | kind u8 | topic str | partition u16 | offset u64
 ///                        and for kind 2 (failed): attempts u16 | due_ms u64 | dead u8
+///                        (kind 3 is a replay reset whose offset is the new floor)
 ///   state.snap  magic "ARTS" | version u16 | reserved u16 | seq u64 | streams u16
 ///               per stream: topic str | partition u16 | floor u64
 ///                           | done u32 count, (from u64, to u64) spans | failed u32 count,
@@ -28,6 +29,7 @@ priv const SNAP_VERSION: u16 = 2
 priv const JOURNAL_HEADER_LEN: u64 = 16
 priv const KIND_DONE: u8 = 1
 priv const KIND_FAILED: u8 = 2
+priv const KIND_RESET: u8 = 3
 
 /// A checkpoint is due once the journal holds this many bytes.
 pub const CHECKPOINT_BYTES: u64 = 4_194_304
@@ -55,6 +57,8 @@ pub struct State {
     /// Journal file size.
     priv size: u64,
     priv dirty: bool,
+    /// Highest sequence number a successful fsync covered.
+    priv durable_seq: u64 = 0,
     priv scratch: std.bytes.Bytes,
     /// Topic and partition of each stream index in the changes, from `set_streams`.
     priv names: Vec<(str, u16)>,
@@ -136,6 +140,12 @@ priv fn apply_failed(mut b: Building, f: FailState) {
     b.failed.insert(f.offset, f)
 }
 
+priv fn apply_reset(mut b: Building, floor: u64) {
+    b.floor = floor
+    b.done.clear()
+    b.failed.clear()
+}
+
 priv fn read_snapshot(path: str, mut all: Vec<Building>, mut index: Map<str, u64>) -> u64 needs { std.sys.Fs } fails { StateError } {
     let raw = try { std.sys.Fs.read(path)? } catch { e => fail io(e) }
     if raw.len() < 22 { fail .Corrupt("state.snap: cut short") }
@@ -213,6 +223,8 @@ priv fn replay_journal(raw: [u8], snap_seq: u64, mut all: Vec<Building>, mut ind
                 let due_ms = r.u64_be() ?? fail .Corrupt(bad)
                 let dead = (r.u8() ?? fail .Corrupt(bad)) != 0
                 apply_failed(mut b, FailState { offset, attempts, due_ms, dead })
+            } else if kind == KIND_RESET {
+                apply_reset(mut b, offset)
             } else {
                 fail .Corrupt("state.log: unknown record kind $kind")
             }
@@ -280,7 +292,7 @@ pub fn State.open(dir: str) -> Opened needs { std.sys.Fs } fails { StateError } 
         arteria.fsio.close(fd)
         fail e
     }
-    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, scratch: std.bytes.Bytes.new(), names: [] }
+    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, durable_seq: seq, scratch: std.bytes.Bytes.new(), names: [] }
     Opened { state, streams: finished(move all) }
 }
 
@@ -343,6 +355,13 @@ pub fn State.append(mut st: State, changes: [Change]) needs { std.sys.Fs } fails
                 st.scratch.push_u64_be(due_ms)
                 st.scratch.push_byte(if dead { 1 } else { 0 })
             },
+            .Reset { stream, floor } => {
+                let entry = st.names.get_view(stream) ?? fail .Corrupt("change for unnamed stream $stream")
+                st.scratch.push_byte(KIND_RESET)
+                put_str(mut st.scratch, entry.0)
+                st.scratch.push_u16_be(entry.1)
+                st.scratch.push_u64_be(floor)
+            },
         }
         let len = st.scratch.len() - start - 8
         let crc = std.hash.crc32c(st.scratch.view_of()[start + 8..])
@@ -372,9 +391,23 @@ pub fn State.unsynced(st: State) -> Option<i32> {
     if st.dirty { .Some(st.fd) } else { .None }
 }
 
+/// The descriptor and sequence number a background flush would cover, or `.None` when clean.
+/// More changes may be appended while the flush runs; `synced_to` with this sequence number
+/// records its completion without treating those newer changes as durable.
+pub fn State.sync_point(st: State) -> Option<(i32, u64)> {
+    if st.dirty { .Some((st.fd, st.seq)) } else { .None }
+}
+
+/// Records that everything up to sequence `seq` is durable.
+pub fn State.synced_to(mut st: State, seq: u64) {
+    st.durable_seq = std.num.max(st.durable_seq, seq)
+    if st.durable_seq >= st.seq { st.dirty = false }
+}
+
 /// Records that the descriptor from `unsynced` was flushed.
 pub fn State.mark_synced(mut st: State) {
     st.dirty = false
+    st.durable_seq = st.seq
 }
 
 /// Whether the journal is large enough to fold into a snapshot.
@@ -427,4 +460,5 @@ pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.F
     st.dirty = true
     sync_fd(st.fd)?
     st.dirty = false
+    st.durable_seq = st.seq
 }

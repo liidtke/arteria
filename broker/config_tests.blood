@@ -42,9 +42,11 @@ test "topics, subscriptions and limits are read" {
         disk_free_limit = 0
         [defaults]
         partitions = 4
+        min_age_ms = 180000000
         [[topic]]
         name = "A"
         partitions = 2
+        min_age_ms = 3600000
         [[subscription]]
         name = "s"
         topics = ["A"]
@@ -57,7 +59,8 @@ test "topics, subscriptions and limits are read" {
     assert cfg.sync == .Off
     assert cfg.max_inflight == 10 && cfg.partitions == 4
     assert cfg.max_outbox_bytes == 4096 && cfg.disk_free_limit == 0
-    assert cfg.topics == [TopicConfig { name: "A", partitions: 2 }]
+    assert cfg.min_age_ms == 180000000
+    assert cfg.topics == [TopicConfig { name: "A", partitions: 2, min_age_ms: 3600000 }]
     assert cfg.subscriptions[0].mode == .Ordered
     assert cfg.subscriptions[0].retry.max_attempts == 3
     assert cfg.subscriptions[0].retry.backoff == .Fixed
@@ -83,6 +86,7 @@ test "bad values are refused with the key named" {
     assert refusal("[[token]]\nname = \"a\"\nsha256 = \"abc\"").contains("sha256")
     assert refusal("[[topic]]\nname = \"..\"").contains("name")
     assert refusal("[[subscription]]\nname = \"s\"").contains("topics")
+    assert refusal("[defaults]\nmin_age_ms = \"x\"").contains("min_age_ms")
     assert refusal("x = ").contains("line 1")
 }
 

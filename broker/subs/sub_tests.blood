@@ -67,6 +67,28 @@ test "the floor moves over acked offsets only when there is no gap" {
     assert sub.lag(0) == 2
 }
 
+test "replay rewinds a stream and discards done and in-flight state" {
+    let sub = shared(5)
+    let tag: u64 = 1
+    sub.attach(1, 10)
+    let got = sub.pump(0, mut tag)
+    for a in got {
+        assert sub.ack(a.tag, 1)
+    }
+    assert sub.floor(0) == 5 && sub.lag(0) == 0
+    let floors: Vec<u64> = [2]
+    assert sub.replay(floors.view_of())
+    assert sub.floor(0) == 2 && sub.lag(0) == 3 && sub.retrying() == 0
+    assert sub.take_changes().is_empty()
+    sub.attach(2, 10)
+    let again = sub.pump(0, mut tag)
+    assert offsets(again) == [2, 3, 4]
+    assert again[0].attempt == 1
+    // A delivery in flight blocks another replay until it is settled.
+    let blocked: Vec<u64> = [1]
+    assert !sub.replay(blocked.view_of())
+}
+
 test "a nack retries after the backoff, then dead-letters after max_attempts" {
     let sub = shared(1)
     let tag: u64 = 1

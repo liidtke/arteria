@@ -124,8 +124,10 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
 
   member _.IsOpen = not closed.Task.IsCompleted
 
-  /// Sends `body` and waits for the broker's reply. An ERROR reply raises BrokerError.
-  member _.Request(body: Body) : Task<Body> =
+  /// Writes `body` as a request and returns the task for its reply. Awaiting the outer task waits
+  /// only until the frame is written; awaiting the inner task waits for the broker's reply. A
+  /// caller sends several requests in order by awaiting each outer task before starting the next.
+  member _.SendRequest(body: Body) : Task<Task<Body>> =
     task {
       if closed.Task.IsCompleted then raise closed.Task.Result
 
@@ -140,15 +142,31 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
       pending[corr] <- tcs
 
       try
-        do! write { corr = corr; body = body }
+        let bytes = encode { corr = corr; body = body }
+        do! writeLock.WaitAsync()
+
+        try
+          do! stream.WriteAsync(bytes, 0, bytes.Length)
+        finally
+          writeLock.Release() |> ignore
       with e ->
         pending.TryRemove corr |> ignore
         fail e
         raise e
 
-      match! tcs.Task with
-      | Error(code, text) -> return raise (BrokerError(code, text))
-      | reply -> return reply
+      return
+        task {
+          match! tcs.Task with
+          | Error(code, text) -> return raise (BrokerError(code, text))
+          | reply -> return reply
+        }
+    }
+
+  /// Sends `body` and waits for the broker's reply. An ERROR reply raises BrokerError.
+  member this.Request(body: Body) : Task<Body> =
+    task {
+      let! reply = this.SendRequest body
+      return! reply
     }
 
   /// Sends `body` with corr 0: the broker answers only if it fails (to `OnError`).
@@ -224,6 +242,14 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
           c.Start()
           return c
         | Error(code, text) -> return raise (BrokerError(code, text))
+        | Close(code, text) ->
+          let code =
+            if Enum.IsDefined(typeof<Code>, code) then
+              LanguagePrimitives.EnumOfValue<uint16, Code> code
+            else
+              Code.Protocol
+
+          return raise (BrokerError(code, $"broker closed the connection: {text}"))
         | other -> return raise (BrokerError(Code.Protocol, $"expected WELCOME, got {other}"))
       with e ->
         client.Dispose()

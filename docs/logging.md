@@ -145,6 +145,7 @@ Trace fields are added as `"traceId"`, `"spanId"`, `"traceFlags"` when the event
 | `arteria.client.refused` | warn | `client refused` | `arteria.conn.id` |
 | `arteria.topic.declared` | info | `topic declared` | `arteria.topic.name`, `arteria.topic.partitions`, `arteria.token.name` |
 | `arteria.subscription.declared` | info | `subscription declared` | `arteria.subscription.name`, `arteria.subscription.topics`, `arteria.subscription.mode`, `arteria.token.name` |
+| `arteria.subscription.replayed` | info | `subscription replayed` | `arteria.subscription.name`, `arteria.replay.earliest`, `arteria.replay.from_ms`, `arteria.replay.now_ms`, plus admin request trace context when present |
 | `arteria.message.dead_lettered` | warn | `dead-lettered` | `arteria.subscription.name`, `arteria.topic.name`, `arteria.partition.index`, `arteria.offset`, `arteria.attempts`, `arteria.reason`, plus `traceparent` from the message when present |
 | `arteria.message.expired` | warn | `expired by max_age` | `arteria.topic.name`, `arteria.records` |
 | `arteria.dead_letters.redriven` | info | `dead letters redriven` | `arteria.subscription.name`, `arteria.count`, plus admin request trace context when present |
@@ -171,14 +172,14 @@ Trace fields are added as `"traceId"`, `"spanId"`, `"traceFlags"` when the event
 
 The catalog is also defined in `broker/log.blood` as `EVENT_*` constants and `LOG_EVENTS`. `arteria.serve.stopped` is emitted by `main` after `serve` returns and the exporter has shut down, so it goes to stderr only; all events while the broker runs are kept in `/api/logs` and exported when OTLP is enabled.
 
-Attribute keys are stable: `arteria.conn.id`, `arteria.client.name`, `arteria.token.name`, `arteria.topic.name`, `arteria.topic.partitions`, `arteria.subscription.name`, `arteria.subscription.topics`, `arteria.subscription.mode`, `arteria.partition.index`, `arteria.offset`, `arteria.attempts`, `arteria.reason`, `arteria.records`, `arteria.count`, `arteria.path`, `arteria.bytes`, `arteria.addr`, `arteria.admin.addr`, `arteria.data_dir`, `arteria.node.id`, `arteria.timeout_ms`, `arteria.rollback_error`, `error.message`.
+Attribute keys are stable: `arteria.conn.id`, `arteria.client.name`, `arteria.token.name`, `arteria.topic.name`, `arteria.topic.partitions`, `arteria.subscription.name`, `arteria.subscription.topics`, `arteria.subscription.mode`, `arteria.replay.earliest`, `arteria.replay.from_ms`, `arteria.replay.now_ms`, `arteria.partition.index`, `arteria.offset`, `arteria.attempts`, `arteria.reason`, `arteria.records`, `arteria.count`, `arteria.path`, `arteria.bytes`, `arteria.addr`, `arteria.admin.addr`, `arteria.data_dir`, `arteria.node.id`, `arteria.timeout_ms`, `arteria.rollback_error`, `error.message`.
 
 ## Trace correlation
 
 The broker does not create spans yet, but it preserves W3C trace context supplied by callers:
 
 - **Messages:** put a W3C `traceparent` header on a message (`00-<32 lowercase hex trace-id>-<16 lowercase hex span-id>-<2 lowercase hex flags>`). Message headers are `str -> str` in the wire protocol, so no protocol change is needed. When the message is dead-lettered, `arteria.message.dead_lettered` carries the same `traceId`/`spanId`/`flags`. The header is kept on the dead-letter copy and survives redrive.
-- **Admin HTTP:** send `traceparent: ...` on a request to the admin server. `arteria.admin.refused` and events caused by redrive, purge or snapshot carry its trace context. Duplicate or malformed `traceparent` headers are ignored.
+- **Admin HTTP:** send `traceparent: ...` on a request to the admin server. `arteria.admin.refused` and events caused by redrive, purge, replay or snapshot carry its trace context. Duplicate or malformed `traceparent` headers are ignored.
 - Invalid, all-zero, uppercase or absent headers are ignored silently; events without context omit trace fields.
 - Session and declare events (connect, declare) have no trace context until a protocol revision adds optional trace headers to `HELLO`/`DECLARE_*`.
 

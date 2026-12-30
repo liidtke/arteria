@@ -100,8 +100,14 @@ let private keyed (text: string) (key: string) =
 
 type private PerPid = { mutable cpu: int64; mutable rb: int64; mutable wb: int64 }
 
-let runSampler (cgroup: string) (intervalMs: int) (device: string) =
-  let cgDir = "/sys/fs/cgroup" + cgroup
+let runSampler (cgroups: string) (intervalMs: int) (devices: string) =
+  // A cluster has one cgroup per node and its nodes can sit on different drives; both
+  // arguments are comma-separated there and hold one entry on a single broker.
+  let cgDirs =
+    cgroups.Split(',', StringSplitOptions.RemoveEmptyEntries)
+    |> Array.map (fun c -> "/sys/fs/cgroup" + c)
+
+  let devices = devices.Split(',', StringSplitOptions.RemoveEmptyEntries)
   let seen = Dictionary<int, PerPid>()
   let marks = new BlockingCollection<string>()
 
@@ -117,9 +123,12 @@ let runSampler (cgroup: string) (intervalMs: int) (device: string) =
 
   let sample (label: string) =
     let pids =
-      match tryRead (cgDir + "/cgroup.procs") with
-      | Some t -> t.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.map int
-      | None -> [||]
+      cgDirs
+      |> Array.collect (fun dir ->
+        match tryRead (dir + "/cgroup.procs") with
+        | Some t -> t.Split('\n', StringSplitOptions.RemoveEmptyEntries) |> Array.map int
+        | None -> [||])
+      |> Array.distinct
 
     let mutable rss = 0L
     let mutable threads = 0
@@ -149,22 +158,47 @@ let runSampler (cgroup: string) (intervalMs: int) (device: string) =
 
     let sum f = seen.Values |> Seq.sumBy f
     let sumIo f = if seen.Values |> Seq.exists (fun p -> f p < 0L) then -1L else sum f
-    let cpuStat = tryRead (cgDir + "/cpu.stat") |> Option.defaultValue ""
-    let ioStat = tryRead (cgDir + "/io.stat") |> Option.defaultValue ""
+
+    let cgCpuUsec =
+      cgDirs
+      |> Array.sumBy (fun dir ->
+        let cpuStat = tryRead (dir + "/cpu.stat") |> Option.defaultValue ""
+
+        cpuStat.Split('\n')
+        |> Array.tryPick (fun l -> if l.StartsWith "usage_usec " then Some(int64 (l.Substring 11)) else None)
+        |> Option.defaultValue 0L)
+
     let ioSum key =
-      ioStat.Split('\n', StringSplitOptions.RemoveEmptyEntries)
-      |> Array.sumBy (fun l -> keyed l key |> Option.defaultValue 0L)
-    let memStat = tryRead (cgDir + "/memory.stat") |> Option.defaultValue ""
+      cgDirs
+      |> Array.sumBy (fun dir ->
+        let ioStat = tryRead (dir + "/io.stat") |> Option.defaultValue ""
+
+        ioStat.Split('\n', StringSplitOptions.RemoveEmptyEntries)
+        |> Array.sumBy (fun l -> keyed l key |> Option.defaultValue 0L))
 
     let anon =
-      memStat.Split '\n'
-      |> Array.tryPick (fun l -> if l.StartsWith "anon " then Some(int64 (l.Substring 5)) else None)
-      |> Option.defaultValue 0L
+      cgDirs
+      |> Array.sumBy (fun dir ->
+        let memStat = tryRead (dir + "/memory.stat") |> Option.defaultValue ""
 
-    let dev =
-      (tryRead $"/sys/block/{device}/stat" |> Option.defaultValue "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+        memStat.Split '\n'
+        |> Array.tryPick (fun l -> if l.StartsWith "anon " then Some(int64 (l.Substring 5)) else None)
+        |> Option.defaultValue 0L)
 
-    let devAt i = if dev.Length > i then int64 dev[i] else 0L
+    let cgMemBytes =
+      cgDirs
+      |> Array.sumBy (fun dir ->
+        tryRead (dir + "/memory.current")
+        |> Option.map (fun t -> int64 (t.Trim()))
+        |> Option.defaultValue 0L)
+
+    let devSum i =
+      devices
+      |> Array.sumBy (fun device ->
+        let dev =
+          (tryRead $"/sys/block/{device}/stat" |> Option.defaultValue "").Split(' ', StringSplitOptions.RemoveEmptyEntries)
+
+        if dev.Length > i then int64 dev[i] else 0L)
 
     { label = label
       unixMs = unixMs ()
@@ -174,16 +208,13 @@ let runSampler (cgroup: string) (intervalMs: int) (device: string) =
       writeBytes = sumIo _.wb
       procs = live
       threads = threads
-      cgCpuUsec =
-        cpuStat.Split('\n')
-        |> Array.tryPick (fun l -> if l.StartsWith "usage_usec " then Some(int64 (l.Substring 11)) else None)
-        |> Option.defaultValue 0L
+      cgCpuUsec = cgCpuUsec
       cgReadBytes = ioSum "rbytes"
       cgWriteBytes = ioSum "wbytes"
-      cgMemBytes = tryRead (cgDir + "/memory.current") |> Option.map (fun t -> int64 (t.Trim())) |> Option.defaultValue 0L
+      cgMemBytes = cgMemBytes
       cgAnonBytes = anon
-      devWriteSectors = devAt 6
-      devFlushes = devAt 15 }
+      devWriteSectors = devSum 6
+      devFlushes = devSum 15 }
 
   Console.Out.WriteLine header
   Console.Out.Flush()

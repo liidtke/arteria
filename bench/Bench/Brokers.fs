@@ -13,12 +13,24 @@ type Kind =
   | Arteria
   /// sync = "interval" (the default): confirm once written, fsync every 100 ms, like RabbitMQ classic queues.
   | ArteriaInterval
-  /// Three nodes on this machine (docs/cluster.md) with sync = "interval", in one cgroup.
-  /// Clients spread over the nodes, so most publishes and deliveries take a forwarding hop.
+  /// Three nodes on this machine (docs/cluster.md) with sync = "interval", each in its own
+  /// cgroup. Clients spread over the nodes, so most publishes and deliveries take a forwarding hop.
   | ArteriaCluster
   | RabbitClassic
+  | Kafka
+  /// Three Kafka brokers in one KRaft cluster, each in its own container and cgroup.
+  | KafkaCluster
 
-  member k.IsArteriaBroker = (k <> RabbitClassic)
+  member k.IsArteriaBroker =
+    match k with
+    | Arteria
+    | ArteriaInterval
+    | ArteriaCluster -> true
+    | RabbitClassic
+    | Kafka
+    | KafkaCluster -> false
+
+  member k.IsKafkaBroker = k = Kafka || k = KafkaCluster
 
   /// The broker's `sync` setting.
   member k.Sync = if k = Arteria then "group" else "interval"
@@ -29,24 +41,68 @@ type Kind =
     | ArteriaInterval -> "arteria-interval"
     | ArteriaCluster -> "arteria-cluster"
     | RabbitClassic -> "rabbitmq-classic"
+    | Kafka -> "kafka"
+    | KafkaCluster -> "kafka-cluster"
 
 type Settings =
   { /// The prebuilt broker binary.
     binary: string
     /// Root of every data directory this run creates (on /home, never tmpfs).
     dataRoot: string
+    /// Three roots for cluster nodes, one per node (may be on different drives). With no
+    /// `--cluster-drives` all three are `dataRoot`.
+    clusterDrives: string list
     /// bench/ in the repository, for rabbitmq/90-bench.conf.
     benchDir: string
     /// Where results go (default bench/results).
-    results: string }
+    results: string
+    /// CPU quota for each broker/node cgroup (`0` = unlimited).
+    cpus: int
+    /// Memory limit for each broker/node cgroup in MiB (`0` = unlimited).
+    memoryMb: int }
 
 let ArteriaPort = 25680
 let RabbitPort = 25672
 let RabbitImage = "docker.io/library/rabbitmq:management"
 let RabbitContainer = "arteria-bench-rabbit"
 let RabbitVolume = "arteria-bench-rabbit-data"
+let KafkaPort = 25692
+let KafkaControllerPort = 25693
+let KafkaImage = "docker.io/apache/kafka:4.4.0"
+let KafkaContainer = "arteria-bench-kafka"
+let KafkaVolume = "arteria-bench-kafka-data"
+let KafkaClusterNodes = 3
+/// Cluster node i listens for clients on base + 2*i and for the KRaft controller on + 1.
+let KafkaClusterBasePort = 25702
+let kafkaClusterClientPort (i: int) = KafkaClusterBasePort + 2 * i
+let kafkaClusterControllerPort (i: int) = kafkaClusterClientPort i + 1
+let kafkaClusterName (i: int) = $"arteria-bench-kafka-{i + 1}"
+let KafkaClusterNames = [ for i in 0 .. KafkaClusterNodes - 1 -> kafkaClusterName i ]
+/// Partitions per topic. Six matches the six-CPU broker budget and lets four drain
+/// consumers (the bench's DrainConsumers) share the work.
+let KafkaPartitions = 6
 let Token = "secret"
 let TokenSha = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
+
+/// systemd-run properties that place the same CPU and memory limits on Arteria's cgroup
+/// that the containers get from podman.
+let private systemdLimitArgs (s: Settings) =
+  [ if s.cpus > 0 then
+      yield "-p"
+      yield sprintf "CPUQuota=%d%%" (s.cpus * 100)
+    if s.memoryMb > 0 then
+      yield "-p"
+      yield $"MemoryMax={s.memoryMb}M" ]
+
+let private containerLimitArgs (s: Settings) =
+  [ if s.cpus > 0 then
+      yield "--cpus"
+      yield string s.cpus
+    if s.memoryMb > 0 then
+      yield "--memory"
+      yield $"{s.memoryMb}m"
+      yield "--memory-swap"
+      yield $"{s.memoryMb}m" ]
 
 /// The cluster's nodes and their client ports; node a listens on ArteriaPort.
 let ClusterNodes = [ "a"; "b"; "c" ]
@@ -60,16 +116,16 @@ let clientPort (kind: Kind) (i: int) =
 
 type Running =
   { kind: Kind
-    /// cgroup v2 path (under /sys/fs/cgroup) that holds every broker process.
+    /// Comma-separated cgroup v2 paths (under /sys/fs/cgroup), one per broker/node.
     cgroup: string
     pid: int
     port: int
-    /// Host path of the broker's data, for du.
-    dataPath: string
+    /// Host paths of the broker's data, one per node, for du.
+    dataPaths: string list
     /// Wall time from launch to the first accepted TCP connection (on a cluster, on every node).
     startupMs: float
-    /// The process systemd-run started: the broker, or on a cluster the shell around its nodes.
-    proc: Process option }
+    /// The processes systemd-run started (none for containers).
+    procs: Process list }
 
 let private cgroupOf (pid: int) =
   File.ReadAllText($"/proc/{pid}/cgroup").Trim().Split('\n')
@@ -101,7 +157,9 @@ declare = true
 
   path
 
-let clusterDataDir (s: Settings) = Path.Combine(s.dataRoot, "arteria-cluster")
+/// Node `i`'s data directory: on clusterDrives[i], so nodes can live on different drives.
+let arteriaClusterDataDir (s: Settings) (i: int) =
+  Path.Combine(s.clusterDrives[i], "arteria-cluster", ClusterNodes[i])
 
 let private sha256Hex (text: string) =
   Convert.ToHexStringLower(Security.Cryptography.SHA256.HashData(Text.Encoding.UTF8.GetBytes text))
@@ -121,7 +179,7 @@ let private writeClusterConfig (s: Settings) (i: int) =
     $"""# Written by bench/: node {id} of a three-node cluster.
 listen = "127.0.0.1:{clusterPort i}"
 admin_listen = ""
-data_dir = "{Path.Combine(clusterDataDir s, id)}"
+data_dir = "{arteriaClusterDataDir s i}"
 sync = "interval"
 
 [[token]]
@@ -144,52 +202,66 @@ node = "{id}"
 
   path
 
-/// The broker processes in `cgroup`.
-let private brokerPids (cgroup: string) =
-  File.ReadAllLines($"/sys/fs/cgroup{cgroup}/cgroup.procs")
-  |> Array.map int
+/// The broker processes in `cgroups` (comma-separated cgroup paths).
+let private brokerPids (cgroups: string) =
+  cgroups.Split(',', StringSplitOptions.RemoveEmptyEntries)
+  |> Array.collect (fun cgroup ->
+    match File.Exists($"/sys/fs/cgroup{cgroup}/cgroup.procs") with
+    | true -> File.ReadAllLines($"/sys/fs/cgroup{cgroup}/cgroup.procs") |> Array.map int
+    | false -> [||])
+  |> Array.distinct
   |> Array.filter (fun pid ->
     try
       File.ReadAllText($"/proc/{pid}/comm").Trim() = "arteria"
     with _ ->
       false)
 
-/// Starts the three nodes in one systemd scope, so the sampler sees all of them, and waits until
-/// every node accepts connections and its peer links had time to come up.
+/// Starts the three nodes, each in its own systemd scope with its own cgroup limit, and waits
+/// until every node accepts connections and its peer links had time to come up.
 let private startCluster (s: Settings) =
   task {
-    let dataDir = clusterDataDir s
-    Directory.CreateDirectory dataDir |> ignore
-    let configs = [ for i in 0 .. ClusterNodes.Length - 1 -> writeClusterConfig s i ]
-    let unit = $"arteria-bench-{unixMs ()}"
+    let dataDirs = [ for i in 0 .. ClusterNodes.Length - 1 -> arteriaClusterDataDir s i ]
 
-    let nodes =
+    for d in dataDirs do
+      Directory.CreateDirectory d |> ignore
+
+    let configs = [ for i in 0 .. ClusterNodes.Length - 1 -> writeClusterConfig s i ]
+    let limits = systemdLimitArgs s |> String.concat " "
+    let baseUnit = $"arteria-bench-{unixMs ()}"
+
+    let t0 = Stopwatch.GetTimestamp()
+
+    let procs =
       configs
       |> List.mapi (fun i c ->
         let logPath = Path.Combine(s.dataRoot, "arteria-cluster-" + ClusterNodes[i] + ".log")
-        $"'{s.binary}' serve '{c}' >>'{logPath}' 2>&1 &")
-      |> String.concat " "
+        let unit = $"{baseUnit}-{ClusterNodes[i]}"
 
-    let psi =
-      ProcessStartInfo(
-        "/bin/sh",
-        [ "-c"
-          $"export ARTERIA_CLUSTER_TOKEN='{ClusterToken}'; exec systemd-run --user --scope --quiet --unit={unit} -- /bin/sh -c \"{nodes} wait\"" ]
-      )
+        let psi =
+          ProcessStartInfo(
+            "/bin/sh",
+            [ "-c"
+              $"export ARTERIA_CLUSTER_TOKEN='{ClusterToken}'; exec systemd-run --user --scope --quiet {limits} --unit={unit} -- '{s.binary}' serve '{c}' >>'{logPath}' 2>&1" ]
+          )
 
-    let t0 = Stopwatch.GetTimestamp()
-    let p = Process.Start psi
+        Process.Start psi)
+
     let mutable ms = 0.0
 
     for i in 0 .. ClusterNodes.Length - 1 do
       let! m = waitForPort (clusterPort i) t0 (TimeSpan.FromSeconds 30.0)
       ms <- m
 
-    let cgroup = cgroupOf p.Id
-    let pids = brokerPids cgroup
+    for p in procs do
+      let comm = File.ReadAllText($"/proc/{p.Id}/comm").Trim()
 
-    if pids.Length <> ClusterNodes.Length then
-      failwithf "expected %d arteria processes in %s, found %d" ClusterNodes.Length cgroup pids.Length
+      if comm <> "arteria" then
+        failwithf "expected pid %d to be arteria, it is %s" p.Id comm
+
+    let cgroup = procs |> List.map (fun p -> cgroupOf p.Id) |> String.concat ","
+
+    if brokerPids cgroup |> Array.length <> ClusterNodes.Length then
+      failwithf "expected %d arteria processes in %s" ClusterNodes.Length cgroup
 
     // Links connect with a backoff from 100 ms; give them time so the first scenario does not
     // measure fallbacks.
@@ -198,11 +270,11 @@ let private startCluster (s: Settings) =
     return
       { kind = ArteriaCluster
         cgroup = cgroup
-        pid = p.Id
+        pid = procs.Head.Id
         port = ArteriaPort
-        dataPath = dataDir
+        dataPaths = dataDirs
         startupMs = ms
-        proc = Some p }
+        procs = procs }
   }
 
 /// Starts the broker in its own systemd scope, so it has a cgroup like the container does.
@@ -216,11 +288,13 @@ let private startSingle (s: Settings) (kind: Kind) =
     let logPath = Path.Combine(s.dataRoot, "arteria.log")
     let unit = $"arteria-bench-{unixMs ()}"
 
+    let limits = systemdLimitArgs s |> String.concat " "
+
     let psi =
       ProcessStartInfo(
         "/bin/sh",
         [ "-c"
-          $"exec systemd-run --user --scope --quiet --unit={unit} -- '{s.binary}' serve '{config}' >>'{logPath}' 2>&1" ]
+          $"exec systemd-run --user --scope --quiet {limits} --unit={unit} -- '{s.binary}' serve '{config}' >>'{logPath}' 2>&1" ]
       )
 
     let t0 = Stopwatch.GetTimestamp()
@@ -236,9 +310,9 @@ let private startSingle (s: Settings) (kind: Kind) =
         cgroup = cgroupOf p.Id
         pid = p.Id
         port = ArteriaPort
-        dataPath = dataDir
+        dataPaths = [ dataDir ]
         startupMs = ms
-        proc = Some p }
+        procs = [ p ] }
   }
 
 /// Starts the broker, or every node of the cluster.
@@ -254,7 +328,8 @@ let stopArteria (r: Running) =
     for pid in pids do
       kill (pid, SIGTERM) |> ignore
 
-    do! r.proc.Value.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds 60.0)
+    let waits = r.procs |> List.map (fun p -> p.WaitForExitAsync()) |> Array.ofList
+    do! Task.WhenAll(waits).WaitAsync(TimeSpan.FromSeconds 60.0)
     return elapsedMs t0
   }
 
@@ -324,9 +399,9 @@ let private startRabbitContainer (kind: Kind) =
         cgroup = cgroup
         pid = pid
         port = RabbitPort
-        dataPath = rabbitDataPath ()
+        dataPaths = [ rabbitDataPath () ]
         startupMs = ms
-        proc = None }
+        procs = [] }
   }
 
 /// Creates the volume and container (host network, ports moved off the defaults) and starts it.
@@ -338,26 +413,27 @@ let createAndStartRabbit (s: Settings) (kind: Kind) =
 
   runOk
     "podman"
-    [ "create"
-      "--name"
-      RabbitContainer
-      "--network"
-      "host"
-      "-e"
-      "RABBITMQ_NODENAME=rabbit@localhost"
-      "-e"
-      "RABBITMQ_DIST_PORT=25674"
-      "-e"
-      "ERL_EPMD_PORT=25675"
-      "-e"
-      "ERL_EPMD_ADDRESS=127.0.0.1"
-      "-e"
-      "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=-kernel inet_dist_use_interface {127,0,0,1}"
-      "-v"
-      $"{RabbitVolume}:/var/lib/rabbitmq"
-      "-v"
-      $"{conf}:/etc/rabbitmq/conf.d/90-bench.conf:ro,Z"
-      RabbitImage ]
+    ([ "create"
+       "--name"
+       RabbitContainer
+       "--network"
+       "host" ]
+     @ containerLimitArgs s
+     @ [ "-e"
+         "RABBITMQ_NODENAME=rabbit@localhost"
+         "-e"
+         "RABBITMQ_DIST_PORT=25674"
+         "-e"
+         "ERL_EPMD_PORT=25675"
+         "-e"
+         "ERL_EPMD_ADDRESS=127.0.0.1"
+         "-e"
+         "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=-kernel inet_dist_use_interface {127,0,0,1}"
+         "-v"
+         $"{RabbitVolume}:/var/lib/rabbitmq"
+         "-v"
+         $"{conf}:/etc/rabbitmq/conf.d/90-bench.conf:ro,Z"
+         RabbitImage ])
   |> ignore
 
   startRabbitContainer kind
@@ -378,3 +454,212 @@ let rabbitVersion () =
 
 let rabbitImageSize () =
   int64 (runOk "podman" [ "image"; "inspect"; "--format"; "{{.Size}}"; RabbitImage ])
+
+// ---- Kafka ----
+
+let private kafkaState () =
+  let pid = int (runOk "podman" [ "inspect"; "--format"; "{{.State.Pid}}"; KafkaContainer ])
+  let cgroup = runOk "podman" [ "inspect"; "--format"; "{{.State.CgroupPath}}"; KafkaContainer ]
+  pid, cgroup
+
+let kafkaDataPath () =
+  runOk "podman" [ "volume"; "inspect"; "--format"; "{{.Mountpoint}}"; KafkaVolume ]
+
+let private startKafkaContainer (kind: Kind) =
+  task {
+    let t0 = Stopwatch.GetTimestamp()
+    runOk "podman" [ "start"; KafkaContainer ] |> ignore
+    let! ms = waitForPort KafkaPort t0 (TimeSpan.FromSeconds 120.0)
+    let pid, cgroup = kafkaState ()
+
+    return
+      { kind = kind
+        cgroup = cgroup
+        pid = pid
+        port = KafkaPort
+        dataPaths = [ kafkaDataPath () ]
+        startupMs = ms
+        procs = [] }
+  }
+
+/// Creates the volume and single-node KRaft Kafka container (host network, ports moved off
+/// the defaults) and starts it. Topics are durable and created explicitly by the bench with
+/// six partitions; the broker does not fsync per message (log.flush.interval.messages is
+/// left at the Kafka default, like RabbitMQ classic queues and arteria-interval).
+let createAndStartKafka (s: Settings) (kind: Kind) =
+  runOk "podman" [ "volume"; "create"; KafkaVolume ] |> ignore
+
+  let env =
+    [ "CLUSTER_ID=4L6g3nShT-eMCtK--X86sw"
+      "KAFKA_NODE_ID=1"
+      "KAFKA_PROCESS_ROLES=broker,controller"
+      $"KAFKA_CONTROLLER_QUORUM_VOTERS=1@127.0.0.1:{KafkaControllerPort}"
+      $"KAFKA_LISTENERS=PLAINTEXT://127.0.0.1:{KafkaPort},CONTROLLER://127.0.0.1:{KafkaControllerPort}"
+      $"KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:{KafkaPort}"
+      "KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER"
+      "KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT"
+      "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+      "KAFKA_LOG_DIRS=/var/lib/kafka/data"
+      "KAFKA_AUTO_CREATE_TOPICS_ENABLE=false"
+      "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0"
+      "KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS=6"
+      "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1"
+      "KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS=6"
+      "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1"
+      "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1" ]
+
+  let envArgs = env |> List.collect (fun e -> [ "-e"; e ])
+
+  runOk
+    "podman"
+    ([ "create"
+       "--name"
+       KafkaContainer
+       "--network"
+       "host" ]
+     @ containerLimitArgs s
+     @ envArgs
+     @ [ "-v"
+         $"{KafkaVolume}:/var/lib/kafka/data"
+         KafkaImage ])
+  |> ignore
+
+  startKafkaContainer kind
+
+let restartKafka (kind: Kind) = startKafkaContainer kind
+
+let stopKafka () =
+  let t0 = Stopwatch.GetTimestamp()
+  runOk "podman" [ "stop"; "-t"; "120"; KafkaContainer ] |> ignore
+  elapsedMs t0
+
+let removeKafka () =
+  run "podman" [ "rm"; "-f"; KafkaContainer ] |> ignore
+  run "podman" [ "volume"; "rm"; "-f"; KafkaVolume ] |> ignore
+
+/// The "Kafka version: x.y.z" line from the broker's latest log.
+let kafkaVersion () =
+  let _, out, err = run "podman" [ "logs"; KafkaContainer ]
+
+  Regex.Matches(out + "\n" + err, @"Kafka version: ([^\s]+)")
+  |> Seq.tryLast
+  |> Option.map (fun m -> m.Groups[1].Value)
+  |> Option.defaultValue "unknown"
+
+let kafkaImageSize () =
+  int64 (runOk "podman" [ "image"; "inspect"; "--format"; "{{.Size}}"; KafkaImage ])
+
+// ---- Kafka cluster (three KRaft brokers, one per drive) ----
+
+let kafkaClusterDataDir (s: Settings) (i: int) =
+  Path.Combine(s.clusterDrives[i], "kafka-cluster", $"node-{i + 1}")
+
+let kafkaClusterDataDirs (s: Settings) =
+  [ for i in 0 .. KafkaClusterNodes - 1 -> kafkaClusterDataDir s i ]
+
+let private kafkaContainerState (name: string) =
+  let pid = int (runOk "podman" [ "inspect"; "--format"; "{{.State.Pid}}"; name ])
+  let cgroup = runOk "podman" [ "inspect"; "--format"; "{{.State.CgroupPath}}"; name ]
+  pid, cgroup
+
+let private kafkaClusterEnv (i: int) =
+  let voters =
+    [ for k in 0 .. KafkaClusterNodes - 1 -> $"{k + 1}@127.0.0.1:{kafkaClusterControllerPort k}" ]
+    |> String.concat ","
+
+  [ "CLUSTER_ID=4L6g3nShT-eMCtK--X86sw"
+    $"KAFKA_NODE_ID={i + 1}"
+    "KAFKA_PROCESS_ROLES=broker,controller"
+    $"KAFKA_CONTROLLER_QUORUM_VOTERS={voters}"
+    $"KAFKA_LISTENERS=PLAINTEXT://127.0.0.1:{kafkaClusterClientPort i},CONTROLLER://127.0.0.1:{kafkaClusterControllerPort i}"
+    $"KAFKA_ADVERTISED_LISTENERS=PLAINTEXT://127.0.0.1:{kafkaClusterClientPort i}"
+    "KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER"
+    "KAFKA_INTER_BROKER_LISTENER_NAME=PLAINTEXT"
+    "KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT"
+    "KAFKA_LOG_DIRS=/var/lib/kafka/data"
+    "KAFKA_AUTO_CREATE_TOPICS_ENABLE=false"
+    "KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0"
+    "KAFKA_OFFSETS_TOPIC_NUM_PARTITIONS=6"
+    "KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3"
+    "KAFKA_TRANSACTION_STATE_LOG_NUM_PARTITIONS=6"
+    "KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3"
+    "KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2"
+    "KAFKA_MIN_INSYNC_REPLICAS=1"
+    "KAFKA_DEFAULT_REPLICATION_FACTOR=1" ]
+
+let private startKafkaCluster (s: Settings) (kind: Kind) =
+  task {
+    let t0 = Stopwatch.GetTimestamp()
+
+    for name in KafkaClusterNames do
+      runOk "podman" [ "start"; name ] |> ignore
+
+    let mutable ms = 0.0
+
+    for i in 0 .. KafkaClusterNodes - 1 do
+      let! m = waitForPort (kafkaClusterClientPort i) t0 (TimeSpan.FromSeconds 120.0)
+      ms <- m
+
+    let states = KafkaClusterNames |> List.map kafkaContainerState
+
+    // Let the three KRaft controllers elect and the brokers finish joining before the first
+    // client connects.
+    do! Task.Delay 1000
+
+    return
+      { kind = kind
+        cgroup = states |> List.map snd |> String.concat ","
+        pid = states |> List.head |> fst
+        port = kafkaClusterClientPort 0
+        dataPaths = kafkaClusterDataDirs s
+        startupMs = ms
+        procs = [] }
+  }
+
+/// Creates three Kafka bind-mounted data directories and containers on the three drives and
+/// starts them. Topics use replication factor 1 in the benchmark (like Arteria's partition
+/// ownership model), so partitions spread over all three brokers without copies.
+let createAndStartKafkaCluster (s: Settings) (kind: Kind) =
+  let dataDirs = kafkaClusterDataDirs s
+
+  for dir in dataDirs do
+    Directory.CreateDirectory dir |> ignore
+    runOk "chmod" [ "0777"; dir ] |> ignore
+
+  for i in 0 .. KafkaClusterNodes - 1 do
+    let envArgs = kafkaClusterEnv i |> List.collect (fun e -> [ "-e"; e ])
+
+    runOk
+      "podman"
+      ([ "create"
+         "--name"
+         kafkaClusterName i
+         "--network"
+         "host" ]
+       @ containerLimitArgs s
+       @ envArgs
+       @ [ "-v"
+           $"{dataDirs[i]}:/var/lib/kafka/data:Z"
+           KafkaImage ])
+    |> ignore
+
+  startKafkaCluster s kind
+
+let restartKafkaCluster (s: Settings) (kind: Kind) = startKafkaCluster s kind
+
+let stopKafkaCluster () =
+  let t0 = Stopwatch.GetTimestamp()
+  runOk "podman" ([ "stop"; "-t"; "120" ] @ KafkaClusterNames) |> ignore
+  elapsedMs t0
+
+let removeKafkaCluster () =
+  for name in KafkaClusterNames do
+    run "podman" [ "rm"; "-f"; name ] |> ignore
+
+let kafkaClusterVersion () =
+  let _, out, err = run "podman" [ "logs"; List.head KafkaClusterNames ]
+
+  Regex.Matches(out + "\n" + err, @"Kafka version: ([^\s]+)")
+  |> Seq.tryLast
+  |> Option.map (fun m -> m.Groups[1].Value)
+  |> Option.defaultValue "unknown"

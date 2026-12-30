@@ -2,6 +2,7 @@ module Bench.Util
 
 open System
 open System.Diagnostics
+open System.IO
 open System.Net.Sockets
 open System.Runtime.InteropServices
 open System.Threading.Tasks
@@ -75,3 +76,18 @@ let diskUsage (path: string) =
   let allocated = runOk "podman" [ "unshare"; "du"; "-s"; "-B1"; path ]
   let first (s: string) = int64 (s.Split('\t', ' ')[0])
   first apparent, first allocated
+
+/// Sum of apparent and allocated bytes over several directories (cluster node data dirs).
+let diskUsageMany (paths: string list) =
+  paths
+  |> List.filter Directory.Exists
+  |> List.map diskUsage
+  |> List.fold (fun (a, b) (x, y) -> a + x, b + y) (0L, 0L)
+
+/// Removes a data directory, including files a rootless container wrote under its subuid.
+let removeDataDir (path: string) =
+  if Directory.Exists path then
+    let code, _, _ = run "podman" [ "unshare"; "rm"; "-rf"; path ]
+
+    if code <> 0 && Directory.Exists path then
+      Directory.Delete(path, true)

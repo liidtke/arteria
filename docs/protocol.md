@@ -45,7 +45,7 @@ A request with `corr != 0` gets exactly one reply with the same `corr`: `OK`, `E
 | `0x05` | `PING` | both | empty |
 | `0x06` | `PONG` | both | empty |
 | `0x07` | `CLOSE` | both | `code u16`, `text str` (`code 0` is a normal close) |
-| `0x10` | `DECLARE_TOPIC` | C -> B | `name str`, `partitions u16`, `max_bytes u64`, `max_age_ms u64` |
+| `0x10` | `DECLARE_TOPIC` | C -> B | `name str`, `partitions u16`, `max_bytes u64`, `max_age_ms u64`, `min_age_ms u64` |
 | `0x11` | `DECLARE_SUBSCRIPTION` | C -> B | `name str`, `topics list<str>`, `mode u8`, `retry Retry` |
 | `0x20` | `PUBLISH` | C -> B | `list<Message>`; reply `CONFIRM` |
 | `0x21` | `CONFIRM` | B -> C | `list<Outcome>`, one per message, same order |
@@ -62,7 +62,7 @@ A request with `corr != 0` gets exactly one reply with the same `corr`: `OK`, `E
 | `0x43` | `PEER_DELIVER` | B -> C | `consumer u32`, `Delivery` (peer links only) |
 | `0x44` | `PEER_BLOCKED` | B -> C | `consumer u32` (peer links only) |
 
-In `DECLARE_TOPIC`, `partitions`, `max_bytes` and `max_age_ms` of `0` mean the broker default.
+In `DECLARE_TOPIC`, `partitions`, `max_bytes`, `max_age_ms` and `min_age_ms` of `0` mean the broker default. `min_age_ms` keeps sealed segments for replay until their newest record is that old, even after every bound subscription has acknowledged them; `max_age_ms` still force-expires older segments. A client that receives `CLOSE(Busy)` or `CLOSE(ShuttingDown)` moves to the next node in its configured node list and replays its declares and subscriptions there.
 
 ### Records
 
@@ -80,6 +80,7 @@ Delivery = tag u64, subscription str, topic str, partition u16, offset u64, atte
 - An empty `key` means no key (round-robin partition).
 - `Outcome.code` is `0` when the message is stored; otherwise it is an error code and `partition` and `offset` are `0`. A repeated message `id` within the deduplication window gets the original outcome.
 - `Delivery.tag` is unique per connection; `attempt` starts at `1`.
+- A client connection may subscribe to several subscriptions at once. Each `SUBSCRIBE` attaches it as a consumer with its own credit window; `CREDIT` and `UNSUBSCRIBE` name the subscription. Repeating `SUBSCRIBE` for the same subscription replaces its window, as `CREDIT` does.
 - `credit` in `SUBSCRIBE`, `CREDIT`, `PEER_SUBSCRIBE` and `PEER_CREDIT` counts as at most the broker's `max_credit` (default 1024): the broker never has more unacked deliveries out to one consumer than that.
 - Under `sync = "group"`, a message whose fsync failed gets `Internal` in its `Outcome`; the other messages of the `PUBLISH` keep their own outcomes. The message is not stored and its id is forgotten, so a resend stores it.
 
@@ -100,6 +101,7 @@ Delivery = tag u64, subscription str, topic str, partition u16, offset u64, atte
 | 11 | `UnknownTag` | the delivery tag is not in flight on this connection |
 | 12 | `ShuttingDown` | the broker is stopping |
 | 13 | `Internal` | broker bug or I/O failure |
+| 14 | `Busy` | the node is overloaded (for example at `max_connections` or above the disk-free watermark); clients move to the next node in `nodes` (also sent as `CLOSE(Busy)`) |
 
 ## Features
 

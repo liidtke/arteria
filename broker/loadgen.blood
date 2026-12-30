@@ -65,14 +65,24 @@ priv fn request(mut b: arteria.Broker, conn: u64, corr: u32, move body: arteria.
     b.handle(conn, 0, arteria.wire.Frame { corr, body }, now)
 }
 
-/// One settle as the server runs it, with the flush in place.
+/// One settle as the server runs it, with the flush and auxiliary fsyncs in place.
 priv fn settle(mut b: arteria.Broker, now: u64) -> Vec<arteria.Out> needs { std.sys.Fs, std.tasks.Tasks } {
-    let (outs, job) = b.settle_async(now)
-    let .Some(j) = job else { return outs }
-    b.flushed(arteria.run_flush(j))
-    let (more, _) = b.settle_async(now)
-    for o in move more {
-        outs.push(o)
+    let outs: Vec<arteria.Out> = []
+    for _ in 0..4 {
+        let (more, job) = b.settle_async(now)
+        for o in move more {
+            outs.push(o)
+        }
+        let did = false
+        if job is .Some(j) {
+            b.flushed(arteria.run_flush(j))
+            did = true
+        }
+        for j in move b.take_aux_jobs() {
+            b.aux_done(arteria.run_aux(j))
+            did = true
+        }
+        if !did { break }
     }
     outs
 }
@@ -99,7 +109,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
         let b = arteria.Broker.open(config(dir, sync), std.crypto.SipKey.from_bytes([0; 16]), 0)?
         let ks = kinds()
         for k in ks {
-            request(mut b, 1, 1, .DeclareTopic { name: k.topic.clone(), partitions: 1, max_bytes: 0, max_age_ms: 0 }, 0)
+            request(mut b, 1, 1, .DeclareTopic { name: k.topic.clone(), partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
         }
         let a_topics: Vec<str> = ["evt-tiny", "evt-micro"]
         let b_topics: Vec<str> = ["evt-large", "evt-small", "evt-batch"]
@@ -110,7 +120,7 @@ priv fn run() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Cloc
             request(mut b, c.0, 1, .Subscribe { subscription: c.1.clone(), credit: CREDIT }, 0)
         }
         if idle > 0 {
-            request(mut b, 1, 2, .DeclareTopic { name: "evt-idle", partitions: 1, max_bytes: 0, max_age_ms: 0 }, 0)
+            request(mut b, 1, 2, .DeclareTopic { name: "evt-idle", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
             let idle_topics: Vec<str> = ["evt-idle"]
             for n in 0..idle {
                 request(mut b, 1, 2, .DeclareSubscription { name: "idle-$n", topics: idle_topics.clone(), mode: .Shared, retry: arteria.wire.Retry {} }, 0)

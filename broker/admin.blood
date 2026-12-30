@@ -173,6 +173,26 @@ priv fn api(mut b: Broker, req: HttpRequest, now_ms: u64) -> HttpResponse needs 
         let n = b.purge(required(req, "subscription")?)?
         return json(std.json.encode(Count { count: n }))
     }
+    if req.method == "POST" && req.path.starts_with("/api/subscriptions/") && req.path.ends_with("/replay") {
+        let prefix = "/api/subscriptions/"
+        let suffix = "/replay"
+        if req.path.len() > prefix.len() + suffix.len() {
+            let raw: str = req.path[prefix.len()..req.path.len() - suffix.len()].clone()
+            let name = percent_decode(raw) ?? fail AdminError { status: 400, text: "bad subscription name" }
+            if !name.contains("/") {
+                let from_ms = number(req, "from_ms")?
+                let earliest = match param(req, "earliest") {
+                    .None => false,
+                    .Some(v) => if v.is_empty() || v == "1" || v == "true" { true } else if v == "0" || v == "false" { false } else { fail AdminError { status: 400, text: "earliest must be true or false" } },
+                }
+                if from_ms.is_some() == earliest {
+                    fail AdminError { status: 400, text: "give exactly one of from_ms or earliest" }
+                }
+                let result = b.replay(name, from_ms, earliest, now_ms)?
+                return json(std.json.encode(result))
+            }
+        }
+    }
     if route == "POST /api/snapshot" {
         let path = b.snapshot(now_ms)?
         return json(std.json.encode(Written { path }))

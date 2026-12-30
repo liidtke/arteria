@@ -11,7 +11,7 @@ pub enum Body {
     Ping
     Pong
     Close { code: u16, text: str }
-    DeclareTopic { name: str, partitions: u16, max_bytes: u64, max_age_ms: u64 }
+    DeclareTopic { name: str, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64 }
     DeclareSubscription { name: str, topics: Vec<str>, mode: Mode, retry: Retry }
     Publish(Vec<Message>)
     Confirm(Vec<Outcome>)
@@ -182,11 +182,12 @@ priv fn put_body(mut out: std.bytes.Bytes, b: Body) fails { Error } {
             out.push_u16_be(code)
             put_str(mut out, text)?
         },
-        .DeclareTopic { name, partitions, max_bytes, max_age_ms } => {
+        .DeclareTopic { name, partitions, max_bytes, max_age_ms, min_age_ms } => {
             put_str(mut out, name)?
             out.push_u16_be(partitions)
             out.push_u64_be(max_bytes)
             out.push_u64_be(max_age_ms)
+            out.push_u64_be(min_age_ms)
         },
         .DeclareSubscription { name, topics, mode, retry } => {
             put_str(mut out, name)?
@@ -433,7 +434,8 @@ priv fn get_body(kind: u8, mut r: std.bytes.Reader) -> Body fails { Error } {
             let partitions = get_u16(mut r)?
             let max_bytes = get_u64(mut r)?
             let max_age_ms = get_u64(mut r)?
-            .DeclareTopic { name, partitions, max_bytes, max_age_ms }
+            let min_age_ms = get_u64(mut r)?
+            .DeclareTopic { name, partitions, max_bytes, max_age_ms, min_age_ms }
         },
         0x11 => {
             let name = get_str(mut r)?

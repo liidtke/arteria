@@ -26,8 +26,11 @@ arteria.client.Client.close(move client)
 - `Conn` is the single connection: `HELLO`/`WELCOME`, request/reply correlation, heartbeats,
   and `next_delivery` with a timeout. `Client` wraps it with reconnects.
 - `Client` is linear. Declarations and consumers are remembered and replayed on every new
-  connection. The connection follows `Config.nodes` in order and waits with exponential backoff
-  (`reconnect_min_ms` doubling to `reconnect_max_ms`).
+  connection. The client starts at a random node in `Config.nodes` and rotates to the next on a
+  dropped connection or `CLOSE(ShuttingDown)`/`CLOSE(Busy)`, with exponential backoff
+  (`reconnect_min_ms` doubling to `reconnect_max_ms`). `declare_topic_with` sets `max_bytes`,
+  `max_age_ms` and `min_age_ms` (the retention floor that keeps sealed segments for replay even
+  after every subscription ACKs them).
 - `publish` sends one message and returns after `CONFIRM`; a refusal fails with
   `Error.Broker`. `publish_batch` splits an explicit batch into `PUBLISH` frames of at most
   `Config.max_batch` messages, keeps up to the broker's `max_inflight` messages unconfirmed and
@@ -38,6 +41,27 @@ arteria.client.Client.close(move client)
   `extend`, and change a consumer's window with `credit`.
 - `Client.send` publishes a message with a fresh v7 id and default headers; `Client.take_error`
   drains `corr = 0` broker errors such as a refused `ACK`.
+- **Several subscriptions on one connection:** `subscribe` can be called for several subscription
+  names at once. Each has its own credit window, retry policy, mode and lag, and all are replayed
+  after a reconnect. `next_delivery` returns deliveries from any of them: route by
+  `delivery.subscription` and settle each with its tag (tags are unique per connection).
+  `credit("name", n)` changes only that subscription's window. To give one message type a
+  different credit, bind it to its own subscription instead of the default one:
+
+  ```blood
+  client.declare_subscription("app-default", ["LogCreated"])?
+  client.declare_subscription("app-user", ["UserCreated"])?
+  client.subscribe("app-default", 8)?
+  client.subscribe("app-user", 64)?
+  // next_delivery returns deliveries for both; check d.subscription before handling.
+  ```
+
+  To make `app-default` the global subscription for every other type, bind it to all topics except
+  `UserCreated`. A topic bound to both subscriptions is delivered to both (fanout), each with its
+  own credit and dead-letter state; keep the special topic out of the default subscription if only
+  one handler should see it. Each credit is capped by the broker's `max_credit` (default 1024), and
+  the connection can have up to the sum of both subscriptions' credits in flight. Declare `mode` and
+  retry settings per subscription separately.
 
 Not done yet: collecting concurrent single-message `publish` calls into shared frames (the
 explicit `publish_batch` is the current form), a `works.events.Arteria` layer and the
