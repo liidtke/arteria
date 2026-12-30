@@ -4,7 +4,7 @@ Package {
     name: "arteria.client"
     version: "0.1.0"
     deps: [
-        Dep { name: "arteria.wire", source: .Path { path: "../../wire" }, caps: [] },
+        Dep { name: "arteria.wire", caps: [] },
     ]
     caps: [.Net, .Clock, .Random]
     test_caps: [.Net, .Clock, .Random, .Env, .Scheduler]
