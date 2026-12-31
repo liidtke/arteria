@@ -339,6 +339,87 @@ test "a checkpoint that fails partway leaves the journal appendable" {
     assert failed > 0
 }
 
+/// Appends one change while the `k`th disk operation fails; a failed write must not advance
+/// the sequence number, and retrying must persist the change normally.
+priv fn append_fault_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs } fails { StateError } {
+    let o = State.open("/data/subs/app")?
+    let Opened { state, .. } = move o
+    let sub = two_streams()
+    name_streams(mut state, sub)
+    let tag: u64 = 1
+    sub.attach(1, 1)
+    let a = sub.pump(0, mut tag)
+    assert sub.ack(a[0].tag, 1)
+    let changes = sub.take_changes()
+    let before_seq = state.seq
+    let before_size = state.size
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: k, space: 0 })
+    let failed: Result<(), StateError> = try state.append(changes.view_of())
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    if failed is .Ok(_) {
+        state.close()
+        return false
+    }
+    assert state.seq == before_seq && state.size == before_size
+    state.append(changes.view_of())?
+    state.sync()?
+    state.close()
+    let back = reloaded("/data/subs/app")?
+    assert back.snapshot() == sub.snapshot()
+    true
+}
+
+test "a failed journal append leaves the sequence number unchanged" {
+    let hits: u64 = 0
+    for k in 1..24 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            if append_fault_run(k)? { hits += 1 }
+        }
+    }
+    assert hits > 0
+}
+
+/// Checkpoints while the `k`th disk operation fails. If the snapshot was already renamed and
+/// only the journal truncation failed, retrying must finish without losing later changes.
+priv fn checkpoint_truncate_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs } fails { StateError } {
+    let o = State.open("/data/subs/app")?
+    let Opened { state, .. } = move o
+    let sub = two_streams()
+    let tag: u64 = 1
+    sub.attach(1, 2)
+    let held = sub.pump(0, mut tag)
+    assert held.len() == 2 && sub.nack(held[0].tag, 1, .Retry, 0, "", 0)
+    persist(mut state, mut sub)?
+    state.sync()?
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: k, space: 0 })
+    let cp: Result<(), StateError> = try state.checkpoint(sub.snapshot())
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let after_rename = cp.is_err() && state.snap_seq == state.seq && state.needs_truncate
+    if !after_rename {
+        state.close()
+        return false
+    }
+    state.checkpoint(sub.snapshot())?
+    assert !state.needs_truncate && state.size == 16 && state.snap_seq == state.seq
+    assert sub.ack(held[1].tag, 1)
+    persist(mut state, mut sub)?
+    state.sync()?
+    state.close()
+    let back = reloaded("/data/subs/app")?
+    assert back.snapshot() == sub.snapshot()
+    true
+}
+
+test "a checkpoint whose journal truncation fails after rename retries cleanly" {
+    let hits: u64 = 0
+    for k in 1..24 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            if checkpoint_truncate_run(k)? { hits += 1 }
+        }
+    }
+    assert hits > 0
+}
+
 test "a version 1 snapshot, with single done offsets, is still read" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let out = std.bytes.Bytes.new()

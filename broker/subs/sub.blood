@@ -323,6 +323,18 @@ priv fn advance_floor(mut s: Stream) {
 /// Retention deleted everything below `start`: those offsets count as done.
 pub fn Sub.set_start(mut sub: Sub, stream: u64, start: u64) {
     if stream >= sub.streams.len() || start <= sub.streams[stream].floor { return }
+    // Leases on deleted offsets go away too: their consumers no longer hold them.
+    let evicted: Vec<u64> = []
+    sub.leases.for_each { t, l => if l.stream == stream && l.offset < start { evicted.push(t) } }
+    for t in evicted {
+        let .Some(l) = sub.leases.remove(t) else { continue }
+        let _ = sub.streams[l.stream].inflight.remove(l.offset)
+        if sub.consumers.lookup(l.consumer) is .Some(c) {
+            let held = if c.held > 0 { c.held - 1 } else { 0 }
+            sub.consumers.insert(l.consumer, Consumer { credit: c.credit, held })
+        }
+    }
+    if !evicted.is_empty() { sub.earliest_lease_ms = min_lease_ms(sub) }
     sub.streams[stream].done.drop_below(start)
     let gone: Vec<u64> = []
     for o in sub.streams[stream].failures.keys_view() {
@@ -403,6 +415,7 @@ pub fn Sub.detach(mut sub: Sub, consumer: u64, now_ms: u64) {
 // ---- outcomes ----
 
 priv fn mark_done(mut sub: Sub, stream: u64, offset: u64) {
+    if offset < sub.streams[stream].floor { return }
     let _ = sub.streams[stream].failures.remove(offset)
     let _ = sub.streams[stream].done.insert(offset)
     advance_floor(mut sub.streams[stream])
@@ -427,6 +440,7 @@ priv fn retry_of(action: arteria.wire.Action, delay_ms: u32) -> NextTry {
 /// Records one failed delivery of `offset`: a retry later, or the dead letter topic once the
 /// attempts run out or `then` asks for it.
 priv fn record_failure(mut sub: Sub, stream: u64, offset: u64, now_ms: u64, then: NextTry, reason: str) {
+    if offset < sub.streams[stream].floor { return }
     let failures = (sub.streams[stream].failures.lookup(offset) ?? 0) + 1
     sub.streams[stream].failures.insert(offset, failures)
     if then == .Dead || failures >= sub.policy.max_attempts {

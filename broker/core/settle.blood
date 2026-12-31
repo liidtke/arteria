@@ -22,6 +22,7 @@ priv fn attach_aux(mut b: Broker, move job: FlushJob) -> FlushJob {
         match move aux_job {
             .Fds { id, fds } => if fds.is_empty() { keep.push(AuxJob.Fds { id, fds }) } else { merged.push((id, fds)) },
             .Dirs { id, dirs } => keep.push(AuxJob.Dirs { id, dirs }),
+            .Checkpoint { id, dir, journal_fd, write, bytes } => keep.push(AuxJob.Checkpoint { id, dir, journal_fd, write, bytes }),
         }
     }
     b.aux_jobs = keep
@@ -215,6 +216,8 @@ pub fn run_flush(move job: FlushJob) -> FlushDone needs { std.sys.Fs, std.tasks.
 /// and helper drivers run it in place when no thread is running.
 pub fn run_aux(move job: AuxJob) -> AuxDone needs { std.sys.Fs, std.tasks.Tasks } {
     let failures: Vec<Option<str>> = []
+    let renamed = false
+    let truncated = false
     let id: u64 = match move job {
         .Fds { id, fds } => {
             for r in arteria.fsio.sync_all(fds) {
@@ -232,8 +235,15 @@ pub fn run_aux(move job: AuxJob) -> AuxDone needs { std.sys.Fs, std.tasks.Tasks 
             }
             id
         },
+        .Checkpoint { id, dir, journal_fd, write, bytes } => {
+            let r = arteria.subs.run_checkpoint(dir, journal_fd, write, bytes.view_of())
+            renamed = r.renamed
+            truncated = r.truncated
+            failures.push(if r.failure.is_empty() { .None } else { .Some(r.failure) })
+            id
+        },
     }
-    AuxDone { id, failures }
+    AuxDone { id, failures, renamed, truncated }
 }
 
 /// Queued auxiliary fsync jobs, for the server to hand to the flush thread.
@@ -243,7 +253,7 @@ pub fn Broker.take_aux_jobs(mut b: Broker) -> Vec<AuxJob> {
 
 /// Whether an auxiliary fsync is queued or running.
 pub fn Broker.aux_busy(b: Broker) -> bool {
-    !b.aux_jobs.is_empty() || b.state_sync_flight.is_some() || !b.dlq_flights.is_empty() || !b.dir_flights.is_empty()
+    !b.aux_jobs.is_empty() || b.state_sync_flight.is_some() || b.state_checkpoint_flight.is_some() || !b.dlq_flights.is_empty() || !b.dir_flights.is_empty()
 }
 
 /// The flusher finished an auxiliary job: mark synced state, finish dead letters, or log a
@@ -265,6 +275,25 @@ pub fn Broker.aux_done(mut b: Broker, move done: AuxDone) needs { std.sys.Fs } {
             }
             b.events.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[e.sub_idx].spec.name.clone()), ("error.message", why)]))
         }
+        return
+    }
+    let checkpoint_id: u64 = match b.state_checkpoint_flight {
+        .Some(f) => f.id,
+        .None => 0,
+    }
+    if checkpoint_id != 0 && checkpoint_id == done.id {
+        let .Some(flight) = std.mem.take(mut b.state_checkpoint_flight) else { return }
+        let failure: Option<str> = if done.failures.is_empty() {
+            .Some("no answer from the flusher")
+        } else {
+            done.failures[0].clone()
+        }
+        let why = failure ?? ""
+        let failed = b.subs[flight.sub_idx].state.apply_checkpoint(flight.seq, arteria.subs.CheckpointRun { renamed: done.renamed, truncated: done.truncated, failure: why.clone() })
+        if failed is .Some(text) {
+            b.events.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[flight.sub_idx].spec.name.clone()), ("error.message", text)]))
+        }
+        mark_sub_dirty(mut b, flight.sub_idx)
         return
     }
     let dlq_idx: Option<u64> = loop (i: u64 = 0) {
@@ -425,8 +454,9 @@ priv fn deliver_run(mut b: Broker, si: u64, now_ms: u64, assigned: [arteria.subs
     }
 }
 
-/// The broker is stopping: from now on `settle_async` confirms and journals but delivers nothing, so
-/// no message goes out that the stop would hand back at once.
+/// The broker is stopping: from now on `settle_async` confirms and journals but delivers nothing
+/// (and new publishes are refused with `ShuttingDown`), so no message goes out that the stop
+/// would hand back at once.
 pub fn Broker.stop_delivering(mut b: Broker) {
     b.draining = true
 }
@@ -523,8 +553,11 @@ priv fn next_aux_id(mut b: Broker) -> u64 {
 
 /// Cuts what this dead-letter round appended and records the failure.
 priv fn dlq_write_failed(mut b: Broker, si: u64, dlq: u64, why: str) needs { std.sys.Fs } {
-    let undone: Result<(), arteria.store.Error> = try b.topics[dlq].rollback()
-    let rolled = if undone is .Err(undo_err) { std.text.show(undo_err) } else { "" }
+    let rolled = ""
+    for p in 0..b.topics[dlq].partitions() {
+        let undone: Result<(), arteria.store.Error> = try b.topics[dlq].rollback_partition(p)
+        if undone is .Err(undo_err) { rolled = std.text.show(undo_err) }
+    }
     b.events.push(LogEvent.error(EVENT_STORAGE_DEAD_LETTER_WRITE_FAILED, "dead letter write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", why.clone()), ("arteria.rollback_error", rolled)]))
 }
 
@@ -627,6 +660,7 @@ priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } 
     let problems: Vec<LogEvent> = []
     for ai in 0..active.len() {
         let si = active[ai]
+        if b.state_checkpoint_flight is .Some(f) && f.sub_idx == si { continue }
         if b.subs[si].sub.changes_view().is_empty() { continue }
         let fresh: arteria.subs.State = std.Default.default()
         let st: arteria.subs.State = std.mem.replace(mut b.subs[si].state, fresh)
@@ -643,7 +677,7 @@ priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } 
     }
     if due && b.cfg.sync != .Off {
         b.last_state_sync_ms = now_ms
-        if b.state_sync_flight.is_none() {
+        if b.state_sync_flight.is_none() && b.state_checkpoint_flight.is_none() {
             let fds: Vec<i32> = []
             let entries: Vec<StateFlight> = []
             for k in 0..b.state_pending.len() {
@@ -660,18 +694,17 @@ priv fn journal(mut b: Broker, now_ms: u64, active: [u64]) needs { std.sys.Fs } 
             }
         }
     }
-    let check: Vec<u64> = []
-    if b.state_sync_flight.is_none() {
+    if b.state_sync_flight.is_none() && b.state_checkpoint_flight.is_none() {
         for k in 0..b.state_pending.len() {
             let si = b.state_pending[k]
-            if b.subs[si].state.should_checkpoint() { check.push(si) }
-        }
-    }
-    for si in check {
-        let snap = b.subs[si].sub.snapshot()
-        let put: Result<(), arteria.subs.StateError> = try b.subs[si].state.checkpoint(snap)
-        if put is .Err(err) {
-            problems.push(LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", b.subs[si].spec.name.clone()), ("error.message", std.text.show(err))]))
+            if !b.subs[si].state.should_checkpoint() { continue }
+            let snap = b.subs[si].sub.snapshot()
+            let job = b.subs[si].state.checkpoint_job(snap)
+            let id = next_aux_id(mut b)
+            let seq = job.seq
+            b.state_checkpoint_flight = .Some(StateCheckpointFlight { id, sub_idx: si, seq })
+            b.aux_jobs.push(AuxJob.Checkpoint { id, dir: job.dir, journal_fd: job.journal_fd, write: job.write, bytes: job.bytes })
+            break
         }
     }
     let write: u64 = 0
@@ -699,7 +732,7 @@ priv fn dlq_floor_of(b: Broker, topic: str) -> Option<u64> {
 priv fn retain(mut b: Broker, now_ms: u64) needs { std.sys.Fs } {
     if now_ms - std.num.min(now_ms, b.last_retention_ms) < RETENTION_EVERY_MS { return }
     // Deleting a segment closes its descriptor, which a running flush may be using.
-    if b.flushing.is_some() { return }
+    if b.flushing.is_some() || !b.dlq_flights.is_empty() { return }
     b.last_retention_ms = now_ms
     let dir_items: Vec<DirSyncItem> = []
     for ti in 0..b.topics.len() {

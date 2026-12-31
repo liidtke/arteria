@@ -24,6 +24,65 @@ priv const TICK_MS: u64 = 50
 /// Bytes read from a socket per readiness event.
 priv const READ_CHUNK: u64 = 262_144
 
+/// Inbox bytes a paused connection may still collect so control and settlement frames progress.
+priv const PAUSED_INBOX_CAP: u64 = 65_536
+
+/// Minimum time between accept-failure log events.
+priv const ACCEPT_ERROR_EVERY_MS: u64 = 1_000
+
+/// Result of one `accept_nonblocking` attempt: a client, nothing waiting, or a real error.
+priv fn accept_next(listener: i32) -> Result<Option<std.os.Fd>, std.sys.IoError> needs { std.sys.Net } {
+    let l = std.os.from_raw(listener)
+    let result: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.accept_nonblocking(l)
+    let _ = std.os.into_raw(move l)
+    match move result {
+        .Ok(fd) => .Ok(.Some(fd)),
+        .Err(e) => if e.kind == .WouldBlock { .Ok(.None) } else { .Err(e) },
+    }
+}
+
+/// Suspends a listener that failed `accept` (for example `EMFILE`/`ENFILE`) until the next
+/// tick, and records a rate-limited error event.
+priv fn suspend_accept(mut srv: Server, mut poll: std.sys.Poller, admin: bool, e: std.sys.IoError) needs { std.sys.Poll, std.sys.Clock } {
+    let now = srv.clock.now_ms()
+    if admin {
+        if srv.admin_accept_resume_ms == 0 {
+            if srv.admin_listener is .Some(a) { std.sys.Poll.deregister(mut poll, a) ?? () }
+            srv.admin_accept_resume_ms = now + TICK_MS
+        }
+    } else if srv.accept_resume_ms == 0 {
+        std.sys.Poll.deregister(mut poll, srv.listener) ?? ()
+        srv.accept_resume_ms = now + TICK_MS
+    }
+    let due = match srv.last_accept_error_ms {
+        .None => true,
+        .Some(last) => now - std.num.min(now, last) >= ACCEPT_ERROR_EVERY_MS,
+    }
+    if due {
+        srv.last_accept_error_ms = .Some(now)
+        srv.broker.record(LogEvent.error(EVENT_SERVE_ACCEPT_FAILED, "accept failed", [("arteria.listener", if admin { "admin" } else { "client" }), ("error.message", std.text.show(e))]))
+    }
+}
+
+/// Re-registers listeners whose accept-failure suspension expired.
+priv fn resume_listeners(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Clock } {
+    let now = srv.clock.now_ms()
+    if srv.accept_resume_ms != 0 && now >= srv.accept_resume_ms {
+        if watch_token(mut poll, srv.listener, LISTENER, std.sys.Interest.of(.Readable)) {
+            srv.accept_resume_ms = 0
+        } else {
+            srv.accept_resume_ms = now + TICK_MS
+        }
+    }
+    if srv.admin_accept_resume_ms != 0 && now >= srv.admin_accept_resume_ms {
+        if srv.admin_listener is .Some(a) && watch_token(mut poll, a, ADMIN_LISTENER, std.sys.Interest.of(.Readable)) {
+            srv.admin_accept_resume_ms = 0
+        } else {
+            srv.admin_accept_resume_ms = now + TICK_MS
+        }
+    }
+}
+
 /// TLS state for one accepted or outbound connection, kept beside its descriptor in
 /// `Server.tls_peers` until the socket closes.
 priv enum TlsPeer {
@@ -82,6 +141,12 @@ pub struct Server {
     priv last_disk_check_ms: u64,
     /// When the periodic sweeps last ran, in clock milliseconds; `u64.MAX` before the first.
     priv last_tick_ms: u64,
+    /// Raw listener descriptors and when a suspended accept listener may be re-armed.
+    priv listener: i32,
+    priv admin_listener: Option<i32>,
+    priv accept_resume_ms: u64 = 0,
+    priv admin_accept_resume_ms: u64 = 0,
+    priv last_accept_error_ms: Option<u64> = .None,
 }
 
 priv struct AdminConn {
@@ -590,34 +655,35 @@ priv fn hang_up(mut srv: Server, mut poll: std.sys.Poller, fd: i32, id: u64) nee
 
 priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
     loop {
-        let l = std.os.from_raw(listener)
-        let next: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept_nonblocking(l)?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        let _ = std.os.into_raw(move l)
-        let .Some(client) = next else { break }
-        let fd = std.os.into_raw(move client)
-        let busy = srv.conn_count >= srv.cfg.max_connections || srv.broker.disk_alarm()
-        if busy && srv.conn_count >= srv.cfg.max_connections + MAX_BUSY_GREETINGS {
-            close_fd(fd)
-        } else if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
-            if !srv.cfg.tls.cert.is_empty() && !tls_start_server(mut srv, fd, false) {
-                std.sys.Poll.deregister(mut poll, fd) ?? ()
+        match move accept_next(listener) {
+            .Ok(.None) => break,
+            .Err(e) => {
+                suspend_accept(mut srv, mut poll, false, e)
+                break
+            },
+            .Ok(.Some(client)) => {
+                let fd = std.os.into_raw(move client)
+                let busy = srv.conn_count >= srv.cfg.max_connections || srv.broker.disk_alarm()
+                if busy && srv.conn_count >= srv.cfg.max_connections + MAX_BUSY_GREETINGS {
+                    close_fd(fd)
+                } else if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    if !srv.cfg.tls.cert.is_empty() && !tls_start_server(mut srv, fd, false) {
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
+                        continue
+                    }
+                    let id = srv.next_id
+                    srv.next_id += 1
+                    srv.fds.insert(id, fd)
+                    let s = Session.new(id, std.sys.Clock.now())
+                    if busy { s.mark_busy() }
+                    session_add(mut srv, fd, s)
+                    srv.broker.client_opened(id, srv.clock.now_ms())
+                } else {
+                    close_fd(fd)
+                }
                 continue
-            }
-            let id = srv.next_id
-            srv.next_id += 1
-            srv.fds.insert(id, fd)
-            let s = Session.new(id, std.sys.Clock.now())
-            if busy { s.mark_busy() }
-            session_add(mut srv, fd, s)
-            srv.broker.client_opened(id, srv.clock.now_ms())
-        } else {
-            close_fd(fd)
+            },
         }
-        continue
     }
 }
 
@@ -628,6 +694,14 @@ priv fn links_paused(srv: Server) -> bool {
         if srv.links[n].outbox_paused() { return true }
     }
     false
+}
+
+/// Whether a client connection should read more socket bytes now. A paused connection may
+/// still fill its inbox to a bounded cap so `PONG`, `ACK`, `NACK`, `EXTEND` and `CREDIT`
+/// keep flowing while deliveries wait for the outbox to drain.
+priv fn client_readable(s: Session, max_inflight: u64, peer_links_paused: bool) -> bool {
+    if s.phase == .Closing || peer_links_paused || s.unconfirmed >= max_inflight { return false }
+    !s.outbox_paused() || s.inbox.len() < PAUSED_INBOX_CAP
 }
 
 /// Updates a session's outbox high/low state and tells the broker when it changes.
@@ -668,9 +742,15 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
         return
     }
     // A session waiting for confirms, or with a full outbox or a full peer link, reads nothing
-    // more until the backlog drains (TCP then pushes back on the client).
-    if ev.readable && s.phase != .Closing && !s.outbox_paused() && !links_paused(srv) && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
-        match transport_read(mut srv, fd, mut s.inbox, READ_CHUNK) {
+    // more until the backlog drains (TCP then pushes back on the client), except that a paused
+    // connection may still drain control and settlement frames into a bounded inbox.
+    if ev.readable && client_readable(s, s.max_inflight(srv.cfg).to_u64(), links_paused(srv)) {
+        let read_max = if s.outbox_paused() {
+            PAUSED_INBOX_CAP - std.num.min(PAUSED_INBOX_CAP, s.inbox.len())
+        } else {
+            READ_CHUNK
+        }
+        match transport_read(mut srv, fd, mut s.inbox, read_max) {
             .Moved(_) => take_requests(mut srv, mut s),
             .Blocked => {},
             _ => {
@@ -691,25 +771,26 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
 
 priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
     loop {
-        let l = std.os.from_raw(listener)
-        let next: Option<std.os.Fd> = try {
-            .Some(std.sys.Net.accept_nonblocking(l)?)
-        } catch {
-            std.sys.IoError { .. } => .None,
-        }
-        let _ = std.os.into_raw(move l)
-        let .Some(client) = next else { break }
-        let fd = std.os.into_raw(move client)
-        if srv.admin.len() >= MAX_ADMIN_CONNS || !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
-            close_fd(fd)
-        } else {
-            if !srv.cfg.admin_tls.cert.is_empty() && !tls_start_server(mut srv, fd, true) {
-                std.sys.Poll.deregister(mut poll, fd) ?? ()
+        match move accept_next(listener) {
+            .Ok(.None) => break,
+            .Err(e) => {
+                suspend_accept(mut srv, mut poll, true, e)
+                break
+            },
+            .Ok(.Some(client)) => {
+                let fd = std.os.into_raw(move client)
+                if srv.admin.len() >= MAX_ADMIN_CONNS || !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+                    close_fd(fd)
+                } else {
+                    if !srv.cfg.admin_tls.cert.is_empty() && !tls_start_server(mut srv, fd, true) {
+                        std.sys.Poll.deregister(mut poll, fd) ?? ()
+                        continue
+                    }
+                    srv.admin.insert(fd, AdminConn { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), answered: false, opened_ns: std.sys.Clock.now() })
+                }
                 continue
-            }
-            srv.admin.insert(fd, AdminConn { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), answered: false, opened_ns: std.sys.Clock.now() })
+            },
         }
-        continue
     }
 }
 
@@ -726,7 +807,7 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
         return
     }
         if !c.answered && ev.readable {
-        let room = std.num.max(1, MAX_ADMIN_REQUEST + 1 - c.inbox.len())
+        let room = MAX_ADMIN_REQUEST + 1 - std.num.min(MAX_ADMIN_REQUEST, c.inbox.len())
         match transport_read(mut srv, fd, mut c.inbox, room) {
             .Moved(_) => {},
             .Blocked => {},
@@ -861,6 +942,7 @@ priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { s
 /// Settles the batch and writes every reply, delivery and timer frame. In a cluster the router
 /// runs too, and the batch settles again while the router has frames for this node's broker.
 priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys, tls.Tls } {
+    resume_listeners(mut srv, mut poll)
     let at = srv.clock.now_ms()
     let periodic = srv.last_tick_ms == std.u64.MAX || at - std.num.min(at, srv.last_tick_ms) >= TICK_MS
     if srv.cfg.disk_free_limit > 0 && (srv.last_disk_check_ms == 0 || at - std.num.min(at, srv.last_disk_check_ms) >= 1000) {
@@ -896,8 +978,14 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
         for fd in fds {
             let .Some(slot) = session_slot(srv, fd) else { continue }
             let .Some(s) = session_take(mut srv, slot) else { continue }
-            s.tick(srv.cfg, now)
+            let expired = s.tick(srv.cfg, now)
             srv.broker.client_status(s.id, s.phase, s.unconfirmed)
+            if expired {
+                let id = s.id
+                session_release(mut srv, fd, slot)
+                hang_up(mut srv, mut poll, fd, id)
+                continue
+            }
             let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut srv, mut poll, fd, mut s) } else { true }
             if open {
                 note_outbox(mut srv, mut s)
@@ -1283,6 +1371,8 @@ priv fn busy(srv: Server) -> bool {
 priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32, admin: Option<i32>, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     std.sys.Poll.deregister(mut poll, listener) ?? ()
     if admin is .Some(a) { std.sys.Poll.deregister(mut poll, a) ?? () }
+    srv.accept_resume_ms = 0
+    srv.admin_accept_resume_ms = 0
     srv.broker.stop_delivering()
     let until = std.sys.Clock.now() + SHUTDOWN_NS
     let ready = Vec.with_capacity(std.sys.POLL_BATCH)
@@ -1310,13 +1400,33 @@ priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32,
 
 /// Tells every client the broker is stopping and closes their sockets and the peer links,
 /// after up to a second for the `CLOSE` frames to go out.
+priv fn flush_sessions(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
+    for fd in srv.conn_slots.keys_view().to_vec() {
+        let .Some(slot) = session_slot(srv, fd) else { continue }
+        let .Some(s) = session_take(mut srv, slot) else { continue }
+        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut srv, mut poll, fd, mut s) } else { true }
+        if open {
+            note_outbox(mut srv, mut s)
+            session_put(mut srv, slot, move s)
+        } else {
+            session_release(mut srv, fd, slot)
+            hang_up(mut srv, mut poll, fd, s.id)
+        }
+    }
+}
+
 priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
+    for fd in srv.admin.keys_view().to_vec() {
+        let _ = srv.admin.remove(fd)
+        std.sys.Poll.deregister(mut poll, fd) ?? ()
+        transport_close(mut srv, fd)
+    }
     for n in 0..srv.links.len() {
         if srv.links[n].fd >= 0 {
             let fd = srv.links[n].fd
             let _ = srv.link_fds.remove(fd)
             std.sys.Poll.deregister(mut poll, fd) ?? ()
-            close_fd(fd)
+            transport_close(mut srv, fd)
             srv.links[n].reset(std.sys.Clock.now())
         }
     }
@@ -1402,6 +1512,11 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move 
         clock,
         last_disk_check_ms: 0,
         last_tick_ms: std.u64.MAX,
+        listener: raw,
+        admin_listener: admin,
+        accept_resume_ms: 0,
+        admin_accept_resume_ms: 0,
+        last_accept_error_ms: .None,
     }
     let listening = LogEvent.info(EVENT_SERVE_LISTENING, "listening", [("arteria.addr", "${cfg.addr}:${cfg.port}"), ("arteria.admin.addr", if admin is .Some(_) { "${cfg.admin_addr}:${cfg.admin_port}" } else { "off" }), ("arteria.data_dir", cfg.data_dir.clone())])
     log_events(mut srv, [listening])
@@ -1420,6 +1535,9 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move 
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move aux_task)
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
                 take_flushes(mut srv, flusher)
+                let late = srv.broker.take_outs()
+                if !late.is_empty() { to_sessions(mut srv, mut poll, move late) }
+                flush_sessions(mut srv, mut poll)
                 r
             }
             flusher.release()

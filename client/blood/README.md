@@ -28,7 +28,10 @@ roots) and `tls_server_name` on `Config`, and provide `tls.Unaudited` at the pro
 (alongside `std.sys.Host`). Blood TLS is pre-alpha and unaudited; see [`docs/tls.md`](../../docs/tls.md).
 
 - `Conn` is the single connection: `HELLO`/`WELCOME`, request/reply correlation, heartbeats,
-  and `next_delivery` with a timeout. `Client` wraps it with reconnects.
+  and `next_delivery` with a timeout. Waits send a client `PING` after `heartbeat_ms` idle and
+  fail if the broker stays silent for three heartbeats (or `read_timeout_ms` when
+  `heartbeat_ms = 0`); writes use `write_timeout_ms` on both plain TCP and TLS. `Client` wraps
+  it with reconnects and jittered exponential backoff.
 - `Client` is linear. Declarations and consumers are remembered and replayed on every new
   connection. The client starts at a random node in `Config.nodes` and rotates to the next on a
   dropped connection or `CLOSE(ShuttingDown)`/`CLOSE(Busy)`, with exponential backoff
@@ -37,14 +40,15 @@ roots) and `tls_server_name` on `Config`, and provide `tls.Unaudited` at the pro
   after every subscription ACKs them).
 - `publish` sends one message and returns after `CONFIRM`; a refusal fails with
   `Error.Broker`. `publish_batch` splits an explicit batch into `PUBLISH` frames of at most
-  `Config.max_batch` messages, keeps up to the broker's `max_inflight` messages unconfirmed and
-  collects the per-message `Outcome`s in order. `publish` and declares fail at once during the
-  reconnect backoff, so an outbox can keep the message; `next_delivery` waits through reconnects
-  and returns `None` when its timeout passes.
+  `Config.max_batch` messages and the broker's `max_frame` encoded bytes (refusing a single
+  oversized message before sending anything), keeps up to the broker's `max_inflight` messages
+  unconfirmed and collects the per-message `Outcome`s in order. `publish` and declares fail at
+  once during the reconnect backoff, so an outbox can keep the message; `next_delivery` waits
+  through reconnects and returns `None` when its timeout passes.
 - After `next_delivery`, settle the delivery with `ack`, `nack` (retry or dead-letter) or
   `extend`, and change a consumer's window with `credit`.
 - `Client.send` publishes a message with a fresh v7 id and default headers; `Client.take_error`
-  drains `corr = 0` broker errors such as a refused `ACK`.
+  drains up to the 1024 newest `corr = 0` broker errors such as a refused `ACK`.
 - **Several subscriptions on one connection:** `subscribe` can be called for several subscription
   names at once. Each has its own credit window, retry policy, mode and lag, and all are replayed
   after a reconnect. `next_delivery` returns deliveries from any of them: route by

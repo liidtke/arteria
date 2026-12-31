@@ -125,8 +125,9 @@ pub fn Topic.write_pending(mut t: Topic) -> Vec<(u16, Error)> needs { std.sys.Fs
     let failed: Vec<(u16, Error)> = []
     let wrote = false
     for p in 0..t.logs.len() {
-        if !t.logs[p].has_pending() { continue }
-        wrote = true
+        let had_pending = t.logs[p].has_pending()
+        if !had_pending && !t.logs[p].needs_rollback() { continue }
+        if had_pending { wrote = true }
         let r: Result<(), Error> = try t.logs[p].write_pending()
         if r is .Err(e) { failed.push((p.to_u16(), e)) }
     }

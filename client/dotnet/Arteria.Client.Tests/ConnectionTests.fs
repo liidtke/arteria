@@ -408,3 +408,475 @@ let ``DeclareTopicAsync sends min_age_ms and DeclareSubscriptionAsync accepts a 
     do! broker.WaitAsync(TimeSpan.FromSeconds 5.0)
     do! c.DisposeAsync()
   }
+
+[<Test>]
+let ``ConnectAsync preserves bytes after WELCOME`` () =
+  task {
+    let listener, port = startListener ()
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+          let welcome = encode { corr = hello.corr; body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+          let ping = encode { corr = 77u; body = Ping }
+          let both = Array.append welcome ping
+          do! stream.WriteAsync(both, 0, both.Length)
+          let! pong = readFrame stream inbox 1_048_576u
+          Assert.That(pong.corr, Is.EqualTo 77u)
+          match pong.body with
+          | Pong -> ()
+          | other -> failwithf "expected PONG, got %A" other
+        finally
+          listener.Stop()
+      }
+    let options =
+      { ConnectionOptions.Default with
+          host = "127.0.0.1"
+          port = port
+          name = "trailing-test"
+          token = "test" }
+    let! conn = Connection.ConnectAsync(options)
+    do! server.WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! conn.CloseAsync()
+  }
+
+[<Test>]
+let ``Connection writes fail with a bounded write timeout`` () =
+  task {
+    let listener, port = startListener ()
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+          do!
+            writeFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 16_777_216u, 8u, 10_000u) }
+          do! Task.Delay 1_500
+        finally
+          listener.Stop()
+      }
+    let options =
+      { ConnectionOptions.Default with
+          host = "127.0.0.1"
+          port = port
+          name = "write-timeout-test"
+          token = "test"
+          writeTimeout = TimeSpan.FromMilliseconds 100.0 }
+    let! conn = Connection.ConnectAsync(options)
+    let msg =
+      { topic = "T"
+        key = ""
+        id = Id.New()
+        headers = []
+        body = Array.zeroCreate 8_000_000 }
+    let! failed =
+      task {
+        try
+          do! conn.Send(Publish [ msg ])
+          return false
+        with _ ->
+          return true
+      }
+    Assert.That(failed, Is.True)
+    do! conn.CloseAsync()
+    do! server.WaitAsync(TimeSpan.FromSeconds 5.0)
+  }
+
+[<Test>]
+let ``a SendRequest after the connection closed fails instead of hanging`` () =
+  task {
+    let listener, port = startListener ()
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+          do! writeFrame stream { corr = hello.corr; body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+        finally
+          listener.Stop()
+      }
+    let options =
+      { ConnectionOptions.Default with
+          host = "127.0.0.1"
+          port = port
+          name = "closed-test"
+          token = "test" }
+    let! conn = Connection.ConnectAsync(options)
+    do! server.WaitAsync(TimeSpan.FromSeconds 5.0)
+    let! _ = conn.Closed.WaitAsync(TimeSpan.FromSeconds 5.0)
+    let! failed =
+      task {
+        try
+          let! _ = conn.Request Ping
+          return false
+        with _ ->
+          return true
+      }
+    Assert.That(failed, Is.True)
+    do! conn.CloseAsync()
+  }
+
+[<Test>]
+let ``SendRequest racing with connection close does not hang`` () =
+  task {
+    let listener, port = startListener ()
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+          do! writeFrame stream { corr = hello.corr; body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+        finally
+          listener.Stop()
+      }
+    let options =
+      { ConnectionOptions.Default with
+          host = "127.0.0.1"
+          port = port
+          name = "race-test"
+          token = "test" }
+    let! conn = Connection.ConnectAsync(options)
+    do! server.WaitAsync(TimeSpan.FromSeconds 5.0)
+    let requests =
+      [ for _ in 1..20 ->
+          task {
+            try
+              let! _ = conn.Request Ping
+              return false
+            with _ ->
+              return true
+          } ]
+    let! results = Task.WhenAll(requests).WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(results |> Array.forall id, Is.True)
+    do! conn.CloseAsync()
+  }
+
+[<Test>]
+let ``a refused declaration is not replayed on reconnect`` () =
+  task {
+    let listener, port = startListener ()
+    let declares = ResizeArray<string>()
+    let secondReady = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let server =
+      task {
+        try
+          // First connection: refuse Bad and close.
+          let first = task {
+            let! tcp = listener.AcceptTcpClientAsync()
+            use tcp = tcp
+            let stream = tcp.GetStream()
+            let inbox = ResizeArray<byte>()
+            let! hello = readFrame stream inbox MaxPreauthFrame
+            do! writeFrame stream { corr = hello.corr; body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+            let! f = readFrame stream inbox 1_048_576u
+            match f.body with
+            | DeclareTopic(name, _, _, _, _) ->
+              declares.Add name
+              do! writeFrame stream { corr = f.corr; body = Error(Code.Conflict, "exists") }
+            | other -> failwithf "expected declare, got %A" other
+          }
+          let second = task {
+            let! tcp = listener.AcceptTcpClientAsync()
+            use tcp = tcp
+            let stream = tcp.GetStream()
+            let inbox = ResizeArray<byte>()
+            let! hello = readFrame stream inbox MaxPreauthFrame
+            do! writeFrame stream { corr = hello.corr; body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+            secondReady.TrySetResult() |> ignore
+            try
+              while true do
+                let! f = readFrame stream inbox 1_048_576u
+                match f.body with
+                | DeclareTopic(name, _, _, _, _) ->
+                  declares.Add name
+                  do! writeFrame stream { corr = f.corr; body = Ok }
+                | Ping -> do! writeFrame stream { corr = f.corr; body = Pong }
+                | Close _ -> do! writeFrame stream { corr = f.corr; body = Close(0us, "") }
+                | _ -> ()
+            with _ ->
+              ()
+          }
+          do! first.WaitAsync(TimeSpan.FromSeconds 5.0)
+          do! second.WaitAsync(TimeSpan.FromSeconds 5.0)
+        finally
+          listener.Stop()
+      }
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "refused-declare-test"
+                  token = "test" }
+            reconnectMin = TimeSpan.FromMilliseconds 10.0
+            reconnectMax = TimeSpan.FromMilliseconds 50.0 }
+      )
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    let! refused =
+      task {
+        try
+          do! c.DeclareTopicAsync "Bad"
+          return false
+        with
+        | BrokerError(code, _) -> return code = Code.Conflict
+      }
+    Assert.That(refused, Is.True)
+    do! secondReady.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    let until = DateTime.UtcNow.AddSeconds(5.0)
+    while not c.IsConnected && DateTime.UtcNow < until do
+      do! Task.Delay 10
+    do! c.DeclareTopicAsync "Good"
+    do! Task.Delay 100
+    Assert.That(List.ofSeq declares = [ "Bad"; "Good" ], Is.True)
+    do! c.DisposeAsync()
+    do! server.WaitAsync(TimeSpan.FromSeconds 5.0)
+  }
+
+[<Test>]
+let ``PublishLoop splits batches at max_frame and rejects an oversized message`` () =
+  task {
+    let listener, port = startListener ()
+    let maxFrame = 220u
+    let frameSizes = ResizeArray<int>()
+    let publishCount = ResizeArray<int>()
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+          do! writeFrame stream { corr = hello.corr; body = Welcome(Version, 0UL, maxFrame, 16u, 10_000u) }
+          let mutable offset = 0UL
+          try
+            while true do
+              let! f = readFrame stream inbox maxFrame
+              frameSizes.Add(encode f |> _.Length)
+              match f.body with
+              | Publish messages ->
+                publishCount.Add messages.Length
+                let outcomes =
+                  [ for _ in messages ->
+                      { code = 0us
+                        partition = 0us
+                        offset = offset } ]
+                offset <- offset + uint64 messages.Length
+                do! writeFrame stream { corr = f.corr; body = Confirm outcomes }
+              | Ping -> do! writeFrame stream { corr = f.corr; body = Pong }
+              | Close _ -> do! writeFrame stream { corr = f.corr; body = Close(0us, "") }
+              | _ -> ()
+          with _ ->
+            ()
+        finally
+          listener.Stop()
+      }
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "max-frame-test"
+                  token = "test" }
+            maxBatch = 100 }
+      )
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    let body = Encoding.UTF8.GetBytes(String('x', 50))
+    let tasks = [ for _ in 1..5 -> c.PublishAsync("T", body) ]
+    let! _ = Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds 5.0)
+    let! oversizedFailed =
+      task {
+        try
+          let! _ = c.PublishAsync("T", Array.zeroCreate 300)
+          return false
+        with _ ->
+          return true
+      }
+    Assert.That(oversizedFailed, Is.True)
+    Assert.That(frameSizes |> Seq.forall (fun n -> n <= int maxFrame), Is.True)
+    Assert.That(publishCount.Count, Is.GreaterThanOrEqualTo 3)
+    // The connection stays usable after the local oversized rejection.
+    let! _ = c.PublishAsync("T", body)
+    Assert.That(c.IsConnected, Is.True)
+    do! c.DisposeAsync()
+    try do! server.WaitAsync(TimeSpan.FromSeconds 5.0) with _ -> ()
+  }
+
+[<Test>]
+let ``DisposeAsync unblocks queued PublishAsync callers`` () =
+  task {
+    let listener, port = startListener ()
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+          do! writeFrame stream { corr = hello.corr; body = Welcome(Version, 0UL, 1_048_576u, 1u, 10_000u) }
+          try
+            while true do
+              let! f = readFrame stream inbox 1_048_576u
+              match f.body with
+              | Ping -> do! writeFrame stream { corr = f.corr; body = Pong }
+              | Close _ -> do! writeFrame stream { corr = f.corr; body = Close(0us, "") }
+              | _ -> ()
+          with _ ->
+            ()
+        finally
+          listener.Stop()
+      }
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "dispose-test"
+                  token = "test" } }
+      )
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    let body = Encoding.UTF8.GetBytes "queued"
+    let tasks =
+      [ for _ in 1..10 ->
+          task {
+            try
+              let! _ = c.PublishAsync("T", body)
+              return false
+            with _ ->
+              return true
+          } ]
+    do! Task.Delay 100
+    do! c.DisposeAsync()
+    let! results = Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(results |> Array.forall id, Is.True)
+    try do! server.WaitAsync(TimeSpan.FromSeconds 5.0) with _ -> ()
+  }
+
+[<Test>]
+let ``a stale delivery settlement stays on its originating connection`` () =
+  task {
+    let listener, port = startListener ()
+    let oldSeen = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let oldGate = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let newSeen = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let newGate = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let secondReady = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let ackedOnSecond = ResizeArray<uint64>()
+    let ackReady = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+          do! writeFrame stream { corr = hello.corr; body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+          let! sub = readFrame stream inbox 1_048_576u
+          match sub.body with
+          | Subscribe _ -> do! writeFrame stream { corr = sub.corr; body = Ok }
+          | other -> failwithf "expected SUBSCRIBE, got %A" other
+          let delivery =
+            { tag = 1UL
+              subscription = "sub"
+              topic = "T"
+              partition = 0us
+              offset = 0UL
+              attempt = 1us
+              timestampMs = 1UL
+              id = Id.New()
+              key = ""
+              headers = []
+              body = Encoding.UTF8.GetBytes "old" }
+          do! writeFrame stream { corr = 0u; body = Deliver delivery }
+          do! oldSeen.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+          tcp.Close()
+          let! tcp2 = listener.AcceptTcpClientAsync()
+          use tcp2 = tcp2
+          let stream2 = tcp2.GetStream()
+          let inbox2 = ResizeArray<byte>()
+          let! hello2 = readFrame stream2 inbox2 MaxPreauthFrame
+          do! writeFrame stream2 { corr = hello2.corr; body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+          let! sub2 = readFrame stream2 inbox2 1_048_576u
+          match sub2.body with
+          | Subscribe _ -> do! writeFrame stream2 { corr = sub2.corr; body = Ok }
+          | other -> failwithf "expected SUBSCRIBE, got %A" other
+          do!
+            writeFrame
+              stream2
+              { corr = 0u
+                body = Deliver { delivery with id = Id.New(); body = Encoding.UTF8.GetBytes "new" } }
+          secondReady.TrySetResult() |> ignore
+          try
+            while true do
+              let! f = readFrame stream2 inbox2 1_048_576u
+              match f.body with
+              | Ack tags ->
+                lock ackedOnSecond (fun () -> ackedOnSecond.AddRange tags)
+                if lock ackedOnSecond (fun () -> ackedOnSecond.Contains 1UL) then
+                  ackReady.TrySetResult() |> ignore
+              | Ping -> do! writeFrame stream2 { corr = f.corr; body = Pong }
+              | Close _ -> do! writeFrame stream2 { corr = f.corr; body = Close(0us, "") }
+              | _ -> ()
+          with _ ->
+            ()
+        finally
+          listener.Stop()
+      }
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "stale-tag-test"
+                  token = "test" }
+            reconnectMin = TimeSpan.FromMilliseconds 10.0
+            reconnectMax = TimeSpan.FromMilliseconds 50.0 }
+      )
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    let handler (d: Delivery) : Task =
+      task {
+        if Encoding.UTF8.GetString d.body = "old" then
+          oldSeen.TrySetResult() |> ignore
+          do! oldGate.Task
+        else
+          newSeen.TrySetResult() |> ignore
+          do! newGate.Task
+      }
+      :> Task
+    do! c.SubscribeAsync("sub", 4u, handler)
+    do! oldSeen.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! secondReady.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! newSeen.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    oldGate.TrySetResult() |> ignore
+    do! Task.Delay 300
+    Assert.That(lock ackedOnSecond (fun () -> ackedOnSecond.Contains 1UL), Is.False)
+    newGate.TrySetResult() |> ignore
+    do! ackReady.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! c.DisposeAsync()
+    try do! server.WaitAsync(TimeSpan.FromSeconds 5.0) with _ -> ()
+  }

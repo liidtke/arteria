@@ -178,3 +178,85 @@ test "no message is lost, finished twice, delivered out of order or past its att
         trial(mut t) == ""
     }
 }
+
+/// Randomly advances the retention floor while leases are active, then settles stale tags,
+/// expires the rest and checks `audit` and `lag` never underflow or miss state below the floor.
+priv fn retention_trial(mut t: std.Tape) -> str {
+    let mode: arteria.wire.Mode = if t.pick(2) == 0 { .Shared } else { .Ordered }
+    let streams: Vec<(str, u16)> = [("T", 0)]
+    let policy = Policy { max_attempts: 3, min_ms: 10, max_ms: 40, lease_ms: 50 }
+    let sub = Sub.new("s", mode, policy, streams)
+    sub.set_end(0, 10)
+    sub.attach(1, 4)
+    let now: u64 = 0
+    let tag: u64 = 1
+    let held: Vec<Held> = []
+    for _ in 0..t.pick(80) {
+        match t.pick(10) {
+            0 | 1 => {
+                let n = 1 + t.pick(3)
+                sub.set_end(0, sub.streams[0].end + n)
+            },
+            2 | 3 => {
+                let got = sub.pump(now, mut tag)
+                for a in got {
+                    held.push(Held { tag: a.tag, consumer: a.consumer, stream: a.stream, offset: a.offset })
+                }
+            },
+            4 => {
+                if !held.is_empty() {
+                    let picked = (try held.remove(t.pick(held.len()))).ok()
+                    if picked is .Some(h) { let _ = sub.ack(h.tag, h.consumer) }
+                }
+            },
+            5 => {
+                if !held.is_empty() {
+                    let picked = (try held.remove(t.pick(held.len()))).ok()
+                    if picked is .Some(h) {
+                        let _ = sub.nack(h.tag, h.consumer, .Retry, 0, "test", now)
+                    }
+                }
+            },
+            6 => {
+                now += t.pick(100)
+                sub.tick(now)
+                held = held.filter { h => sub.leases.contains(h.tag) }
+            },
+            7 => {
+                now += 1000
+                sub.tick(now)
+                held = held.filter { h => sub.leases.contains(h.tag) }
+            },
+            _ => {
+                let floor = sub.floor(0)
+                let end = sub.streams[0].end
+                let start = if end > floor { floor + t.pick(end - floor + 1) } else { floor }
+                sub.set_start(0, start)
+                for h in held {
+                    if h.offset < sub.floor(0) {
+                        if sub.ack(h.tag, h.consumer) { return "stale ack accepted below the floor" }
+                        if sub.nack(h.tag, h.consumer, .Retry, 0, "stale", now) { return "stale nack accepted below the floor" }
+                    }
+                }
+                held = held.filter { h => sub.leases.contains(h.tag) }
+                if sub.lag(0) > end - sub.floor(0) { return "lag exceeds the retained range" }
+            },
+        }
+        let a = audit(sub)
+        if !a.is_empty() { return a }
+        let floor = sub.floor(0)
+        let end = sub.streams[0].end
+        if floor > end { return "floor $floor past end $end" }
+        let lag = sub.lag(0)
+        if lag > end - floor { return "lag $lag beyond ${end - floor}" }
+    }
+    ""
+}
+
+test "retention keeps leases, outcomes and lag consistent with the floor" {
+    let full = provide { std.sys.Host } { arteria.full_test_matrix() }
+    let trials: u64 = if full { PROPERTY_TRIALS_FULL } else { PROPERTY_TRIALS_FAST }
+    verify.property(.{ name: "subscription-retention", seed: 29, trials }) { mut t =>
+        retention_trial(mut t) == ""
+    }
+}

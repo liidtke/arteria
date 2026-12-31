@@ -140,6 +140,7 @@ Trace fields are added as `"traceId"`, `"spanId"`, `"traceFlags"` when the event
 | --- | --- | --- | --- |
 | `arteria.serve.listening` | info | `listening` | `arteria.addr`, `arteria.admin.addr`, `arteria.data_dir` |
 | `arteria.serve.stopped` | info/error | `stopped` | `error.message` on failure (written after the broker closes; see the note below) |
+| `arteria.serve.accept_failed` | error | `accept failed` | `arteria.listener`, `error.message` (rate-limited) |
 | `arteria.client.connected` | info | `client connected` | `arteria.conn.id`, `arteria.client.name`, `arteria.token.name` |
 | `arteria.client.closed` | info | `connection closed` | `arteria.conn.id` |
 | `arteria.client.refused` | warn | `client refused` | `arteria.conn.id` |

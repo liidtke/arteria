@@ -63,15 +63,19 @@ pub enum AuxJob {
     Fds { id: u64, fds: Vec<i32> }
     /// Sync every directory in `dirs`.
     Dirs { id: u64, dirs: Vec<str> }
+    /// Write the subscription state snapshot, rename it and empty the journal on the aux thread.
+    Checkpoint { id: u64, dir: str, journal_fd: i32, write: bool, bytes: Vec<u8> }
 }
 
 /// The flusher's answer to an `AuxJob`: per descriptor or directory, in order, `.None` or why it
-/// failed, and how long the whole job took.
+/// failed, and how long the whole job took. Checkpoint jobs also report how far they got.
 @derive(Eq, Show)
 pub struct AuxDone {
     pub id: u64,
     pub failures: Vec<Option<str>>,
     pub micros: u64 = 0,
+    pub renamed: bool = false,
+    pub truncated: bool = false,
 }
 
 /// The flusher's answer to a `FlushJob`: per descriptor, in order, `.None` or why its fsync
@@ -94,6 +98,14 @@ priv struct StateFlight {
 priv struct StateSyncFlight {
     id: u64,
     entries: Vec<StateFlight>,
+}
+
+/// A subscription state checkpoint running on the aux worker.
+@derive(Copy)
+priv struct StateCheckpointFlight {
+    id: u64,
+    sub_idx: u64,
+    seq: u64,
 }
 
 /// One partition a dead-letter sync covers.
@@ -364,6 +376,7 @@ pub struct Broker {
     priv aux_jobs: Vec<AuxJob>,
     priv next_aux: u64,
     priv state_sync_flight: Option<StateSyncFlight>,
+    priv state_checkpoint_flight: Option<StateCheckpointFlight>,
     priv dlq_flights: Vec<DlqFlight>,
     priv dir_flights: Vec<DirSyncFlight>,
     /// How long the flusher's flushes took, and the server's settles.

@@ -87,12 +87,20 @@ priv fn retryable(e: Error) -> bool {
     }
 }
 
-priv fn note_failure(mut c: Client) needs { std.sys.Clock } {
+priv fn note_failure(mut c: Client) needs { std.sys.Clock, std.sys.Random } {
     let max_ms = std.num.max(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
     let min_ms = std.num.min(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
-    let wait_ms = std.num.max(min_ms, c.backoff_ms)
+    let base = std.num.max(min_ms, c.backoff_ms)
+    let quarter = base / 4
+    let wait_ms = if quarter == 0 {
+        base
+    } else {
+        let span = quarter * 2 + 1
+        let roll = try { std.rand.below(std.rand.Bound(span))? } catch { std.os.Errno { .. } => quarter }
+        std.num.max(min_ms, std.num.min(max_ms, base - quarter + roll))
+    }
     c.retry_at_ns = std.sys.Clock.now() + wait_ms * 1_000_000
-    c.backoff_ms = if wait_ms >= max_ms / 2 { max_ms } else { wait_ms * 2 }
+    c.backoff_ms = if base >= max_ms / 2 { max_ms } else { std.num.min(max_ms, base * 2) }
 }
 
 /// Moves to the next address in `nodes`, wrapping around.
@@ -102,8 +110,9 @@ priv fn rotate_node(mut c: Client) {
 }
 
 /// A `CLOSE` (including `Busy` and `ShuttingDown`) moves to the next node without waiting for
-/// the reconnect backoff; other transport failures use the backoff.
-priv fn after_transport_error(mut c: Client, e: Error) needs { std.sys.Clock } {
+/// the reconnect backoff when there is another node; a single node backs off instead of
+/// reconnecting in a tight loop. Other transport failures use the backoff.
+priv fn after_transport_error(mut c: Client, e: Error) needs { std.sys.Clock, std.sys.Random } {
     let shed = if e is .Closed(_, _) {
         true
     } else if e is .Broker(code, _) {
@@ -111,8 +120,12 @@ priv fn after_transport_error(mut c: Client, e: Error) needs { std.sys.Clock } {
     } else { false }
     if shed {
         rotate_node(mut c)
-        c.retry_at_ns = 0
-        c.backoff_ms = std.num.min(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
+        if c.cfg.addresses().len() > 1 {
+            c.retry_at_ns = 0
+            c.backoff_ms = std.num.min(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
+        } else {
+            note_failure(mut c)
+        }
     } else {
         note_failure(mut c)
     }
@@ -368,7 +381,7 @@ pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Messa
             outcomes
         },
         .Err(e) => {
-            if is_fatal(e) || live.is_broken() {
+            if live.is_broken() {
                 live.close()
                 after_transport_error(mut c, e)
             } else {

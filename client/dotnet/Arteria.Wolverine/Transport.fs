@@ -153,10 +153,12 @@ type ArteriaMapper(endpoint: Endpoint) =
     for h in incoming.headers do
       envelope.Headers[h.key] <- h.value
 
-/// An envelope received from Arteria, carrying its delivery tag.
-type ArteriaEnvelope(tag: uint64) =
+/// An envelope received from Arteria, carrying its delivery tag and originating connection.
+type ArteriaEnvelope(tag: uint64, connection: Connection) =
   inherit Envelope()
+  new(tag: uint64) = ArteriaEnvelope(tag, Unchecked.defaultof<Connection>)
   member _.Tag = tag
+  member _.Connection = connection
 
 [<AbstractClass>]
 type ArteriaEndpoint(uri: Uri, role: EndpointRole) =
@@ -315,8 +317,8 @@ and ArteriaTopic(transport: ArteriaTransport, name: string) as this =
 and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, receiver: IReceiver) =
   let mapper = ArteriaMapper(endpoint)
 
-  let toEnvelope (d: Delivery) =
-    let e = ArteriaEnvelope(d.tag)
+  let toEnvelope (connection: Connection) (d: Delivery) =
+    let e = ArteriaEnvelope(d.tag, connection)
     mapper.MapIncomingToEnvelope(e, d)
     e.Data <- d.body
     e.Destination <- endpoint.Uri
@@ -340,18 +342,26 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
       do! client.DeclareSubscriptionAsync(endpoint.SubscriptionName, topics, mode, retry)
 
       do!
-        client.Consume(
+        client.ConsumeWithConnection(
           endpoint.SubscriptionName,
           credit,
-          fun d ->
+          fun connection d ->
             Task.Run(fun () ->
               task {
+                let mutable tag = d.tag
+
                 try
                   let! transformed = transport.Settings.TransformDelivery.Invoke d
-                  let e = toEnvelope transformed
+                  tag <- transformed.tag
+                  let e = toEnvelope connection transformed
                   do! receiver.ReceivedAsync(this, e :> Envelope)
                 with ex ->
                   transport.Settings.Client.log $"receive failed: {ex.Message}"
+
+                  try
+                    do! transport.Client.NackOnAsync(connection, tag, false, $"{ex.GetType().Name}: {ex.Message}")
+                  with _ ->
+                    ()
               }
               :> Task)
             |> ignore
@@ -364,12 +374,12 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
 
     member _.CompleteAsync(envelope) =
       match envelope with
-      | :? ArteriaEnvelope as e -> ValueTask(transport.Client.AckAsync e.Tag)
+      | :? ArteriaEnvelope as e -> ValueTask(transport.Client.AckOnAsync(e.Connection, e.Tag))
       | _ -> ValueTask.CompletedTask
 
     member _.DeferAsync(envelope) =
       match envelope with
-      | :? ArteriaEnvelope as e -> ValueTask(transport.Client.NackAsync(e.Tag, false, "deferred"))
+      | :? ArteriaEnvelope as e -> ValueTask(transport.Client.NackOnAsync(e.Connection, e.Tag, false, "deferred"))
       | _ -> ValueTask.CompletedTask
 
     member _.StopAsync() =
@@ -387,7 +397,7 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
         | _ -> not transport.Settings.RetryInBroker
 
       match envelope with
-      | :? ArteriaEnvelope as e -> transport.Client.NackAsync(e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
+      | :? ArteriaEnvelope as e -> transport.Client.NackOnAsync(e.Connection, e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
       | _ -> Task.CompletedTask
 
 /// A subscription for `messageType` marked as coming from a routing convention, like the ones

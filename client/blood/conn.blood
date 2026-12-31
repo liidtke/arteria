@@ -15,6 +15,9 @@ priv const READ_CHUNK: u64 = 65_536
 /// Poll token for the socket; the connection watches one descriptor.
 priv const READ_TOKEN: u64 = 1
 
+/// Most unsolicited broker errors kept for `take_error`.
+priv const MAX_ERRORS: u64 = 1_024
+
 /// An open connection. Close it with `Conn.close`.
 pub linear struct Conn {
     priv fd: i32,
@@ -26,13 +29,18 @@ pub linear struct Conn {
     priv rx_pos: u64,
     /// Reusable buffer for encoding one outgoing frame.
     priv tx: std.bytes.Bytes,
-    priv events: Vec<std.sys.PollEvent>,
     priv pending: std.VecDeque<arteria.wire.Delivery>,
     /// `ERROR` frames the broker sent with `corr = 0` (for example a refused `ACK`).
     priv errors: std.VecDeque<arteria.wire.Error>,
     priv next_corr: u32,
     priv session: Session,
     priv broken: bool,
+    priv write_timeout_ms: u64,
+    priv read_timeout_ms: u64,
+    /// When the last frame arrived from the broker, in clock nanoseconds.
+    priv last_rx_ns: u64,
+    /// When the last client-side idle `PING` was sent, or `0`.
+    priv ping_sent_ns: u64 = 0,
 }
 
 priv fn raw_close(fd: i32) needs { std.sys.Net } {
@@ -46,14 +54,26 @@ priv fn raw_recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Result<u64, st
     r
 }
 
-priv fn raw_send_all(fd: i32, data: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+priv fn raw_send_from(fd: i32, tx: std.bytes.Bytes, from: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
-    let r: Result<(), std.sys.IoError> = try {
-        std.sys.Net.send(f, data)?
-        .Ok(())
-    } catch { err => .Err(err) }
+    let r: Result<u64, std.sys.IoError> = try std.sys.Net.send_from(f, tx, from)
     let _ = std.os.into_raw(move f)
     r
+}
+
+priv fn set_nonblocking_raw(fd: i32) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(f, true)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+/// Appends one unsolicited broker error, dropping the oldest when full.
+priv fn push_error(mut conn: Conn, move e: arteria.wire.Error) {
+    if conn.errors.len() >= MAX_ERRORS {
+        let _ = conn.errors.pop_front()
+    }
+    conn.errors.push_back(move e)
 }
 
 priv fn tls_err_text(err: tls.Error) -> str {
@@ -251,6 +271,11 @@ priv fn open_connection(node: Address, cfg: Config) -> Conn
 {
     let fd_owned = connect_fd(node, cfg)?
     let raw = std.os.into_raw(move fd_owned)
+    let nonblocking: Result<(), std.sys.IoError> = set_nonblocking_raw(raw)
+    if nonblocking is .Err(e) {
+        raw_close(raw)
+        fail Error.Io(std.text.show(e))
+    }
     let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let poll = match opened {
         .Ok(p) => p,
@@ -269,7 +294,14 @@ priv fn open_connection(node: Address, cfg: Config) -> Conn
         fail Error.Io(std.text.show(e))
     }
     let stream_opt: Option<tls.io.Stream> = if cfg.tls {
-        .Some(run_tls_handshake(mut poll, raw, node, cfg)?)
+        let handshake: Result<tls.io.Stream, Error> = try run_tls_handshake(mut poll, raw, node, cfg)
+        match move handshake {
+            .Ok(stream) => .Some(stream),
+            .Err(e) => {
+                std.sys.Poll.close(mut poll) ?? ()
+                fail e
+            },
+        }
     } else { .None }
     let conn = Conn {
         fd: raw,
@@ -279,12 +311,15 @@ priv fn open_connection(node: Address, cfg: Config) -> Conn
         rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
         rx_pos: 0,
         tx: std.bytes.Bytes.with_capacity(READ_CHUNK),
-        events: Vec.with_capacity(std.sys.POLL_BATCH),
         pending: std.VecDeque.new<arteria.wire.Delivery>(),
         errors: std.VecDeque.new<arteria.wire.Error>(),
         next_corr: 0,
         session: Session {},
         broken: false,
+        write_timeout_ms: cfg.write_timeout_ms,
+        read_timeout_ms: cfg.read_timeout_ms,
+        last_rx_ns: std.sys.Clock.now(),
+        ping_sent_ns: 0,
     }
     let hello: Result<(), Error> = try handshake(mut conn, cfg)
     match hello {
@@ -432,6 +467,56 @@ priv fn tls_write_all_stream(mut conn: Conn, data: [u8], deadline: u64) -> Resul
     }
 }
 
+/// Sends the already-encoded bytes in `conn.tx`, honouring `write_timeout_ms` on TLS and
+/// plain TCP alike. Marks the connection broken on failure.
+priv fn send_tx(mut conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error } {
+    let deadline = deadline_after(conn.write_timeout_ms)
+    if conn.tls_mode {
+        let sent: Result<(), Error> = tls_write_all_stream(mut conn, conn.tx.view_of(), deadline)
+        match sent {
+            .Ok(_) => return,
+            .Err(e) => {
+                conn.broken = true
+                fail e
+            },
+        }
+    }
+    let at: u64 = 0
+    loop {
+        if at == conn.tx.len() { return }
+        if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
+            conn.broken = true
+            fail Error.Io("write timed out")
+        }
+        let sent: Result<u64, std.sys.IoError> = raw_send_from(conn.fd, conn.tx, at)
+        match move sent {
+            .Ok(n) => if n == 0 {
+                conn.broken = true
+                fail Error.Io("write made no progress")
+            } else {
+                at += n
+            },
+            .Err(e) => if e.kind == .WouldBlock {
+                let ready: Result<bool, Error> = wait_conn(mut conn, std.sys.Interest.of(.Writable), deadline)
+                match move ready {
+                    .Ok(true) => {},
+                    .Ok(false) => {
+                        conn.broken = true
+                        fail Error.Io("write timed out")
+                    },
+                    .Err(we) => {
+                        conn.broken = true
+                        fail we.clone()
+                    },
+                }
+            } else {
+                conn.broken = true
+                fail Error.Io(std.text.show(e))
+            },
+        }
+    }
+}
+
 priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
@@ -442,25 +527,21 @@ priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
         conn.broken = true
         fail Error.Protocol("cannot encode frame: ${e.text}")
     }
-    if conn.tls_mode {
-        let sent: Result<(), Error> = tls_write_all_stream(mut conn, conn.tx.view_of(), std.u64.MAX)
-        match sent {
-            .Ok(_) => {},
-            .Err(e) => {
-                conn.broken = true
-                fail e
-            },
-        }
-        return
+    send_tx(mut conn)?
+}
+
+/// Writes an already-built `PUBLISH` frame from `messages` without copying them.
+priv fn write_publish_frame(mut conn: Conn, corr: u32, messages: [arteria.wire.Message])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    if conn.broken { fail Error.Io("connection is closed") }
+    conn.tx.clear()
+    let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode_publish(corr, messages, mut conn.tx)
+    if encoded is .Err(e) {
+        conn.broken = true
+        fail Error.Protocol("cannot encode PUBLISH frame: ${e.text}")
     }
-    let sent: Result<(), std.sys.IoError> = raw_send_all(conn.fd, conn.tx.view_of())
-    match sent {
-        .Ok(_) => {},
-        .Err(e) => {
-            conn.broken = true
-            fail Error.Io(std.text.show(e))
-        },
-    }
+    send_tx(mut conn)?
 }
 
 /// Sends `body` with `corr = 0`: the broker replies only on failure (stored in `take_error`).
@@ -474,35 +555,17 @@ pub fn Conn.send(mut conn: Conn, move body: arteria.wire.Body)
 priv fn wait_readable(mut conn: Conn, timeout_ns: Option<u64>) -> bool
     needs { std.sys.Poll, std.sys.Clock } fails { Error }
 {
-    let deadline: Option<u64> = match timeout_ns {
-        .Some(ns) => .Some(std.sys.Clock.now() + ns),
-        .None => .None,
+    let deadline: u64 = match timeout_ns {
+        .Some(ns) => std.u64.saturating_add(std.sys.Clock.now(), ns),
+        .None => std.u64.MAX,
     }
-    let first = true
-    loop {
-        let wait_ns: Option<u64> = match deadline {
-            .Some(d) => {
-                let now = std.sys.Clock.now()
-                if now >= d {
-                    if first { .Some(0) } else { break false }
-                } else {
-                    .Some(d - now)
-                }
-            },
-            .None => .None,
-        }
-        first = false
-        let waited: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut conn.poll, mut conn.events, wait_ns)
-        let n = match waited {
-            .Ok(n) => n,
-            .Err(e) => {
-                conn.broken = true
-                fail Error.Io(std.text.show(e))
-            },
-        }
-        if n > 0 { break true }
-        if conn.poll.was_interrupted() { continue }
-        break false
+    let waited: Result<bool, std.sys.IoError> = wait_fd(mut conn.poll, conn.fd, std.sys.Interest.of(.Readable), deadline)
+    match move waited {
+        .Ok(ready) => ready,
+        .Err(e) => {
+            conn.broken = true
+            fail Error.Io(std.text.show(e))
+        },
     }
 }
 
@@ -532,6 +595,8 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
                     conn.rx.clear()
                     conn.rx_pos = 0
                 }
+                conn.last_rx_ns = std.sys.Clock.now()
+                conn.ping_sent_ns = 0
                 return .Some(frame)
             },
             .Ok(.None) => {
@@ -576,18 +641,78 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
             }
             continue
         }
-        if !wait_readable(mut conn, timeout_ns)? { return .None }
+        if !wait_readable(mut conn, deadline_left(deadline))? { return .None }
         let got: Result<u64, std.sys.IoError> = raw_recv(conn.fd, mut conn.rx, READ_CHUNK)
-        match got {
+        match move got {
             .Ok(0) => {
                 conn.broken = true
                 fail Error.Closed(0, "broker closed the connection")
             },
             .Ok(_) => continue,
-            .Err(e) => {
+            .Err(e) => if e.kind == .WouldBlock {
+                continue
+            } else {
                 conn.broken = true
                 fail Error.Io(std.text.show(e))
             },
+        }
+    }
+}
+
+priv fn heartbeat_ns(conn: Conn) -> u64 {
+    conn.session.heartbeat_ms.to_u64() * 1_000_000
+}
+
+priv fn silence_window_ns(conn: Conn) -> u64 {
+    let hb = heartbeat_ns(conn)
+    if hb > 0 { hb * 3 } else { conn.read_timeout_ms * 1_000_000 }
+}
+
+/// Reads one frame under the silence watchdog: a heartbeat-idle connection sends a client
+/// `PING`, and a broker silent for the watchdog window marks the connection broken and fails.
+/// `None` only when the caller's own timeout expires.
+priv fn read_watched(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wire.Frame>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    let op_deadline: u64 = match timeout_ns {
+        .Some(ns) => std.u64.saturating_add(std.sys.Clock.now(), ns),
+        .None => std.u64.MAX,
+    }
+    loop {
+        let now = std.sys.Clock.now()
+        if op_deadline != std.u64.MAX && now >= op_deadline { return .None }
+        let window = silence_window_ns(conn)
+        let silence_at = if window > 0 {
+            let at = std.u64.saturating_add(conn.last_rx_ns, window)
+            if now >= at {
+                conn.broken = true
+                fail Error.Io("broker silent for ${window / 1_000_000} ms")
+            }
+            at
+        } else { std.u64.MAX }
+        let hb = heartbeat_ns(conn)
+        let ping_at = if hb > 0 {
+            let base = if conn.ping_sent_ns > conn.last_rx_ns { conn.ping_sent_ns } else { conn.last_rx_ns }
+            let at = std.u64.saturating_add(base, hb)
+            if now >= at {
+                conn.ping_sent_ns = now
+                write_frame(mut conn, 0, .Ping)?
+                continue
+            }
+            at
+        } else { std.u64.MAX }
+        let wake = op_deadline
+        if silence_at < wake { wake = silence_at }
+        if ping_at < wake { wake = ping_at }
+        let wait_ns: Option<u64> = match deadline_left(wake) {
+            .None => .None,
+            .Some(0) => continue,
+            .Some(ns) => .Some(ns),
+        }
+        let next = read_frame(mut conn, wait_ns)?
+        match move next {
+            .Some(frame) => return .Some(frame),
+            .None => continue,
         }
     }
 }
@@ -602,7 +727,7 @@ priv fn unsolicited(mut conn: Conn, move frame: arteria.wire.Frame)
         .Ping => write_frame(mut conn, corr, .Pong)?,
         .Pong => {},
         .Deliver(d) => conn.pending.push_back(d),
-        .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text }),
+        .Error { code, text } => push_error(mut conn, arteria.wire.Error { code, text }),
         .Close { code, text } => {
             conn.broken = true
             fail Error.Closed(code, text)
@@ -623,7 +748,7 @@ pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wir
     let corr = next_corr(mut conn)
     write_frame(mut conn, corr, move body)?
     loop {
-        let next = read_frame(mut conn, .None)?
+        let next = read_watched(mut conn, .None)?
         let .Some(frame) = next else { continue }
         if frame.corr == corr {
             match move frame.body {
@@ -669,14 +794,14 @@ pub fn Conn.next_delivery(mut conn: Conn, timeout_ms: Option<u64>) -> Option<art
             },
             .None => .None,
         }
-        let next = read_frame(mut conn, remaining)?
+        let next = read_watched(mut conn, remaining)?
         let .Some(frame) = next else { return .None }
         let corr = frame.corr
         match move frame.body {
             .Deliver(d) => return .Some(d),
             .Ping => write_frame(mut conn, corr, .Pong)?,
             .Pong => {},
-            .Error { code, text } => conn.errors.push_back(arteria.wire.Error { code, text }),
+            .Error { code, text } => push_error(mut conn, arteria.wire.Error { code, text }),
             .Close { code, text } => {
                 conn.broken = true
                 fail Error.Closed(code, text)
@@ -697,14 +822,34 @@ priv struct BatchSent {
     count: u64,
 }
 
-/// Publishes `messages` as `PUBLISH` frames of at most `batch_size` messages, keeping up to the
-/// broker's `max_inflight` messages unconfirmed locally and collecting `CONFIRM`s in order.
-/// Frames sent before a confirm share one broker batch, like concurrent publishes in other
-/// clients. Deliveries that arrive while waiting are buffered for `next_delivery`.
+/// Frame bytes before the messages of a `PUBLISH`: len u32, kind u8, corr u32, count u16.
+priv const PUBLISH_FRAME_OVERHEAD: u64 = 11
+
+/// Bytes one message takes in a `PUBLISH` payload.
+priv fn message_bytes(m: arteria.wire.Message) -> u64 {
+    let n = 2 + m.topic.len() + 2 + m.key.len() + 16 + 2 + 4 + m.body.len()
+    for h in m.headers {
+        n += 4 + h.key.len() + h.value.len()
+    }
+    n
+}
+
+/// Publishes `messages` as `PUBLISH` frames of at most `batch_size` messages and `max_frame`
+/// encoded bytes, keeping up to the broker's `max_inflight` messages unconfirmed locally and
+/// collecting `CONFIRM`s in order. A single message that cannot fit in `max_frame` is refused
+/// before anything is sent. Deliveries that arrive while waiting are buffered for
+/// `next_delivery`.
 pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Message>, batch_size: u64) -> Vec<arteria.wire.Outcome>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     if messages.is_empty() { return [] }
+    let max_frame = conn.session.max_frame.to_u64()
+    for m in messages {
+        let need = PUBLISH_FRAME_OVERHEAD + message_bytes(m)
+        if need > max_frame {
+            fail Error.Protocol("message needs $need bytes, over max_frame $max_frame")
+        }
+    }
     let queue = std.VecDeque.with_capacity<arteria.wire.Message>(messages.len())
     for m in move messages { queue.push_back(m) }
     let chunk = std.num.max(1, batch_size)
@@ -714,21 +859,33 @@ pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Messa
     let inflight: u64 = 0
     loop {
         if queue.is_empty() && pending.is_empty() { break }
-        while !queue.is_empty() && (pending.is_empty() || inflight + std.num.min(chunk, queue.len()) <= window) {
-            let take = std.num.min(chunk, queue.len())
-            let batch: Vec<arteria.wire.Message> = Vec.with_capacity(take)
-            for _ in 0..take {
+        while !queue.is_empty() && inflight < window {
+            let room = window - inflight
+            let limit = std.num.min(chunk, room)
+            let batch: Vec<arteria.wire.Message> = Vec.with_capacity(limit)
+            let bytes: u64 = 0
+            while batch.len() < limit && !queue.is_empty() {
                 let .Some(m) = queue.pop_front() else { break }
+                let n = message_bytes(m)
+                if !batch.is_empty() && PUBLISH_FRAME_OVERHEAD + bytes + n > max_frame {
+                    queue.push_front(m)
+                    break
+                }
                 batch.push(move m)
+                bytes += n
             }
             let count = batch.len()
+            if count == 0 { break }
             let corr = next_corr(mut conn)
-            write_frame(mut conn, corr, .Publish(move batch))?
+            write_publish_frame(mut conn, corr, batch.view_of())?
             pending.push_back(BatchSent { corr, count })
             inflight += count
         }
-        if pending.is_empty() { continue }
-        let next = read_frame(mut conn, .None)?
+        if pending.is_empty() {
+            if queue.is_empty() { break }
+            continue
+        }
+        let next = read_watched(mut conn, .None)?
         let .Some(frame) = next else { continue }
         let corr = frame.corr
         match move frame.body {
@@ -754,7 +911,7 @@ pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Messa
             .Pong => {},
             .Error { code, text } => {
                 if corr == 0 {
-                    conn.errors.push_back(arteria.wire.Error { code, text })
+                    push_error(mut conn, arteria.wire.Error { code, text })
                 } else {
                     conn.broken = true
                     fail Error.Broker(code, text)

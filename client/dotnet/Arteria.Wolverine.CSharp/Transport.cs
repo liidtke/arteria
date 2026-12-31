@@ -73,12 +73,18 @@ public sealed class ArteriaMapper : EnvelopeMapper<Delivery, OutgoingHeaders>
 
 public sealed class ArteriaEnvelope : Envelope
 {
-    public ArteriaEnvelope(ulong tag)
+    public ArteriaEnvelope(ulong tag, Connection connection)
     {
         Tag = tag;
+        Connection = connection;
+    }
+
+    public ArteriaEnvelope(ulong tag) : this(tag, null!)
+    {
     }
 
     public ulong Tag { get; }
+    public Connection Connection { get; }
 }
 
 public abstract class ArteriaEndpoint : Endpoint
@@ -262,24 +268,37 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
             topics,
             settings.Mode,
             settings.Retry).ConfigureAwait(false);
-        await client.ConsumeAsync(
+        await client.ConsumeWithConnectionAsync(
             _endpoint.SubscriptionName,
             settings.Credit,
-            delivery => _ = Task.Run(() => ProcessDeliveryAsync(delivery))).ConfigureAwait(false);
+            (connection, delivery) => _ = Task.Run(() => ProcessDeliveryAsync(connection, delivery))).ConfigureAwait(false);
     }
 
-    private async Task ProcessDeliveryAsync(Delivery delivery)
+    private static async Task SettleBestEffortAsync(Func<Task> settle)
+    {
+        try
+        {
+            await settle().ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task ProcessDeliveryAsync(Connection connection, Delivery delivery)
     {
         var client = _transport.Client;
         var options = _transport.Settings;
+        var tag = delivery.Tag;
         try
         {
             if (options.TransformDelivery is not null)
             {
                 delivery = await options.TransformDelivery(delivery).ConfigureAwait(false);
+                tag = delivery.Tag;
             }
 
-            var envelope = ToEnvelope(delivery);
+            var envelope = ToEnvelope(connection, delivery);
             if (options.TryGetTopicType(delivery.Topic, out var messageType))
             {
                 envelope.SetMessageType(messageType);
@@ -288,25 +307,27 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
         }
         catch (DeliveryAckException)
         {
-            await client.AckAsync(delivery.Tag).ConfigureAwait(false);
+            await SettleBestEffortAsync(() => client.AckOnAsync(connection, tag)).ConfigureAwait(false);
         }
         catch (DeliveryRetryException e)
         {
-            await client.NackAsync(delivery.Tag, false, e.Message).ConfigureAwait(false);
+            await SettleBestEffortAsync(() => client.NackOnAsync(connection, tag, false, e.Message)).ConfigureAwait(false);
         }
         catch (DeliveryDeadLetterException e)
         {
-            await client.NackAsync(delivery.Tag, true, e.Message).ConfigureAwait(false);
+            await SettleBestEffortAsync(() => client.NackOnAsync(connection, tag, true, e.Message)).ConfigureAwait(false);
         }
         catch (Exception e)
         {
             options.Client.Log?.Invoke($"receive failed: {e.Message}");
+            await SettleBestEffortAsync(() =>
+                client.NackOnAsync(connection, tag, false, $"{e.GetType().Name}: {e.Message}")).ConfigureAwait(false);
         }
     }
 
-    private ArteriaEnvelope ToEnvelope(Delivery delivery)
+    private ArteriaEnvelope ToEnvelope(Connection connection, Delivery delivery)
     {
-        var envelope = new ArteriaEnvelope(delivery.Tag);
+        var envelope = new ArteriaEnvelope(delivery.Tag, connection);
         _mapper.MapIncomingToEnvelope(envelope, delivery);
         envelope.Data = delivery.Body;
         envelope.Destination = _endpoint.Uri;
@@ -326,15 +347,15 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
 
     public ValueTask CompleteAsync(Envelope envelope)
     {
-        return envelope is ArteriaEnvelope e
-            ? new ValueTask(_transport.Client.AckAsync(e.Tag))
+        return envelope is ArteriaEnvelope { Connection: not null } e
+            ? new ValueTask(_transport.Client.AckOnAsync(e.Connection, e.Tag))
             : ValueTask.CompletedTask;
     }
 
     public ValueTask DeferAsync(Envelope envelope)
     {
-        return envelope is ArteriaEnvelope e
-            ? new ValueTask(_transport.Client.NackAsync(e.Tag, false, "deferred"))
+        return envelope is ArteriaEnvelope { Connection: not null } e
+            ? new ValueTask(_transport.Client.NackOnAsync(e.Connection, e.Tag, false, "deferred"))
             : ValueTask.CompletedTask;
     }
 
@@ -350,8 +371,8 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
         var dead = ex is DeadLetterException
             || ex is DeliveryDeadLetterException
             || !_transport.Settings.RetryInBroker;
-        return envelope is ArteriaEnvelope e
-            ? _transport.Client.NackAsync(e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
+        return envelope is ArteriaEnvelope { Connection: not null } e
+            ? _transport.Client.NackOnAsync(e.Connection, e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
             : Task.CompletedTask;
     }
 }

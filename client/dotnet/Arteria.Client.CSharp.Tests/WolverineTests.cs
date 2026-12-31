@@ -109,6 +109,57 @@ public class WolverineTests
     }
 
     [Test]
+    public async Task TransformDelivery_exception_nacks_on_the_origin_connection()
+    {
+        await using var broker = new MiniBroker();
+        var builder = Host.CreateDefaultBuilder();
+        builder.UseWolverine(opts =>
+        {
+            opts.ServiceName = "transform-consumer";
+            opts.Discovery.DisableConventionalDiscovery();
+            opts.Discovery.IncludeType<PlainIncomingHandler>();
+            opts.UseArteria(a =>
+            {
+                a.SubscriptionName = "transform-sub";
+                a.Client.Connection.Host = "127.0.0.1";
+                a.Client.Connection.Port = broker.Port;
+                a.Client.Connection.Name = "transform-test";
+                a.Client.Connection.Token = "test";
+                a.TransformDelivery = _ => throw new InvalidOperationException("boom");
+            });
+        });
+        builder.ConfigureServices(services => services.AddSingleton(new PlainSink()));
+        using var host = builder.Build();
+        await host.StartAsync();
+        try
+        {
+            await broker.WaitAsync(
+                () => broker.Received.Select(f => f.Body).OfType<Subscribe>().Any(),
+                "subscribe");
+            await broker.SendDeliveryAsync(new Delivery(
+                5,
+                "transform-sub",
+                Naming.TopicFor(typeof(PlainIncoming)),
+                0,
+                0,
+                1,
+                1_700_000_000_000,
+                Id.New(),
+                "",
+                new[] { new Header("type", typeof(PlainIncoming).FullName!) },
+                Array.Empty<byte>()));
+            await broker.WaitAsync(() => broker.Nacked.Any(n => n.Tag == 5), "nack");
+            var nack = broker.Nacked.Single(n => n.Tag == 5);
+            Assert.That(nack.Dead, Is.False);
+            Assert.That(nack.Reason, Does.Contain("boom"));
+        }
+        finally
+        {
+            await host.StopAsync();
+        }
+    }
+
+    [Test]
     public async Task UseArteria_publishes_unhandled_message_types_to_their_topic()
     {
         await using var broker = new MiniBroker();

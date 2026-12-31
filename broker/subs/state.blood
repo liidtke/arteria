@@ -62,6 +62,27 @@ pub struct State {
     priv scratch: std.bytes.Bytes,
     /// Topic and partition of each stream index in the changes, from `set_streams`.
     priv names: Vec<(str, u16)>,
+    /// Sequence number of the snapshot last renamed into place.
+    priv snap_seq: u64 = 0,
+    /// A snapshot was renamed but its journal truncation has not succeeded yet.
+    priv needs_truncate: bool = false,
+}
+
+/// Outcome of one checkpoint file operation performed by the aux worker.
+@derive(Eq, Show)
+pub struct CheckpointRun {
+    pub renamed: bool = false,
+    pub truncated: bool = false,
+    pub failure: str = "",
+}
+
+/// What the aux worker needs to finish one checkpoint, prepared on the poll loop.
+pub struct CheckpointJob {
+    pub seq: u64,
+    pub dir: str,
+    pub journal_fd: i32,
+    pub write: bool,
+    pub bytes: Vec<u8>,
 }
 
 // ---- raw descriptor helpers ----
@@ -292,7 +313,7 @@ pub fn State.open(dir: str) -> Opened needs { std.sys.Fs } fails { StateError } 
         arteria.fsio.close(fd)
         fail e
     }
-    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, durable_seq: seq, scratch: std.bytes.Bytes.new(), names: [] }
+    let state = State { dir: dir.clone(), journal, fd, seq, size, dirty: false, durable_seq: seq, scratch: std.bytes.Bytes.new(), names: [], snap_seq, needs_truncate: false }
     Opened { state, streams: finished(move all) }
 }
 
@@ -331,12 +352,13 @@ priv fn name_streams(mut st: State, sub: Sub) {
 pub fn State.append(mut st: State, changes: [Change]) needs { std.sys.Fs } fails { StateError } {
     if changes.is_empty() { return }
     st.scratch.clear()
+    let added: u64 = 0
     for c in changes {
         let start = st.scratch.len()
         st.scratch.push_u32_be(0)
         st.scratch.push_u32_be(0)
-        st.seq += 1
-        st.scratch.push_u64_be(st.seq)
+        added += 1
+        st.scratch.push_u64_be(st.seq + added)
         match c {
             .Done { stream, offset } => {
                 let entry = st.names.get_view(stream) ?? fail .Corrupt("change for unnamed stream $stream")
@@ -373,6 +395,7 @@ pub fn State.append(mut st: State, changes: [Change]) needs { std.sys.Fs } fails
         truncate_fd(st.fd, st.size)?
         fail e
     }
+    st.seq += added
     st.size += st.scratch.len()
     st.dirty = true
 }
@@ -415,9 +438,7 @@ pub fn State.should_checkpoint(st: State) -> bool {
     st.size >= CHECKPOINT_BYTES
 }
 
-/// Writes `streams` (from `Sub.snapshot`) as the snapshot and empties the journal. Call after
-/// appending every change taken from the subscription.
-pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.Fs } fails { StateError } {
+priv fn encode_snapshot(st: State, streams: [StreamState]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_u32_be(SNAP_MAGIC)
     out.push_u16_be(SNAP_VERSION)
@@ -442,23 +463,86 @@ pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.F
         }
     }
     out.push_u32_be(std.hash.crc32c(out))
-    let tmp = std.path.join(st.dir, "state.snap.tmp")
-    let snap = std.path.join(st.dir, "state.snap")
-    let fd = try { arteria.fsio.open(tmp, .ReadWriteCreateTrunc)? } catch { e => fail io(e) }
-    let wrote: Result<(), StateError> = try {
-        write_at(fd, 0, out)?
-        sync_fd(fd)?
+    out
+}
+
+/// Writes the prepared snapshot (or just finishes the journal truncation after an earlier
+/// partial checkpoint) and syncs the journal. Runs on the aux worker.
+pub fn run_checkpoint(dir: str, journal_fd: i32, write: bool, bytes: [u8]) -> CheckpointRun needs { std.sys.Fs } {
+    let tmp = std.path.join(dir, "state.snap.tmp")
+    let snap = std.path.join(dir, "state.snap")
+    if write {
+        let opened: Result<i32, std.sys.IoError> = try arteria.fsio.open(tmp, .ReadWriteCreateTrunc)
+        let fd = match move opened {
+            .Ok(f) => f,
+            .Err(e) => return CheckpointRun { failure: "${std.text.show(e.kind)} ${e.path}" },
+        }
+        let wrote: Result<(), std.sys.IoError> = try {
+            arteria.fsio.write_all_at(fd, 0, bytes)?
+            arteria.fsio.sync(fd)?
+        }
+        arteria.fsio.close(fd)
+        if wrote is .Err(e) {
+            return CheckpointRun { failure: "${std.text.show(e.kind)} ${e.path}" }
+        }
+        let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, snap)
+        if renamed is .Err(e) {
+            return CheckpointRun { failure: "${std.text.show(e.kind)} ${e.path}" }
+        }
     }
-    arteria.fsio.close(fd)
-    if wrote is .Err(e) { fail e }
-    try { std.sys.Fs.rename(tmp, snap)? } catch { e => fail io(e) }
-    sync_dir(st.dir)?
-    truncate_fd(st.fd, JOURNAL_HEADER_LEN)?
-    // From here the journal is empty, whether or not its sync below lands: the next append
-    // goes right after the header, never past a hole the replay would stop at.
-    st.size = JOURNAL_HEADER_LEN
-    st.dirty = true
-    sync_fd(st.fd)?
-    st.dirty = false
-    st.durable_seq = st.seq
+    let synced_dir: Result<(), std.sys.IoError> = try arteria.fsio.sync_dir(dir)
+    if synced_dir is .Err(e) {
+        return CheckpointRun { renamed: true, failure: "${std.text.show(e.kind)} ${e.path}" }
+    }
+    let truncated: Result<(), std.sys.IoError> = try arteria.fsio.truncate(journal_fd, JOURNAL_HEADER_LEN)
+    if truncated is .Err(e) {
+        return CheckpointRun { renamed: true, failure: "${std.text.show(e.kind)} ${e.path}" }
+    }
+    let synced: Result<(), std.sys.IoError> = try arteria.fsio.sync(journal_fd)
+    if synced is .Err(e) {
+        return CheckpointRun { renamed: true, truncated: true, failure: "${std.text.show(e.kind)} ${e.path}" }
+    }
+    CheckpointRun { renamed: true, truncated: true, failure: "" }
+}
+
+/// Prepares the aux-worker job for checkpointing `streams`.
+pub fn State.checkpoint_job(st: State, streams: [StreamState]) -> CheckpointJob {
+    let write = !(st.needs_truncate && st.snap_seq == st.seq)
+    let bytes: Vec<u8> = if write { std.bytes.Bytes.into_vec(encode_snapshot(st, streams)) } else { [] }
+    CheckpointJob { seq: st.seq, dir: st.dir.clone(), journal_fd: st.fd, write, bytes }
+}
+
+/// Applies a finished checkpoint operation to the in-memory journal state. Returns the failure
+/// text when it failed.
+pub fn State.apply_checkpoint(mut st: State, seq: u64, move r: CheckpointRun) -> Option<str> {
+    if r.failure.is_empty() {
+        st.snap_seq = seq
+        st.size = JOURNAL_HEADER_LEN
+        st.dirty = false
+        st.durable_seq = std.num.max(st.durable_seq, seq)
+        st.needs_truncate = false
+        return .None
+    }
+    if r.renamed {
+        st.snap_seq = seq
+        if r.truncated {
+            st.size = JOURNAL_HEADER_LEN
+            st.dirty = true
+            st.needs_truncate = false
+        } else {
+            st.needs_truncate = true
+        }
+    }
+    .Some(r.failure)
+}
+
+/// Writes `streams` (from `Sub.snapshot`) as the snapshot and empties the journal. Call after
+/// appending every change taken from the subscription.
+pub fn State.checkpoint(mut st: State, streams: [StreamState]) needs { std.sys.Fs } fails { StateError } {
+    let seq = st.seq
+    let write = !(st.needs_truncate && st.snap_seq == seq)
+    let bytes: Vec<u8> = if write { std.bytes.Bytes.into_vec(encode_snapshot(st, streams)) } else { [] }
+    let result = run_checkpoint(st.dir, st.fd, write, bytes)
+    let failure = st.apply_checkpoint(seq, move result)
+    if failure is .Some(why) { fail .Io(why) }
 }

@@ -297,6 +297,37 @@ test "a frame that trickles in for longer than the frame timeout closes the conn
 }
 
 
+test "a closing connection is force-closed after the closing timeout" {
+    let s = ready(0)?
+    push(mut s, 3, .Close { code: 0, text: "bye" })?
+    let _ = s.receive(cfg(), 0)
+    assert s.phase == .Closing
+    assert !s.tick(cfg(), 9_999_000_000)
+    assert s.tick(cfg(), 10_000_000_000)
+}
+
+test "PONG and ACK frames progress while the outbox is paused" {
+    let small = Config { max_outbox_bytes: 64, ..cfg() }
+    let s = ready(0)?
+    while !s.outbox_paused() {
+        s.send(arteria.wire.Frame { corr: 0, body: .Ok })
+        s.check_outbox(small)
+    }
+    assert s.outbox_paused()
+    assert client_readable(s, 256, false)
+    assert !client_readable(s, 256, true)
+    push(mut s, 10, .Ping)?
+    push(mut s, 11, .Ack([7, 8]))?
+    let requests = s.receive(small, 1)
+    assert requests.len() == 1 && requests[0].corr == 11
+    match requests[0].body {
+        .Ack(tags) => assert tags == [7, 8],
+        _ => assert false,
+    }
+    let frames = drain(mut s)?
+    assert frames[frames.len() - 1].body == arteria.wire.Body.Pong
+}
+
 test "the outbox high-water mark pauses reads and resumes at half" {
     let small = Config { max_outbox_bytes: 64, ..cfg() }
     let s = ready(0)?

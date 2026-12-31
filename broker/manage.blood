@@ -293,7 +293,10 @@ pub fn Broker.redrive(mut b: Broker, subscription: str, offset: Option<u64>, now
         .None => (floor, end),
     }
     // How far the copy got: the next offset to copy, how many were copied, and why it stopped
-    // early, if it did.
+    // early, if it did. Written records are flushed every `REDRIVE_FLUSH_BYTES` or 1000
+    // records so a large DLQ cannot grow `Log.tail` without bound.
+    let pending_records: u64 = 0
+    let pending_bytes: u64 = 0
     let (reached, copied, stopped) = loop (at: u64 = from, n: u64 = 0) {
         if at >= upto { break (at, n, "") }
         let got: Result<Vec<arteria.store.Record>, arteria.store.Error> = try b.topics[dlq].read_from(0, at, 256, 0)
@@ -307,6 +310,10 @@ pub fn Broker.redrive(mut b: Broker, subscription: str, offset: Option<u64>, now
         let stopped = ""
         for record in move records {
             if record.offset >= upto { break }
+            let header_bytes: u64 = loop (i: u64 = 0, acc: u64 = 0) {
+                if i == record.headers.len() { break acc }
+                continue(i + 1, acc + record.headers[i].key.len() + record.headers[i].value.len() + 4)
+            }
             let copy = arteria.wire.Message { topic: redrive_name(subscription), key: record.key.clone(), id: record.id, headers: redriven_headers(record, now_ms), body: record.body.clone() }
             let put: Result<arteria.store.Placed, arteria.store.Error> = try b.topics[target].append(now_ms, copy)
             if put is .Err(err) {
@@ -315,6 +322,22 @@ pub fn Broker.redrive(mut b: Broker, subscription: str, offset: Option<u64>, now
             }
             last = record.offset + 1
             count += 1
+            pending_records += 1
+            pending_bytes += record.key.len() + record.body.len() + header_bytes + 64
+            if pending_records >= 1000 || pending_bytes >= REDRIVE_FLUSH_BYTES {
+                let failed = b.topics[target].write_pending()
+                if !failed.is_empty() {
+                    let why = ""
+                    for (_, err) in failed {
+                        if why.is_empty() { why = std.text.show(err) }
+                    }
+                    let rolled: Result<(), arteria.store.Error> = try b.topics[target].rollback()
+                    let also = if rolled is .Err(re) { "; dropping the copies failed too: ${std.text.show(re)}" } else { "" }
+                    fail admin_err(500, "cannot write the redrive topic: $why$also")
+                }
+                pending_records = 0
+                pending_bytes = 0
+            }
         }
         if !stopped.is_empty() { break (last, count, stopped) }
         continue(last, count)
@@ -368,6 +391,9 @@ pub struct ReplayResult {
 /// journaled, synced and checkpointed before returning.
 pub fn Broker.replay(mut b: Broker, subscription: str, from_ms: Option<u64>, earliest: bool, now_ms: u64) -> ReplayResult needs { std.sys.Fs } fails { AdminError } {
     let si = sub_named(b, subscription)?
+    if b.state_sync_flight.is_some() || b.state_checkpoint_flight.is_some() {
+        fail admin_err(503, "subscription state is syncing; retry replay")
+    }
     if !b.subs[si].sub.replay_ready() {
         fail admin_err(409, "subscription $subscription has deliveries in flight or dead letters waiting")
     }
@@ -397,13 +423,13 @@ pub fn Broker.replay(mut b: Broker, subscription: str, from_ms: Option<u64>, ear
     }
     let put: Result<(), arteria.subs.StateError> = try b.subs[si].state.append(resets.view_of())
     if put is .Err(e) { fail admin_err(500, "cannot journal replay: ${std.text.show(e)}") }
-    if !b.subs[si].sub.replay(floors.view_of()) {
-        fail admin_err(409, "subscription $subscription changed while replaying")
-    }
     let synced: Result<(), arteria.subs.StateError> = try b.subs[si].state.sync()
     if synced is .Err(e) {
         note(mut b, LogEvent.error(EVENT_STORAGE_STATE_WRITE_FAILED, "state write failed", [("arteria.subscription.name", subscription.clone()), ("error.message", std.text.show(e))]))
         fail admin_err(500, "cannot sync replay: ${std.text.show(e)}")
+    }
+    if !b.subs[si].sub.replay(floors.view_of()) {
+        fail admin_err(409, "subscription $subscription changed while replaying")
     }
     let snapped = b.subs[si].sub.snapshot()
     let checkpointed: Result<(), arteria.subs.StateError> = try b.subs[si].state.checkpoint(snapped)
@@ -430,6 +456,69 @@ pub fn Broker.purge(mut b: Broker, subscription: str) -> u64 needs { std.sys.Fs 
 /// Bytes copied at a time when snapshotting a file.
 priv const COPY_CHUNK: u64 = 1_048_576
 
+/// Record bytes between `write_pending` calls during a redrive.
+priv const REDRIVE_FLUSH_BYTES: u64 = 1_048_576
+
+/// Whether `name` in a snapshot source directory is an immutable sealed segment file that can
+/// be hard-linked instead of copied. The highest-base `.log` in a directory is the active
+/// segment and must be copied.
+priv fn snapshot_linkable(entries: [std.sys.DirEntry], name: str) -> bool {
+    if name.ends_with(".idx") { return true }
+    if !name.ends_with(".log") { return false }
+    for e in entries {
+        if e.kind == .File && e.name.ends_with(".log") && e.name.cmp(name) == .Greater { return false }
+    }
+    true
+}
+
+priv fn snapshot_hardlink(src: str, dst: str) -> bool needs { std.sys.Fs } {
+    let linked: Result<(), std.sys.IoError> = try std.sys.Fs.link_os(std.path.OsPath.from_str(src), std.path.OsPath.from_str(dst))
+    match move linked {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+}
+
+priv fn snapshot_file_size(path: str) -> u64 needs { std.sys.Fs } {
+    let stat: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(path)
+    match move stat {
+        .Ok(s) => s.len,
+        .Err(_) => 0,
+    }
+}
+
+priv fn copy_snapshot_file(src: str, dst: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sfd = arteria.fsio.open(src, .Read)?
+    let opened: Result<i32, std.sys.IoError> = try arteria.fsio.open(dst, .ReadWriteCreateTrunc)
+    let dfd = match move opened {
+        .Ok(fd) => fd,
+        .Err(e) => {
+            arteria.fsio.close(sfd)
+            fail e
+        },
+    }
+    let wrote: Result<u64, std.sys.IoError> = try {
+        let total = arteria.fsio.size(sfd)?
+        let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+        let at: u64 = 0
+        while at < total {
+            chunk.clear()
+            let n = arteria.fsio.read_at(sfd, at, std.num.min(COPY_CHUNK, total - at), mut chunk)?
+            if n == 0 { break }
+            arteria.fsio.write_all_at(dfd, at, chunk.view_of())?
+            at += n
+        }
+        arteria.fsio.sync(dfd)?
+        total
+    }
+    arteria.fsio.close(sfd)
+    arteria.fsio.close(dfd)
+    match wrote {
+        .Ok(n) => n,
+        .Err(err) => fail err,
+    }
+}
+
 priv fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(to)?
     let entries = std.sys.Fs.list(from)?
@@ -442,34 +531,22 @@ priv fn copy_tree(from: str, to: str) -> u64 needs { std.sys.Fs } fails { std.sy
             copy_tree(src, dst)?
         } else if e.name.ends_with(".tmp") {
             0
+        } else if snapshot_linkable(entries.view_of(), e.name) && snapshot_hardlink(src, dst) {
+            snapshot_file_size(src)
         } else {
-            let sfd = arteria.fsio.open(src, .Read)?
-            let dfd = arteria.fsio.open(dst, .ReadWriteCreateTrunc)?
-            let wrote: Result<u64, std.sys.IoError> = try {
-                let total = arteria.fsio.size(sfd)?
-                let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
-                let at: u64 = 0
-                while at < total {
-                    chunk.clear()
-                    let n = arteria.fsio.read_at(sfd, at, std.num.min(COPY_CHUNK, total - at), mut chunk)?
-                    if n == 0 { break }
-                    arteria.fsio.write_all_at(dfd, at, chunk.view_of())?
-                    at += n
-                }
-                arteria.fsio.sync(dfd)?
-                total
-            }
-            arteria.fsio.close(sfd)
-            arteria.fsio.close(dfd)
-            match wrote {
-                .Ok(n) => n,
-                .Err(err) => fail err,
-            }
+            copy_snapshot_file(src, dst)?
         }
         continue(i + 1, acc + n)
     }
     arteria.fsio.sync_dir(to)?
     total
+}
+
+priv fn cleanup_snapshot(path: str) needs { std.sys.Fs } {
+    let _removed: bool = try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Fsyncs every topic, and every subscription's journal with the changes not journaled yet.
@@ -495,16 +572,34 @@ pub fn Broker.sync_all(mut b: Broker) needs { std.sys.Fs } fails { AdminError } 
 /// broker handles nothing else meanwhile, so the copy is consistent. Returns the copy's path.
 pub fn Broker.snapshot(mut b: Broker, now_ms: u64) -> str needs { std.sys.Fs } fails { AdminError } {
     if b.cfg.backup_dir.is_empty() { fail admin_err(409, "backup_dir is not set in the config") }
+    if b.flushing.is_some() || !b.dlq_flights.is_empty() || b.state_sync_flight.is_some() || b.state_checkpoint_flight.is_some() {
+        fail admin_err(503, "broker is flushing; retry snapshot")
+    }
     b.sync_all()?
     let to = std.path.join(b.cfg.backup_dir, "arteria-$now_ms")
-    let copied: Result<u64, std.sys.IoError> = try copy_tree(b.cfg.data_dir, to)
-    match copied {
-        .Ok(n) => {
-            note(mut b, LogEvent.info(EVENT_SNAPSHOT_WRITTEN, "snapshot written", [("arteria.path", to.clone()), ("arteria.bytes", "$n")]))
-            to
+    let tmp: str = to.clone()
+    tmp.push(".tmp")
+    cleanup_snapshot(tmp)
+    let copied: Result<u64, std.sys.IoError> = try copy_tree(b.cfg.data_dir, tmp)
+    let n = match move copied {
+        .Ok(n) => n,
+        .Err(e) => {
+            cleanup_snapshot(tmp)
+            fail admin_err(500, "snapshot failed: ${std.text.show(e.kind)} ${e.path}")
         },
-        .Err(e) => fail admin_err(500, "snapshot failed: ${std.text.show(e.kind)} ${e.path}"),
     }
+    let renamed: Result<(), std.sys.IoError> = try std.sys.Fs.rename(tmp, to)
+    if renamed is .Err(e) {
+        cleanup_snapshot(tmp)
+        fail admin_err(500, "snapshot failed: ${std.text.show(e.kind)} ${e.path}")
+    }
+    let synced_dir: Result<(), std.sys.IoError> = try arteria.fsio.sync_dir(b.cfg.backup_dir)
+    if synced_dir is .Err(e) {
+        cleanup_snapshot(to)
+        fail admin_err(500, "snapshot failed: ${std.text.show(e)}")
+    }
+    note(mut b, LogEvent.info(EVENT_SNAPSHOT_WRITTEN, "snapshot written", [("arteria.path", to.clone()), ("arteria.bytes", "$n")]))
+    to
 }
 
 // ---- metrics ----

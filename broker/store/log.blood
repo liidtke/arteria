@@ -57,6 +57,9 @@ pub struct Log {
     /// The next offset and the last segment's size at the last `sync`: what is durable.
     priv synced_next: u64,
     priv synced_size: u64,
+    /// Highest timestamp in the last segment at the last `sync` and last `write_pending`.
+    priv synced_last_ts: u64,
+    priv written_last_ts: u64,
     /// The newest records as written, from offset `tail_base` on: record `tail_base + i`
     /// starts at `tail[tail_pos[i]]`, and `tail_base + tail_pos.len()` is always the next offset.
     priv tail: std.bytes.Bytes,
@@ -68,6 +71,9 @@ pub struct Log {
     priv pending_pos: u64,
     /// Segments were removed and the directory sync was deferred to the flusher.
     priv dir_sync_pending: bool = false,
+    /// A rollback's truncate failed: an fsync failure left records past `synced_next` in the
+    /// file, so refuse appends and retry the rollback before flushing again.
+    priv needs_rollback: bool = false,
 }
 
 // ---- file helpers over raw descriptors ----
@@ -147,6 +153,10 @@ priv fn create_segment(dir: str, base: u64) -> Segment needs { std.sys.Fs } fail
     }
     if made is .Err(e) {
         arteria.fsio.close(fd)
+        let _removed: bool = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch { std.sys.IoError { .. } => false }
         fail e
     }
     Segment { base, next: base, size: SEGMENT_HEADER_LEN, last_ts: 0, path, fd, marks: [] }
@@ -319,7 +329,8 @@ pub fn Log.open(dir: str, opts: Options) -> Log needs { std.sys.Fs } fails { Err
     let last = segments.len() - 1
     let synced_next = segments[last].next
     let synced_size = segments[last].size
-    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, tail: std.bytes.Bytes.new(), tail_pos: [], tail_base: synced_next, pending_from: synced_next, pending_pos: synced_size, dir_sync_pending: false }
+    let synced_last_ts = segments[last].last_ts
+    Log { dir: dir.clone(), opts, segments, bytes, dirty: false, synced_next, synced_size, synced_last_ts, written_last_ts: synced_last_ts, tail: std.bytes.Bytes.new(), tail_pos: [], tail_base: synced_next, pending_from: synced_next, pending_pos: synced_size, dir_sync_pending: false, needs_rollback: false }
 }
 
 /// Closes every segment file. Unsynced records may be lost; call `sync` first to keep them.
@@ -364,17 +375,21 @@ priv fn roll(mut log: Log) needs { std.sys.Fs } fails { Error } {
     log.dirty = false
     log.synced_next = log.segments[last].next
     log.synced_size = log.segments[last].size
+    log.synced_last_ts = log.segments[last].last_ts
     let fresh = create_segment(log.dir, log.segments[last].next)?
     log.synced_size = fresh.size
     log.pending_from = fresh.next
     log.pending_pos = fresh.size
     log.segments.push(move fresh)
+    log.synced_last_ts = 0
+    log.written_last_ts = 0
 }
 
 /// Appends one record and returns its offset. It goes to the file with the next
 /// `write_pending` (one write for every record appended since) and is durable after the next
 /// `sync`; until it is written, reads take it from the tail.
 pub fn Log.append(mut log: Log, timestamp_ms: u64, id: arteria.wire.Id, key: str, headers: [arteria.wire.Header], body: [u8]) -> u64 needs { std.sys.Fs } fails { Error } {
+    if log.needs_rollback { log.rollback()? }
     let size = record_size(key, headers, body)
     if SEGMENT_HEADER_LEN + size > log.opts.segment_bytes { fail .TooLarge }
     if log.opts.max_bytes > 0 && log.bytes + size > log.opts.max_bytes { fail .Full }
@@ -429,10 +444,16 @@ pub fn Log.has_pending(log: Log) -> bool {
     log.pending_from < log.next_offset()
 }
 
+/// Whether this log is quarantined after a rollback could not truncate its file.
+pub fn Log.needs_rollback(log: Log) -> bool {
+    log.needs_rollback
+}
+
 /// Writes every record appended since the last call, in one write. When the write fails the
 /// partition forgets those records: the file is cut back and `next_offset` is the first of
 /// them again, so the caller refuses their messages.
 pub fn Log.write_pending(mut log: Log) needs { std.sys.Fs } fails { Error } {
+    if log.needs_rollback { log.rollback()? }
     if !log.has_pending() { return }
     let last = log.segments.len() - 1
     let k = log.pending_from - log.tail_base
@@ -444,6 +465,7 @@ pub fn Log.write_pending(mut log: Log) needs { std.sys.Fs } fails { Error } {
         log.bytes -= log.segments[last].size - pos
         log.segments[last].size = pos
         log.segments[last].next = log.pending_from
+        log.segments[last].last_ts = log.written_last_ts
         log.segments[last].marks.retain { m => m.pos < pos }
         log.tail.truncate(log.tail_pos[k])
         log.tail_pos.truncate(k)
@@ -456,6 +478,7 @@ pub fn Log.write_pending(mut log: Log) needs { std.sys.Fs } fails { Error } {
     }
     log.pending_from = log.segments[last].next
     log.pending_pos = log.segments[last].size
+    log.written_last_ts = log.segments[last].last_ts
     trim_tail(mut log, 0)
 }
 
@@ -489,14 +512,15 @@ pub struct FlushPoint {
     priv base: u64,
     priv next: u64,
     priv size: u64,
+    priv last_ts: u64,
 }
 
 /// What a flush started now would make durable: what is written and not synced, or `.None`
 /// when there is nothing. Call `write_pending` first.
 pub fn Log.flush_point(log: Log) -> Option<FlushPoint> {
-    if !log.dirty || log.pending_from <= log.synced_next { return .None }
+    if log.needs_rollback || !log.dirty || log.pending_from <= log.synced_next { return .None }
     let s = log.segments.get_view(log.segments.len() - 1) ?? return .None
-    .Some(FlushPoint { fd: s.fd, base: s.base, next: log.pending_from, size: log.pending_pos })
+    .Some(FlushPoint { fd: s.fd, base: s.base, next: log.pending_from, size: log.pending_pos, last_ts: log.written_last_ts })
 }
 
 /// The flush of `p` succeeded: everything up to it is durable. Records appended since stay
@@ -506,6 +530,7 @@ pub fn Log.flushed_to(mut log: Log, p: FlushPoint) {
     if log.segments[last].base != p.base || p.next <= log.synced_next { return }
     log.synced_next = p.next
     log.synced_size = p.size
+    log.synced_last_ts = p.last_ts
     log.dirty = log.segments[last].next > p.next
 }
 
@@ -525,6 +550,7 @@ pub fn Log.mark_synced(mut log: Log) {
     let last = log.segments.len() - 1
     log.synced_next = log.segments[last].next
     log.synced_size = log.segments[last].size
+    log.synced_last_ts = log.segments[last].last_ts
 }
 
 /// The offset past the last record the last `sync` made durable.
@@ -536,12 +562,19 @@ pub fn Log.synced_next(log: Log) -> u64 {
 /// fails, the kernel may have dropped those pages, so they are cut off instead of trusted to a
 /// retry. Earlier segments were synced when they rolled, so only the last one is cut.
 pub fn Log.rollback(mut log: Log) needs { std.sys.Fs } fails { Error } {
-    if !log.dirty { return }
+    if !log.dirty && !log.needs_rollback { return }
     let last = log.segments.len() - 1
-    truncate_fd(log.segments[last].fd, log.synced_size)?
+    let cut: Result<(), Error> = try truncate_fd(log.segments[last].fd, log.synced_size)
+    if cut is .Err(e) {
+        log.needs_rollback = true
+        fail e
+    }
+    log.needs_rollback = false
     log.bytes -= log.segments[last].size - log.synced_size
     log.segments[last].size = log.synced_size
     log.segments[last].next = log.synced_next
+    log.segments[last].last_ts = log.synced_last_ts
+    log.written_last_ts = log.synced_last_ts
     let keep = log.synced_size
     log.segments[last].marks.retain { m => m.pos < keep }
     log.dirty = false
@@ -610,6 +643,7 @@ pub fn Log.read_one(log: Log, offset: u64) -> Option<Record> needs { std.sys.Fs 
             if buf.len() - at < RECORD_HEADER_LEN { fail .Corrupt("${s.path}: record header past the end of the file") }
         }
         let len = std.bytes.load_u32_be(buf, at).to_u64()
+        if RECORD_HEADER_LEN + len > end - (file_at + at) { fail .Corrupt("${s.path}: record length $len past the end of the file") }
         if buf.len() - at < RECORD_HEADER_LEN + len {
             buf.consume(at)
             file_at += at
@@ -651,6 +685,7 @@ pub fn Log.timestamp_at(log: Log, offset: u64) -> Option<u64> needs { std.sys.Fs
             if buf.len() - at < RECORD_HEADER_LEN { fail .Corrupt("${s.path}: record header past the end of the file") }
         }
         let len = std.bytes.load_u32_be(buf, at).to_u64()
+        if RECORD_HEADER_LEN + len > end - (file_at + at) { fail .Corrupt("${s.path}: record length $len past the end of the file") }
         if buf.len() - at < RECORD_HEADER_LEN + len {
             buf.consume(at)
             file_at += at
@@ -732,6 +767,7 @@ priv fn read_records(log: Log, from: u64, max_records: u64, max_bytes: u64, ids_
                 if buf.len() - at < RECORD_HEADER_LEN { fail .Corrupt("${s.path}: record header past the end of the file") }
             }
             let len = std.bytes.load_u32_be(buf, at).to_u64()
+            if RECORD_HEADER_LEN + len > end - (file_at + at) { fail .Corrupt("${s.path}: record length $len past the end of the file") }
             if buf.len() - at < RECORD_HEADER_LEN + len {
                 buf.consume(at)
                 file_at += at
@@ -764,9 +800,10 @@ priv fn read_records(log: Log, from: u64, max_records: u64, max_bytes: u64, ids_
 /// without one, which `open` scans, rather than a summary without its segment.
 priv fn drop_first(mut log: Log) -> u64 needs { std.sys.Fs } fails { Error } {
     remove_seal(log.dir, log.segments[0].base)?
+    let path = log.segments[0].path.clone()
+    try { std.sys.Fs.remove(path)? } catch { e => fail io(e) }
     let s = log.segments.remove(0) ?? fail .Corrupt("no segment to drop")
     arteria.fsio.close(s.fd)
-    try { std.sys.Fs.remove(s.path)? } catch { e => fail io(e) }
     log.bytes -= s.size - SEGMENT_HEADER_LEN
     s.next - s.base
 }

@@ -23,7 +23,9 @@ type ConnectionOptions =
     caFile: string
     /// Certificate server name when it differs from `host`.
     serverName: string
-    connectTimeout: TimeSpan }
+    connectTimeout: TimeSpan
+    /// How long one socket write may block before the connection fails.
+    writeTimeout: TimeSpan }
 
   static member Default =
     { host = "127.0.0.1"
@@ -33,7 +35,8 @@ type ConnectionOptions =
       tls = false
       caFile = ""
       serverName = ""
-      connectTimeout = TimeSpan.FromSeconds 5.0 }
+      connectTimeout = TimeSpan.FromSeconds 5.0
+      writeTimeout = TimeSpan.FromSeconds 10.0 }
 
 module private TlsHelpers =
   let openTlsStream (network: NetworkStream) (options: ConnectionOptions) (cancel: CancellationToken) : Task<Stream> =
@@ -75,9 +78,11 @@ type Session =
 /// One TCP connection to the broker. Requests are matched to replies by `corr`; the broker's
 /// PINGs are answered, and the connection fails after three heartbeats without any frame.
 /// Deliveries and errors the broker sends with `corr` 0 go to `OnDelivery` and `OnError`.
-type Connection private (client: TcpClient, stream: Stream, session: Session) =
+type Connection private (client: TcpClient, stream: Stream, session: Session, writeTimeout: TimeSpan, initial: byte[]) =
   let pending = ConcurrentDictionary<uint32, TaskCompletionSource<Body>>()
   let writeLock = new SemaphoreSlim(1, 1)
+  let windowSize = max 1 (int session.maxInflight)
+  let publishWindow = new SemaphoreSlim(windowSize, windowSize)
   let stop = new CancellationTokenSource()
   let closed = TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
   let mutable nextCorr = 0u
@@ -97,12 +102,25 @@ type Connection private (client: TcpClient, stream: Stream, session: Session) =
   let write (frame: Frame) =
     task {
       let bytes = encode frame
-      do! writeLock.WaitAsync()
+      use timeout = CancellationTokenSource.CreateLinkedTokenSource stop.Token
+
+      if writeTimeout > TimeSpan.Zero then
+        timeout.CancelAfter writeTimeout
 
       try
-        do! stream.WriteAsync(bytes, 0, bytes.Length)
-      finally
-        writeLock.Release() |> ignore
+        try
+          do! writeLock.WaitAsync(timeout.Token)
+
+          try
+            do! stream.WriteAsync(bytes, 0, bytes.Length, timeout.Token)
+          finally
+            writeLock.Release() |> ignore
+        with
+        | :? OperationCanceledException when not stop.IsCancellationRequested ->
+          raise (BrokerError(Code.Protocol, "write timed out"))
+      with e ->
+        fail e
+        raise e
     }
 
   let dispatch (frame: Frame) =
@@ -123,10 +141,12 @@ type Connection private (client: TcpClient, stream: Stream, session: Session) =
 
   let readLoop () =
     task {
-      let mutable buf = Array.zeroCreate<byte> 65536
+      let initialLength = initial.Length
+      let mutable buf = Array.zeroCreate<byte> (max 65536 initialLength)
+      if initialLength > 0 then Buffer.BlockCopy(initial, 0, buf, 0, initialLength)
       let mutable start = 0
-      let mutable count = 0
-      let silence = session.heartbeat * 3.0
+      let mutable count = initialLength
+      let silence = if session.heartbeat > TimeSpan.Zero then session.heartbeat * 3.0 else TimeSpan.Zero
 
       try
         while not stop.IsCancellationRequested do
@@ -143,7 +163,7 @@ type Connection private (client: TcpClient, stream: Stream, session: Session) =
               count <- live
             if count = buf.Length then Array.Resize(&buf, buf.Length * 2)
             use timeout = CancellationTokenSource.CreateLinkedTokenSource stop.Token
-            timeout.CancelAfter silence
+            if silence > TimeSpan.Zero then timeout.CancelAfter silence
             let! got = stream.ReadAsync(buf.AsMemory(count), timeout.Token)
             if got = 0 then raise (BrokerError(Code.Protocol, "broker closed the connection"))
             count <- count + got
@@ -157,6 +177,12 @@ type Connection private (client: TcpClient, stream: Stream, session: Session) =
     Task.Run(fun () -> readLoop () :> Task) |> ignore
 
   member _.Session = session
+
+  /// The in-flight publish window for this connection.
+  member internal _.PublishWindow = publishWindow
+
+  /// Cancelled when this connection fails or closes.
+  member internal _.StopToken = stop.Token
 
   /// Called on the read loop for every DELIVER; keep it short.
   member _.OnDelivery
@@ -188,14 +214,14 @@ type Connection private (client: TcpClient, stream: Stream, session: Session) =
 
       pending[corr] <- tcs
 
-      try
-        let bytes = encode { corr = corr; body = body }
-        do! writeLock.WaitAsync()
+      if closed.Task.IsCompleted then
+        let e = closed.Task.Result
+        pending.TryRemove corr |> ignore
+        tcs.TrySetException e |> ignore
+        raise e
 
-        try
-          do! stream.WriteAsync(bytes, 0, bytes.Length)
-        finally
-          writeLock.Release() |> ignore
+      try
+        do! write { corr = corr; body = body }
       with e ->
         pending.TryRemove corr |> ignore
         fail e
@@ -276,10 +302,13 @@ type Connection private (client: TcpClient, stream: Stream, session: Session) =
         let buf = Array.zeroCreate<byte> (int MaxPreauthFrame)
         let mutable count = 0
         let mutable frame = None
+        let mutable consumed = 0
 
         while frame.IsNone do
           match frameLen buf count MaxPreauthFrame with
-          | Some n -> frame <- Some(decodeAt buf 0 n)
+          | Some n ->
+            frame <- Some(decodeAt buf 0 n)
+            consumed <- n
           | None ->
             let! got = stream.ReadAsync(buf.AsMemory(count), timeout.Token)
             if got = 0 then raise (BrokerError(Code.Protocol, "broker closed the connection during HELLO"))
@@ -292,7 +321,9 @@ type Connection private (client: TcpClient, stream: Stream, session: Session) =
               maxInflight = maxInflight
               heartbeat = TimeSpan.FromMilliseconds(float heartbeatMs) }
 
-          let c = new Connection(client, stream, session)
+          let trailing = Array.zeroCreate<byte> (count - consumed)
+          if trailing.Length > 0 then Buffer.BlockCopy(buf, consumed, trailing, 0, trailing.Length)
+          let c = new Connection(client, stream, session, options.writeTimeout, trailing)
           c.Start()
           return c
         | Error(code, text) -> return raise (BrokerError(code, text))

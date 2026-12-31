@@ -5,15 +5,55 @@ module Arteria.Wolverine.Tests.WolverineTests
 
 open System
 open System.Collections.Concurrent
+open System.IO
+open System.Net
+open System.Net.Sockets
+open System.Text
 open System.Threading.Tasks
 open Microsoft.Extensions.DependencyInjection
 open Microsoft.Extensions.Hosting
 open NUnit.Framework
 open Wolverine
 open Arteria
+open Arteria.Wire
 open Arteria.Wolverine
 
 type OrderPlaced = { id: int; run: string }
+
+type TransformMessage = { id: int }
+
+type TransformHandler() =
+  member _.Handle(_m: TransformMessage) = ()
+
+let private readTestFrame (stream: NetworkStream) (inbox: ResizeArray<byte>) (maxFrame: uint32) =
+  task {
+    let mutable frame: Frame option = None
+
+    while frame.IsNone do
+      let bytes = inbox.ToArray()
+
+      match frameLen bytes bytes.Length maxFrame with
+      | Some n ->
+        let f = decodeAt bytes 0 n
+        inbox.RemoveRange(0, n)
+        frame <- Some f
+      | None ->
+        let chunk = Array.zeroCreate<byte> 65536
+        let! got = stream.ReadAsync(chunk, 0, chunk.Length)
+
+        if got = 0 then
+          raise (EndOfStreamException "connection closed before the next frame")
+
+        inbox.AddRange(chunk[0 .. got - 1])
+
+    return frame.Value
+  }
+
+let private writeTestFrame (stream: NetworkStream) (frame: Frame) =
+  task {
+    let bytes = encode frame
+    do! stream.WriteAsync(bytes, 0, bytes.Length)
+  }
 
 type LogCreated = { logId: int; run: string }
 
@@ -238,6 +278,105 @@ let ``live: one Wolverine host consumes two subscriptions with separate settings
     for x in [ publisher; h ] do
       do! x.StopAsync()
       x.Dispose()
+  }
+
+[<Test>]
+let ``TransformDelivery exception nacks on the origin connection`` () =
+  task {
+    let listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+    let nacked = TaskCompletionSource<uint64 * Arteria.Wire.Action * string>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readTestFrame stream inbox MaxPreauthFrame
+          do!
+            writeTestFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+          let mutable delivered = false
+          let mutable running = true
+
+          while running do
+            let! f = readTestFrame stream inbox 1_048_576u
+            let corr = f.corr
+
+            match f.body with
+            | DeclareTopic _
+            | DeclareSubscription _
+            | Unsubscribe _
+            | Credit _
+            | Extend _ -> do! writeTestFrame stream { corr = corr; body = Ok }
+            | Subscribe _ ->
+              do! writeTestFrame stream { corr = corr; body = Ok }
+
+              if not delivered then
+                delivered <- true
+
+                do!
+                  writeTestFrame
+                    stream
+                    { corr = 0u
+                      body =
+                        Deliver
+                          { tag = 5UL
+                            subscription = "transform-sub"
+                            topic = Naming.topicForType typeof<TransformMessage>
+                            partition = 0us
+                            offset = 0UL
+                            attempt = 1us
+                            timestampMs = 1UL
+                            id = Id.New()
+                            key = ""
+                            headers = []
+                            body = Encoding.UTF8.GetBytes "{}" } }
+            | Nack(tag, action, _, reason) -> nacked.TrySetResult((tag, action, reason)) |> ignore
+            | Ping -> do! writeTestFrame stream { corr = corr; body = Pong }
+            | Close _ ->
+              do! writeTestFrame stream { corr = corr; body = Close(0us, "") }
+              running <- false
+            | _ -> ()
+        finally
+          listener.Stop()
+      }
+
+    let builder =
+      Host
+        .CreateDefaultBuilder()
+        .UseWolverine(fun opts ->
+          opts.ServiceName <- "transform-consumer"
+          opts.Discovery.DisableConventionalDiscovery() |> ignore
+          opts.Discovery.IncludeType<TransformHandler>() |> ignore
+
+          opts.UseArteria(fun a ->
+            a.SubscriptionName <- "transform-sub"
+            a.Client <-
+              { ClientOptions.Default with
+                  connection =
+                    { ConnectionOptions.Default with
+                        host = "127.0.0.1"
+                        port = port
+                        name = "transform-test"
+                        token = "test" } }
+            a.TransformDelivery <- Func<Delivery, Task<Delivery>>(fun _ -> raise (InvalidOperationException "boom")))
+          |> ignore)
+
+    let h = builder.Build()
+    do! h.StartAsync()
+    let! (tag, action, reason) = nacked.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(tag, Is.EqualTo 5UL)
+    Assert.That(action, Is.EqualTo Arteria.Wire.Action.Retry)
+    Assert.That(reason.Contains "boom", Is.True)
+    do! h.StopAsync()
+    h.Dispose()
+    try do! server.WaitAsync(TimeSpan.FromSeconds 5.0) with _ -> ()
   }
 
 [<Test>]

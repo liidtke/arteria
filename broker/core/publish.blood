@@ -47,6 +47,14 @@ priv fn publish_one(mut b: Broker, tok: Token, m: arteria.wire.Message, now_ms: 
 }
 
 priv fn on_publish(mut b: Broker, conn: u64, corr: u32, tok: Token, messages: [arteria.wire.Message], now_ms: u64) needs { std.sys.Fs } {
+    if b.draining {
+        let outcomes: Vec<arteria.wire.Outcome> = Vec.with_capacity(messages.len())
+        for _ in 0..messages.len() {
+            outcomes.push(refused_with(.ShuttingDown))
+        }
+        b.pending.push(Pending { conn, corr, outcomes, stored: [] })
+        return
+    }
     forget_old(mut b, now_ms)
     let outcomes: Vec<arteria.wire.Outcome> = Vec.with_capacity(messages.len())
     let stored: Vec<Stored> = Vec.with_capacity(messages.len())

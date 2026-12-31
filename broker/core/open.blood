@@ -71,64 +71,89 @@ priv fn ensure_internal_topic(mut b: Broker, name: str) -> u64 needs { std.sys.F
     b.topics.len() - 1
 }
 
+/// Removes topics added after `before` and closes their logs.
+priv fn rollback_topics(mut b: Broker, before: u64) needs { std.sys.Fs } {
+    while b.topics.len() > before {
+        let ti = b.topics.len() - 1
+        let name = b.topic_specs[ti].name.clone()
+        let _ = b.topic_index.remove(name)
+        let popped: Result<arteria.store.Topic, NotFound> = try b.topics.pop()
+        match move popped {
+            .Ok(t) => t.close(),
+            .Err(_) => break,
+        }
+        b.topic_specs.truncate(ti)
+        b.published.truncate(ti)
+        b.expired.truncate(ti)
+        if b.topic_head.len() > ti { b.topic_head.truncate(ti) }
+    }
+}
+
 priv fn open_sub(mut b: Broker, spec: SubSpec) needs { std.sys.Fs } fails { OpenError } {
-    let _ = try { ensure_internal_topic(mut b, redrive_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
-    let _ = try { ensure_internal_topic(mut b, dlq_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
-    let streams: Vec<(str, u16)> = []
-    let stream_topics: Vec<u64> = []
-    let names: Vec<str> = spec.topics.clone()
-    names.push(redrive_name(spec.name))
-    for name in names {
-        let .Some(ti) = b.topic_index.lookup(name) else { fail open_err("subscription ${spec.name}: no topic $name") }
-        for p in 0..b.topics[ti].partitions() {
-            streams.push((name.clone(), p))
-            stream_topics.push(ti)
+    let topics_before = b.topics.len()
+    let result: Result<(), OpenError> = try {
+        let _ = try { ensure_internal_topic(mut b, redrive_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
+        let _ = try { ensure_internal_topic(mut b, dlq_name(spec.name))? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
+        let streams: Vec<(str, u16)> = []
+        let stream_topics: Vec<u64> = []
+        let names: Vec<str> = spec.topics.clone()
+        names.push(redrive_name(spec.name))
+        for name in names {
+            let .Some(ti) = b.topic_index.lookup(name) else { fail open_err("subscription ${spec.name}: no topic $name") }
+            for p in 0..b.topics[ti].partitions() {
+                streams.push((name.clone(), p))
+                stream_topics.push(ti)
+            }
         }
-    }
-    let sub = arteria.subs.Sub.new(spec.name, spec.mode_of(), spec.policy(), streams)
-    let dir = sub_dir(b.cfg, spec.name)
-    let opened = try { arteria.subs.State.open(dir)? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
-    let arteria.subs.Opened { state, streams: saved } = move opened
-    let named: Vec<(str, u16)> = []
-    for i in 0..sub.stream_count() {
-        named.push((sub.topic(i), sub.partition(i)))
-    }
-    state.set_streams(named)
-    for i in 0..sub.stream_count() {
-        let ti = stream_topics[i]
-        let p = sub.partition(i)
-        sub.set_end(i, b.topics[ti].next_offset(p))
-    }
-    arteria.subs.restore_into(mut sub, saved)
-    for i in 0..sub.stream_count() {
-        let ti = stream_topics[i]
-        sub.set_start(i, b.topics[ti].start(sub.partition(i)))
-    }
-    let floor = try { read_dlq_floor(dir)? } catch {
-        std.sys.IoError { kind, path } => fail open_err("subscription ${spec.name}: cannot read $path: ${std.text.show(kind)}"),
-        std.Malformed { .. } => fail open_err("subscription ${spec.name}: dlq.floor is damaged"),
-    }
-    let si = b.subs.len()
-    b.sub_index.insert(spec.name.clone(), si)
-    for i in 0..stream_topics.len() {
-        let ti = stream_topics[i]
-        let head = b.topic_head[ti]
-        let node = head
-        let seen = loop {
-            if node == 0 { break false }
-            let link = b.topic_links[node - 1]
-            if link.1 == si { break true }
-            node = link.2
+        let dir = sub_dir(b.cfg, spec.name)
+        let floor = try { read_dlq_floor(dir)? } catch {
+            std.sys.IoError { kind, path } => fail open_err("subscription ${spec.name}: cannot read $path: ${std.text.show(kind)}"),
+            std.Malformed { .. } => fail open_err("subscription ${spec.name}: dlq.floor is damaged"),
         }
-        if !seen {
-            b.topic_links.push((ti, si, head))
-            b.topic_head[ti] = b.topic_links.len()
+        let sub = arteria.subs.Sub.new(spec.name, spec.mode_of(), spec.policy(), streams)
+        let opened = try { arteria.subs.State.open(dir)? } catch { e => fail open_err("subscription ${spec.name}: ${std.text.show(e)}") }
+        let arteria.subs.Opened { state, streams: saved } = move opened
+        let named: Vec<(str, u16)> = []
+        for i in 0..sub.stream_count() {
+            named.push((sub.topic(i), sub.partition(i)))
         }
+        state.set_streams(named)
+        for i in 0..sub.stream_count() {
+            let ti = stream_topics[i]
+            let p = sub.partition(i)
+            sub.set_end(i, b.topics[ti].next_offset(p))
+        }
+        arteria.subs.restore_into(mut sub, saved)
+        for i in 0..sub.stream_count() {
+            let ti = stream_topics[i]
+            sub.set_start(i, b.topics[ti].start(sub.partition(i)))
+        }
+        let si = b.subs.len()
+        b.sub_index.insert(spec.name.clone(), si)
+        for i in 0..stream_topics.len() {
+            let ti = stream_topics[i]
+            let head = b.topic_head[ti]
+            let node = head
+            let seen = loop {
+                if node == 0 { break false }
+                let link = b.topic_links[node - 1]
+                if link.1 == si { break true }
+                node = link.2
+            }
+            if !seen {
+                b.topic_links.push((ti, si, head))
+                b.topic_head[ti] = b.topic_links.len()
+            }
+        }
+        b.subs.push(SubEntry { spec: spec.clone(), sub, state, stream_topics, dlq_floor: floor })
+        b.sub_scheduled.push(std.u64.MAX)
+        b.sub_dirty.push(false)
+        mark_sub_dirty(mut b, si)
     }
-    b.subs.push(SubEntry { spec: spec.clone(), sub, state, stream_topics, dlq_floor: floor })
-    b.sub_scheduled.push(std.u64.MAX)
-    b.sub_dirty.push(false)
-    mark_sub_dirty(mut b, si)
+    if result is .Err(e) {
+        rollback_topics(mut b, topics_before)
+        fail e
+    }
 }
 
 /// Merges the config file's topics and subscriptions into the stored topology; a definition
@@ -171,28 +196,41 @@ priv fn recalled_order(a: Recalled, x: Recalled) -> Ordering {
     a.offset.cmp(x.offset)
 }
 
+impl std.Ord for Recalled {
+    fn cmp(a: Self, b: Self) -> Ordering { recalled_order(a, b) }
+    fn unordered(_v: Self) -> bool { false }
+}
+
 /// Rebuilds the deduplication window from the logs: the ids of the newest `dedup_max` records
 /// of client topics stored within `dedup_window_ms` of `now_ms`, so a resend after a restart,
 /// such as an outbox replay once the broker is back, gets its first `CONFIRM` again (Kafka
 /// restores its idempotent-producer state at startup the same way). It reads at most
-/// `dedup_max` records per partition, ids only.
+/// `dedup_max` records per partition, ids only, keeping at most `dedup_max` in memory.
 priv fn recall_ids(mut b: Broker, now_ms: u64) needs { std.sys.Fs } fails { OpenError } {
     if b.cfg.dedup_window_ms == 0 || b.cfg.dedup_max == 0 { return }
     let cutoff = now_ms - std.num.min(now_ms, b.cfg.dedup_window_ms)
-    let seen: Vec<Recalled> = []
+    let heap: std.BinaryHeap<std.Reverse<Recalled>> = std.BinaryHeap.with_capacity(b.cfg.dedup_max)
     for ti in 0..b.topics.len() {
         if is_internal_topic(b.topic_specs[ti].name) { continue }
         for p in 0..b.topics[ti].partitions() {
             let got = try { b.topics[ti].recent_ids(p, cutoff, b.cfg.dedup_max)? } catch { e => fail open_err("topic ${b.topic_specs[ti].name}: ${std.text.show(e)}") }
             for r in got {
-                seen.push(Recalled { at_ms: r.timestamp_ms, topic: ti, partition: p, offset: r.offset, id: r.id })
+                let record = Recalled { at_ms: r.timestamp_ms, topic: ti, partition: p, offset: r.offset, id: r.id }
+                if heap.len() < b.cfg.dedup_max {
+                    heap.push(std.Reverse.new(record))
+                } else if heap.peek_cloned() is .Some(oldest) && recalled_order(record, oldest.value) == .Greater {
+                    let _ = heap.pop()
+                    heap.push(std.Reverse.new(record))
+                }
             }
         }
     }
-    seen.sort_by { a, x => recalled_order(a, x) }
-    let skip = seen.len() - std.num.min(seen.len(), b.cfg.dedup_max)
-    for k in skip..seen.len() {
-        let r = seen[k]
+    let kept: Vec<Recalled> = []
+    for rev in std.BinaryHeap.into_vec(move heap) {
+        kept.push(rev.value)
+    }
+    kept.sort_by { a, x => recalled_order(a, x) }
+    for r in kept {
         let key = DedupKey { topic: r.topic, id: r.id }
         b.dedup.insert(key, Remembered { outcome: arteria.wire.Outcome { partition: r.partition, offset: r.offset }, at_ms: r.at_ms })
         b.dedup_order.push_back(DedupSlot { key, at_ms: r.at_ms })
@@ -258,21 +296,42 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey, now_ms: u64) -> Broker n
         aux_jobs: [],
         next_aux: 1,
         state_sync_flight: .None,
+        state_checkpoint_flight: .None,
         dlq_flights: [],
         dir_flights: [],
         fsync_micros: Histogram {},
         settle_micros: Histogram {},
     }
-    for spec in topology.topics {
-        try { open_topic(mut b, spec.clone())? } catch { e => fail open_err("topic ${spec.name}: ${std.text.show(e)}") }
+    let opened: Result<(), OpenError> = try {
+        for spec in topology.topics {
+            try { open_topic(mut b, spec.clone())? } catch { e => fail open_err("topic ${spec.name}: ${std.text.show(e)}") }
+        }
+        for spec in topology.subscriptions {
+            open_sub(mut b, spec.clone())?
+        }
+        recall_ids(mut b, now_ms)?
+        b.topology = topology
+        try { b.topology.save(cfg.data_dir)? } catch { e => fail open_err("cannot write topology.json: ${std.text.show(e.kind)}") }
     }
-    for spec in topology.subscriptions {
-        open_sub(mut b, spec.clone())?
+    if opened is .Err(e) {
+        close_partial_open(move b)
+        fail e
     }
-    recall_ids(mut b, now_ms)?
-    b.topology = topology
-    try { b.topology.save(cfg.data_dir)? } catch { e => fail open_err("cannot write topology.json: ${std.text.show(e.kind)}") }
     b
+}
+
+/// Closes descriptors opened before `Broker.open` failed partway.
+priv fn close_partial_open(move b: Broker) needs { std.sys.Fs } {
+    let Broker { topics, subs, .. } = move b
+    for t in move topics {
+        let tt = t
+        tt.close()
+    }
+    for e in move subs {
+        let SubEntry { state, .. } = move e
+        let st = state
+        st.close()
+    }
 }
 
 /// Syncs and closes every file.
@@ -284,8 +343,11 @@ pub fn Broker.close(move b: Broker) needs { std.sys.Fs } {
         tt.close()
     }
     for e in move subs {
-        let SubEntry { state, .. } = move e
+        let SubEntry { state, sub, .. } = move e
         let st = state
+        if !sub.changes_view().is_empty() {
+            st.append(sub.changes_view()) ?? ()
+        }
         st.sync() ?? ()
         st.close()
     }

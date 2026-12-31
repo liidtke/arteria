@@ -240,6 +240,34 @@ test "retention counts deleted offsets as done" {
     assert offsets(sub.pump(0, mut tag)) == [4]
 }
 
+test "retention evicts leases below the new floor and ignores stale outcomes" {
+    let sub = shared(6)
+    let tag: u64 = 1
+    sub.attach(1, 10)
+    let got = sub.pump(0, mut tag)
+    assert got.len() == 6
+    sub.set_start(0, 3)
+    assert sub.floor(0) == 3 && sub.in_flight() == 3 && sub.lag(0) == 3
+    assert audit(sub) == ""
+    // Tags for deleted offsets are no longer leased: neither ACK nor NACK resurrects them.
+    assert !sub.ack(got[0].tag, 1)
+    assert !sub.nack(got[0].tag, 1, .Retry, 0, "stale", 0)
+    assert audit(sub) == "" && sub.lag(0) == 3
+    // A stale outcome reaching mark_done or record_failure is a no-op, never an underflow.
+    mark_done(mut sub, 0, 0)
+    record_failure(mut sub, 0, 0, 10, .Later(.None), "stale")
+    assert audit(sub) == "" && sub.lag(0) == 3
+    // Surviving leases still settle normally, and expiry over the rest keeps the lag exact.
+    assert sub.ack(got[3].tag, 1)
+    assert sub.floor(0) == 4 && sub.lag(0) == 2
+    sub.tick(500)
+    assert sub.in_flight() == 0
+    assert audit(sub) == "" && sub.lag(0) == 2
+    sub.set_start(0, 6)
+    assert sub.floor(0) == 6 && sub.lag(0) == 0
+    assert audit(sub) == ""
+}
+
 test "a restored subscription retries what failed, skips what is done and re-sends dead letters" {
     let sub = shared(6)
     let failed: Vec<FailState> = [

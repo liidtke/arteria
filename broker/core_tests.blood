@@ -862,6 +862,7 @@ test "a failed auxiliary state sync keeps the changes pending" {
         let id = match move first {
             AuxJob.Fds { id, .. } => id,
             AuxJob.Dirs { id, .. } => id,
+            AuxJob.Checkpoint { id, .. } => id,
         }
         b.aux_done(AuxDone { id, failures: [.Some("EIO")], micros: 0 })
         let events = b.take_events()
@@ -914,6 +915,7 @@ test "a failed dead-letter sync rolls back its copy and restores the letter" {
         let id = match move first {
             AuxJob.Fds { id, .. } => id,
             AuxJob.Dirs { id, .. } => id,
+            AuxJob.Checkpoint { id, .. } => id,
         }
         b.aux_done(AuxDone { id, failures: [.Some("EIO")], micros: 0 })
         assert b.stored("$$dlq.works-a") == 0 && b.lag("works-a") == 1
@@ -1054,6 +1056,106 @@ test "a paused connection's consumers wait for their outbox to drain" {
         b.set_conn_paused(2, false)
         let released = deliveries(to(settle_now(mut b, 0), 2))
         assert released.len() == 2
+        b.close()
+    }
+}
+
+test "closing the broker persists subscription changes not yet journaled" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 7, .Publish([msg("T", 1)]), 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 2, 0, 8, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
+        assert ds.len() == 1
+        // Ack without settling, so the change is still only in Sub.changes.
+        req(mut b, 2, 0, 9, .Ack([ds[0].tag]), 10)
+        b.close()
+        let again = open_broker()?
+        assert again.lag("works-a") == 0
+        again.close()
+    }
+}
+
+test "startup deduplication keeps only the newest dedup_max ids across partitions" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let cfg = Config { dedup_max: 3, ..test_cfg() }
+        let b = Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        setup(mut b)
+        let first: Vec<arteria.wire.Outcome> = []
+        for n in 1..6 {
+            req(mut b, 1, 0, n.to_u32(), .Publish([msg("T", n)]), 100 + n)
+            let outs = confirmed(to(settle_now(mut b, 100 + n), 1))
+            assert outs.len() == 1 && outs[0].code == 0
+            first.push(outs[0])
+        }
+        b.close()
+        let again = Broker.open(cfg, std.crypto.SipKey.from_bytes([0; 16]), 200)?
+        assert again.dedup.len() == 3
+        let batch: Vec<arteria.wire.Message> = [msg("T", 1), msg("T", 2), msg("T", 3), msg("T", 4), msg("T", 5)]
+        req(mut again, 1, 0, 9, .Publish(batch), 200)
+        let res = confirmed(to(settle_now(mut again, 200), 1))
+        assert res.len() == 5
+        assert res[2] == first[2] && res[3] == first[3] && res[4] == first[4]
+        assert res[0] != first[0] && res[1] != first[1]
+        again.close()
+    }
+}
+
+test "a stopping broker refuses new publishes with ShuttingDown" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        b.stop_delivering()
+        req(mut b, 1, 0, 7, .Publish([msg("T", 1)]), 0)
+        let outs = settle_now(mut b, 0)
+        let outcomes = confirmed(to(outs, 1))
+        assert outcomes.len() == 1 && outcomes[0].code == arteria.wire.Code.ShuttingDown.to_u16()
+        assert b.stored("T") == 0
+        b.close()
+    }
+}
+
+test "a snapshot is refused while a group flush is in flight" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(Config { backup_dir: "/backups", ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        setup(mut b)
+        req(mut b, 1, 0, 7, .Publish([msg("T", 1)]), 0)
+        let (_, job) = b.settle_async(0)
+        let .Some(j) = job else { fail OpenError { text: "no flush" } }
+        let busy: Result<str, AdminError> = try b.snapshot(1000)
+        match busy {
+            .Err(e) => assert e.status == 503,
+            .Ok(_) => assert false,
+        }
+        b.flushed(arteria.run_flush(j))
+        let path = b.snapshot(2000)?
+        assert path == "/backups/arteria-2000" && std.sys.Fs.exists("/backups/arteria-2000/topology.json")?
+        b.close()
+    }
+}
+
+test "a large redrive flushes written records periodically and copies every dead letter" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        let many: Vec<arteria.wire.Message> = [msg("T", n) for n in 0..1000]
+        req(mut b, 1, 0, 1, .Publish(many), 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-b", credit: 1000 }, 0)
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
+        assert ds.len() == 1000
+        for d in ds {
+            req(mut b, 2, 0, 3, .Nack { tag: d.tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
+        }
+        let _ = settle_now(mut b, 0)
+        assert b.stored("$$dlq.works-b") == 1000 && b.lag("works-b") == 0
+        let copied = b.redrive("works-b", .None, 100)?
+        assert copied == 1000
+        assert b.stored("$$redrive.works-b") == 1000
+        let infos = b.subscription_infos().filter { s => s.name == "works-b" }
+        assert infos.len() == 1 && infos[0].dead_letters == 0
         b.close()
     }
 }

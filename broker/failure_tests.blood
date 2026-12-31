@@ -22,6 +22,11 @@ priv fn fail_op(k: u64) needs { std.sim.Disk } {
     std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: k, space: 0 })
 }
 
+/// A message for `T` with a key, so it always lands in the same partition.
+priv fn tmsg(n: u64) -> arteria.wire.Message {
+    arteria.wire.Message { key: "k", ..msg("T", n) }
+}
+
 priv fn outcomes_of(frames: [arteria.wire.Frame], corr: u32) -> Vec<arteria.wire.Outcome> {
     for f in frames {
         if f.corr == corr && f.body is .Confirm(os) { return os.clone() }
@@ -111,6 +116,55 @@ test "a failed group fsync refuses only its topic's messages, hides them and for
     // Some runs hit the publish's writes or fsyncs, and in some of them the other topic's
     // messages were still stored and confirmed.
     assert refusing > 0 && mixed > 0
+}
+
+test "a failed fsync whose rollback fails never exposes refused records" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 2, 0, 8, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 1, 0, 1, .Publish([tmsg(1)]), 0)
+        let (_, job) = b.settle_async(0)
+        let .Some(j) = job else { fail OpenError { text: "no flush" } }
+        // A tiny disk fails both the flush's fdatasync and the rollback's truncate.
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        b.flushed(arteria.run_flush(j))
+        let (outs, next) = b.settle_async(1)
+        assert next.is_none()
+        let first = outcomes_of(to(outs, 1), 1)
+        assert first.len() == 1 && first[0].code == arteria.wire.Code.Internal.to_u16()
+        assert deliveries(to(outs, 2)).is_empty()
+        // An append while the partition is still quarantined is refused too.
+        req(mut b, 1, 0, 2, .Publish([tmsg(2)]), 2)
+        let (outs2, no_flush) = b.settle_async(2)
+        assert no_flush.is_none()
+        let second = outcomes_of(to(outs2, 1), 2)
+        assert second.len() == 1 && second[0].code == arteria.wire.Code.Internal.to_u16()
+        assert deliveries(to(outs2, 2)).is_empty()
+        // Once truncate succeeds the partition recovers, and the refused records stay gone.
+        no_faults()
+        req(mut b, 1, 0, 3, .Publish([tmsg(3)]), 3)
+        let (_, job3) = b.settle_async(3)
+        let .Some(j3) = job3 else { fail OpenError { text: "no recovery flush" } }
+        b.flushed(arteria.run_flush(j3))
+        let (outs3, _) = b.settle_async(4)
+        let third = outcomes_of(to(outs3, 1), 3)
+        assert third.len() == 1 && third[0].code == 0 && third[0].offset == 0
+        let ds = deliveries(to(outs3, 2))
+        assert ds.len() == 1 && ds[0].id.lo == 3
+        // Later flushes keep the refused records absent.
+        req(mut b, 1, 0, 4, .Publish([tmsg(4)]), 5)
+        let (_, job4) = b.settle_async(5)
+        let .Some(j4) = job4 else { fail OpenError { text: "no later flush" } }
+        b.flushed(arteria.run_flush(j4))
+        let (outs4, _) = b.settle_async(6)
+        let fourth = outcomes_of(to(outs4, 1), 4)
+        assert fourth.len() == 1 && fourth[0].code == 0 && fourth[0].offset == 1
+        let ds2 = deliveries(to(outs4, 2))
+        assert ds2.len() == 1 && ds2[0].id.lo == 4
+        b.close()
+    }
 }
 
 /// Declares `V` while the `k`th disk operation fails; returns whether the declare was refused.
@@ -316,6 +370,143 @@ test "a redrive that fails partway can run again without copying a dead letter t
         }
     }
     assert failed > 0
+}
+
+test "a failed dead-letter fsync rolls back so a retry does not duplicate letters" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 7, .Publish([msg("T", 1)]), 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 2, 0, 8, .Subscribe { subscription: "works-b", credit: 1 }, 0)
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
+        assert ds.len() == 1
+        req(mut b, 2, 0, 9, .Nack { tag: ds[0].tag, action: .Dead, delay_ms: 0, reason: "bad" }, 100)
+        let (_, job) = b.settle_async(100)
+        assert job.is_none()
+        let jobs = b.take_aux_jobs()
+        assert jobs.len() == 1
+        let .Some(dlq_job) = jobs.try_remove(0) else { fail OpenError { text: "no dlq job" } }
+        // Space fault fails both the dead-letter fsync and its rollback truncate.
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 1 })
+        b.aux_done(arteria.run_aux(dlq_job))
+        assert b.lag("works-b") == 1
+        no_faults()
+        // The restored letter retries cleanly and ends up in the DLQ exactly once.
+        let (_, job2) = b.settle_async(110)
+        assert job2.is_none()
+        let jobs2 = b.take_aux_jobs()
+        assert jobs2.len() == 1
+        let .Some(dlq_job2) = jobs2.try_remove(0) else { fail OpenError { text: "no dlq retry job" } }
+        b.aux_done(arteria.run_aux(dlq_job2))
+        assert b.lag("works-b") == 0
+        assert b.stored("$$dlq.works-b") == 1
+        b.close()
+    }
+}
+
+test "retention waits for dead-letter sync flights before dropping segments" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(Config { segment_bytes: 400, max_age_ms: 100, ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        req(mut b, 1, 0, 1, .DeclareTopic { name: "T", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
+        let topics: Vec<str> = ["T"]
+        req(mut b, 1, 0, 2, .DeclareSubscription { name: "works-b", topics, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 1, 0, 3, .Publish([msg("T", n) for n in 0..20]), 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 2, 0, 4, .Subscribe { subscription: "works-b", credit: 100 }, 0)
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
+        assert ds.len() == 20
+        for d in ds {
+            req(mut b, 2, 0, 5, .Nack { tag: d.tag, action: .Dead, delay_ms: 0, reason: "bad" }, 0)
+        }
+        let (_, job) = b.settle_async(0)
+        assert job.is_none()
+        assert b.stored("$$dlq.works-b") > 0 && b.lag("works-b") == 20
+        let jobs = b.take_aux_jobs()
+        assert jobs.len() == 1
+        let .Some(dlq_job) = jobs.try_remove(0) else { fail OpenError { text: "no dlq job" } }
+        let before = b.stored("$$dlq.works-b")
+        // Past the retention interval and max_age, sealed DLQ segments would be dropped, but
+        // the auxiliary sync still holds descriptors from the DLQ topic.
+        let (_, none) = b.settle_async(11_000)
+        assert none.is_none()
+        assert b.stored("$$dlq.works-b") == before
+        b.aux_done(arteria.run_aux(dlq_job))
+        assert b.lag("works-b") == 0
+        let (_, none2) = b.settle_async(11_010)
+        assert none2.is_none()
+        assert b.stored("$$dlq.works-b") < before
+        b.close()
+    }
+}
+
+/// Replays an idle subscription while the `k`th disk operation fails. When the failure is the
+/// replay journal sync, the subscription must stay untouched in memory and a retry must work.
+priv fn replay_sync_failure_run(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs, std.tasks.Tasks } fails { OpenError, AdminError } {
+    let b = open_broker()?
+    req(mut b, 1, 0, 1, .DeclareTopic { name: "R", partitions: 1, max_bytes: 0, max_age_ms: 0, min_age_ms: 0 }, 0)
+    let topics: Vec<str> = ["R"]
+    req(mut b, 1, 0, 2, .DeclareSubscription { name: "works-r", topics, mode: .Shared, retry: arteria.wire.Retry {} }, 0)
+    req(mut b, 1, 0, 3, .Publish([msg("R", 1), msg("R", 2), msg("R", 3)]), 0)
+    let _ = settle_now(mut b, 0)
+    req(mut b, 2, 0, 4, .Subscribe { subscription: "works-r", credit: 10 }, 0)
+    let ds = deliveries(to(settle_now(mut b, 0), 2))
+    assert ds.len() == 3
+    let tags: Vec<u64> = [d.tag for d in ds]
+    req(mut b, 2, 0, 5, .Ack(tags), 0)
+    let _ = settle_now(mut b, 0)
+    assert b.lag("works-r") == 0
+    fail_op(k)
+    let attempt: Result<ReplayResult, AdminError> = try b.replay("works-r", .None, true, 1000)
+    no_faults()
+    let hit = match move attempt {
+        .Err(e) => e.text.contains("cannot sync replay"),
+        .Ok(_) => false,
+    }
+    if !hit {
+        b.close()
+        return false
+    }
+    assert b.lag("works-r") == 0
+    let retried = b.replay("works-r", .None, true, 1000)?
+    assert retried.streams[0].offset == 0 && b.lag("works-r") == 3
+    b.close()
+    let again = open_broker()?
+    assert again.lag("works-r") == 3
+    again.close()
+    true
+}
+
+test "a replay whose journal sync fails leaves the subscription unchanged" {
+    let hits: u64 = 0
+    for k in 1..80 {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+            if replay_sync_failure_run(k)? {
+                hits += 1
+                break
+            }
+        }
+    }
+    assert hits > 0
+}
+
+test "a failed snapshot removes its temporary directory and leaves no copy" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = Broker.open(Config { backup_dir: "/backups", ..test_cfg() }, std.crypto.SipKey.from_bytes([0; 16]), 0)?
+        setup(mut b)
+        req(mut b, 1, 0, 7, .Publish([msg("T", 1)]), 0)
+        let _ = settle_now(mut b, 0)
+        std.sys.Fs.symlink("/missing-target", "/data/stray")?
+        let failed: Result<str, AdminError> = try b.snapshot(2000)
+        assert failed.is_err()
+        assert !std.sys.Fs.exists("/backups/arteria-2000")?
+        assert !std.sys.Fs.exists("/backups/arteria-2000.tmp")?
+        std.sys.Fs.remove("/data/stray")?
+        let path = b.snapshot(3000)?
+        assert path == "/backups/arteria-3000" && std.sys.Fs.exists("/backups/arteria-3000/topology.json")?
+        b.close()
+    }
 }
 
 test "a topology.json from before min_age_ms loads with min_age_ms 0" {

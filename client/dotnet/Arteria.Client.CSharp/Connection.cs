@@ -22,6 +22,7 @@ public sealed class ConnectionOptions
     /// <summary>Certificate server name when it differs from <see cref="Host"/>.</summary>
     public string ServerName { get; set; } = "";
     public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
+    public TimeSpan WriteTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     public static ConnectionOptions Default => new();
 
@@ -35,6 +36,7 @@ public sealed class ConnectionOptions
         CaFile = CaFile,
         ServerName = ServerName,
         ConnectTimeout = ConnectTimeout,
+        WriteTimeout = WriteTimeout,
     };
 }
 
@@ -106,24 +108,33 @@ public sealed class Connection : IAsyncDisposable
     private readonly TcpClient _client;
     private readonly Stream _stream;
     private readonly Session _session;
+    private readonly TimeSpan _writeTimeout;
+    private readonly byte[] _initial;
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<Body>> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
+    private readonly SemaphoreSlim _publishWindow;
     private readonly CancellationTokenSource _stop = new();
     private readonly TaskCompletionSource<Exception> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private uint _nextCorr;
     private Action<Delivery> _onDelivery = _ => { };
     private Action<Code, string> _onError = (_, _) => { };
 
-    private Connection(TcpClient client, Stream stream, Session session)
+    private Connection(TcpClient client, Stream stream, Session session, TimeSpan writeTimeout, byte[] initial)
     {
         _client = client;
         _stream = stream;
         _session = session;
+        _writeTimeout = writeTimeout;
+        _initial = initial;
+        var max = Math.Max(1, checked((int)session.MaxInflight));
+        _publishWindow = new SemaphoreSlim(max, max);
     }
 
     public Session Session => _session;
     public Task<Exception> Closed => _closed.Task;
     public bool IsOpen => !_closed.Task.IsCompleted;
+    internal SemaphoreSlim PublishWindow => _publishWindow;
+    internal CancellationToken StopToken => _stop.Token;
 
     public Action<Delivery> OnDelivery
     {
@@ -156,14 +167,26 @@ public sealed class Connection : IAsyncDisposable
     private async Task WriteAsync(Frame frame)
     {
         var bytes = WireCodec.Encode(frame);
-        await _writeLock.WaitAsync().ConfigureAwait(false);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
+        if (_writeTimeout > TimeSpan.Zero)
+        {
+            timeout.CancelAfter(_writeTimeout);
+        }
         try
         {
-            await _stream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
+            await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+            try
+            {
+                await _stream.WriteAsync(bytes, 0, bytes.Length, timeout.Token).ConfigureAwait(false);
+            }
+            finally
+            {
+                _writeLock.Release();
+            }
         }
-        finally
+        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
         {
-            _writeLock.Release();
+            throw new BrokerException(Code.Protocol, "write timed out");
         }
     }
 
@@ -195,10 +218,15 @@ public sealed class Connection : IAsyncDisposable
 
     private async Task ReadLoopAsync()
     {
-        var buf = new byte[65536];
+        var initialLength = _initial.Length;
+        var buf = new byte[Math.Max(65536, initialLength)];
+        if (initialLength > 0)
+        {
+            Buffer.BlockCopy(_initial, 0, buf, 0, initialLength);
+        }
         var start = 0;
-        var count = 0;
-        var silence = _session.Heartbeat * 3.0;
+        var count = initialLength;
+        var silence = _session.Heartbeat > TimeSpan.Zero ? _session.Heartbeat * 3.0 : TimeSpan.Zero;
         try
         {
             while (!_stop.IsCancellationRequested)
@@ -226,7 +254,10 @@ public sealed class Connection : IAsyncDisposable
                     Array.Resize(ref buf, buf.Length * 2);
                 }
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                timeout.CancelAfter(silence);
+                if (silence > TimeSpan.Zero)
+                {
+                    timeout.CancelAfter(silence);
+                }
                 var got = await _stream.ReadAsync(buf.AsMemory(count), timeout.Token).ConfigureAwait(false);
                 if (got == 0)
                 {
@@ -268,18 +299,16 @@ public sealed class Connection : IAsyncDisposable
         } while (corr == 0);
         var tcs = new TaskCompletionSource<Body>(TaskCreationOptions.RunContinuationsAsynchronously);
         _pending[corr] = tcs;
+        if (_closed.Task.IsCompleted)
+        {
+            var closedError = _closed.Task.Result;
+            _pending.TryRemove(corr, out _);
+            tcs.TrySetException(closedError);
+            throw closedError;
+        }
         try
         {
-            var bytes = WireCodec.Encode(new Frame(corr, body));
-            await _writeLock.WaitAsync().ConfigureAwait(false);
-            try
-            {
-                await _stream.WriteAsync(bytes, 0, bytes.Length).ConfigureAwait(false);
-            }
-            finally
-            {
-                _writeLock.Release();
-            }
+            await WriteAsync(new Frame(corr, body)).ConfigureAwait(false);
         }
         catch (Exception e)
         {
@@ -407,12 +436,14 @@ public sealed class Connection : IAsyncDisposable
             var buf = new byte[(int)WireConstants.MaxPreauthFrame];
             var count = 0;
             Frame? frame = null;
+            var consumed = 0;
             while (frame is null)
             {
                 var n = WireCodec.FrameLen(buf, count, WireConstants.MaxPreauthFrame);
                 if (n is not null)
                 {
                     frame = WireCodec.DecodeAt(buf, 0, n.Value);
+                    consumed = n.Value;
                     break;
                 }
                 var got = await stream.ReadAsync(buf.AsMemory(count), timeout.Token).ConfigureAwait(false);
@@ -430,7 +461,12 @@ public sealed class Connection : IAsyncDisposable
                         welcome.MaxFrame,
                         welcome.MaxInflight,
                         TimeSpan.FromMilliseconds(welcome.HeartbeatMs));
-                    var c = new Connection(client, stream, session);
+                    var trailing = new byte[count - consumed];
+                    if (trailing.Length > 0)
+                    {
+                        Buffer.BlockCopy(buf, consumed, trailing, 0, trailing.Length);
+                    }
+                    var c = new Connection(client, stream, session, options.WriteTimeout, trailing);
                     c.Start();
                     return c;
                 case Error error:

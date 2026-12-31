@@ -11,6 +11,7 @@ public sealed class MiniBroker : IAsyncDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly List<TcpClient> _clients = new();
+    private readonly List<NetworkStream> _streams = new();
     private NetworkStream? _stream;
     private readonly Task _acceptLoop;
     private readonly bool _rejectFirst;
@@ -20,12 +21,30 @@ public sealed class MiniBroker : IAsyncDisposable
 
     public int Port { get; }
     public List<Frame> Received { get; } = new();
+    public List<int> FrameSizes { get; } = new();
     public List<Message> Published { get; } = new();
     public List<ulong> Acked { get; } = new();
     public List<(ulong Tag, bool Dead, string Reason)> Nacked { get; } = new();
     public bool HoldPublishes { get; set; }
     public int ConfirmAfterPublishes { get; set; } = 1;
     public int RejectedCount { get; private set; }
+    public uint MaxFrame { get; set; } = 1_048_576u;
+    public uint MaxInflight { get; set; } = 8u;
+    public uint HeartbeatMs { get; set; } = 10_000u;
+    public Frame? TrailingAfterWelcome { get; set; }
+    public bool RefuseFirstDeclareTopic { get; set; }
+    private int _declareRefused;
+
+    public int ConnectionCount
+    {
+        get
+        {
+            lock (_streams)
+            {
+                return _streams.Count;
+            }
+        }
+    }
 
     public MiniBroker(bool rejectFirst = false)
     {
@@ -59,6 +78,10 @@ public sealed class MiniBroker : IAsyncDisposable
             {
                 _clients.Add(tcp);
             }
+            lock (_streams)
+            {
+                _streams.Add(tcp.GetStream());
+            }
             _ = Task.Run(() => HandleClientAsync(tcp, number == 1 && _rejectFirst));
         }
     }
@@ -82,6 +105,10 @@ public sealed class MiniBroker : IAsyncDisposable
                     }
                     var frame = WireCodec.DecodeAt(bytes, 0, n.Value);
                     inbox.RemoveRange(0, n.Value);
+                    lock (Received)
+                    {
+                        FrameSizes.Add(WireCodec.Encode(frame).Length);
+                    }
                     if (reject && frame.Body is Hello)
                     {
                         RejectedCount++;
@@ -121,8 +148,22 @@ public sealed class MiniBroker : IAsyncDisposable
         switch (frame.Body)
         {
             case Hello:
-                await SendAsync(stream, new Frame(frame.Corr,
-                    new Welcome(WireConstants.Version, 0, 1_048_576, 8, 10_000))).ConfigureAwait(false);
+                var welcome = new Frame(frame.Corr,
+                    new Welcome(WireConstants.Version, 0, MaxFrame, MaxInflight, HeartbeatMs));
+                if (TrailingAfterWelcome is Frame extra)
+                {
+                    var first = WireCodec.Encode(welcome);
+                    var second = WireCodec.Encode(extra);
+                    await SendRawAsync(stream, first.Concat(second).ToArray()).ConfigureAwait(false);
+                }
+                else
+                {
+                    await SendAsync(stream, welcome).ConfigureAwait(false);
+                }
+                break;
+            case DeclareTopic topic when RefuseFirstDeclareTopic && Volatile.Read(ref _declareRefused) == 0:
+                Interlocked.Exchange(ref _declareRefused, 1);
+                await SendAsync(stream, new Frame(frame.Corr, new Error(Code.Conflict, "exists"))).ConfigureAwait(false);
                 break;
             case DeclareTopic or DeclareSubscription or Subscribe or Unsubscribe or Extend:
                 await SendAsync(stream, new Frame(frame.Corr, new Ok())).ConfigureAwait(false);
@@ -191,15 +232,33 @@ public sealed class MiniBroker : IAsyncDisposable
         await SendAsync(stream, new Frame(corr, new Confirm(outcomes))).ConfigureAwait(false);
     }
 
-    public async Task SendDeliveryAsync(Delivery delivery)
+    public async Task SendDeliveryAsync(Delivery delivery) => await SendDeliveryAsync(delivery, -1).ConfigureAwait(false);
+
+    public async Task SendDeliveryAsync(Delivery delivery, int connection)
     {
-        var stream = _stream ?? throw new InvalidOperationException("no connected client");
+        NetworkStream stream;
+        lock (_streams)
+        {
+            stream = connection < 0 ? _streams[^1] : _streams[connection];
+        }
         await SendAsync(stream, new Frame(0, new Deliver(delivery))).ConfigureAwait(false);
     }
 
-    private async Task SendAsync(NetworkStream stream, Frame frame)
+    public void DropConnection(int connection)
     {
-        var bytes = WireCodec.Encode(frame);
+        TcpClient tcp;
+        lock (_clients)
+        {
+            tcp = _clients[connection];
+        }
+        tcp.Dispose();
+    }
+
+    private async Task SendAsync(NetworkStream stream, Frame frame) =>
+        await SendRawAsync(stream, WireCodec.Encode(frame)).ConfigureAwait(false);
+
+    private async Task SendRawAsync(NetworkStream stream, byte[] bytes)
+    {
         await _writeLock.WaitAsync().ConfigureAwait(false);
         try
         {

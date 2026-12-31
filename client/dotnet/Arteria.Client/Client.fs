@@ -58,7 +58,7 @@ type private PendingPublish =
 type private Consumer =
   { subscription: string
     credit: uint32
-    onDelivery: Delivery -> unit }
+    onDelivery: Connection -> Delivery -> unit }
 
 type private AckItem =
   { connection: Connection
@@ -81,8 +81,8 @@ type ArteriaClient(options: ClientOptions) =
   let maxAckBatch = 1024
   let firstConnect = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
   let mutable current: Connection option = None
-  let mutable window: SemaphoreSlim = new SemaphoreSlim(256, 256)
   let mutable loops: Task list = []
+  let loopLock = obj()
 
   let log = options.log
 
@@ -91,10 +91,18 @@ type ArteriaClient(options: ClientOptions) =
     | Some c when c.IsOpen -> c
     | _ -> raise (BrokerError(Code.Protocol, "not connected to the broker"))
 
-  let route (d: Delivery) =
+  let route (c: Connection) (d: Delivery) =
     match consumers.TryGetValue d.subscription with
-    | true, c -> c.onDelivery d
+    | true, consumer -> consumer.onDelivery c d
     | _ -> ()
+
+  let settleAck (connection: Connection) (sent: Task) =
+    task {
+      try
+        do! sent
+      with e ->
+        if connection.IsOpen then raise e
+    }
 
   let attach (c: Connection) (consumer: Consumer) =
     task {
@@ -104,7 +112,7 @@ type ArteriaClient(options: ClientOptions) =
 
   let setUp (c: Connection) =
     task {
-      c.OnDelivery <- route
+      c.OnDelivery <- route c
       c.OnError <- fun code text -> log $"broker error {code}: {text}"
 
       let replay = lock declares (fun () -> List.ofSeq declares)
@@ -116,7 +124,6 @@ type ArteriaClient(options: ClientOptions) =
       for consumer in consumers.Values do
         do! attach c consumer
 
-      window <- new SemaphoreSlim(int c.Session.maxInflight, int c.Session.maxInflight)
       current <- Some c
     }
 
@@ -128,6 +135,20 @@ type ArteriaClient(options: ClientOptions) =
       // Start at a random node so clients spread over a cluster; after a failure, the next one.
       let mutable at = Random.Shared.Next nodes.Length
       let mutable failed = 0
+      let healthyAfter = TimeSpan.FromSeconds 5.0
+
+      let backoff () =
+        task {
+          let factor = 0.75 + 0.5 * Random.Shared.NextDouble()
+          let wait = TimeSpan.FromTicks(int64 (float delay.Ticks * factor))
+
+          try
+            do! Task.Delay(wait, stop.Token)
+          with :? OperationCanceledException ->
+            ()
+
+          delay <- min options.reconnectMax (delay * 2.0)
+        }
 
       while not stop.IsCancellationRequested do
         let host, port = nodes[at % nodes.Length]
@@ -143,14 +164,23 @@ type ArteriaClient(options: ClientOptions) =
 
           firstConnect.TrySetResult() |> ignore
           log $"connected to {host}:{port}"
-          delay <- options.reconnectMin
-          failed <- 0
+          let connectedAt = DateTime.UtcNow
           let! why = c.Closed
           current <- None
           at <- at + 1
 
+          if DateTime.UtcNow - connectedAt >= healthyAfter then
+            delay <- options.reconnectMin
+            failed <- 0
+          else
+            failed <- failed + 1
+
           if not stop.IsCancellationRequested then
             log $"connection to {host}:{port} lost: {why.Message}"
+
+          if failed >= nodes.Length && not stop.IsCancellationRequested then
+            failed <- 0
+            do! backoff ()
         with
         | :? OperationCanceledException when stop.IsCancellationRequested -> ()
         | e ->
@@ -161,13 +191,7 @@ type ArteriaClient(options: ClientOptions) =
           // Every node failed once in a row: wait before the next round.
           if failed >= nodes.Length then
             failed <- 0
-
-            try
-              do! Task.Delay(delay, stop.Token)
-            with :? OperationCanceledException ->
-              ()
-
-            delay <- min options.reconnectMax (delay * 2.0)
+            do! backoff ()
     }
 
   let failAll (batch: PendingPublish list) (e: exn) =
@@ -192,29 +216,77 @@ type ArteriaClient(options: ClientOptions) =
         failAll batch e
     }
 
+  /// Bytes of frame header + PUBLISH count before the messages.
+  let publishOverhead = 11L
+
+  let messageBytes (m: Message) =
+    2L
+    + int64 (System.Text.Encoding.UTF8.GetByteCount m.topic)
+    + 2L
+    + int64 (System.Text.Encoding.UTF8.GetByteCount m.key)
+    + 16L
+    + 2L
+    + 4L
+    + int64 m.body.Length
+    + (m.headers
+       |> List.sumBy (fun h ->
+         4L
+         + int64 (System.Text.Encoding.UTF8.GetByteCount h.key)
+         + int64 (System.Text.Encoding.UTF8.GetByteCount h.value)))
+
   /// Takes queued publishes in batches and sends each batch without waiting for the previous
   /// confirm; the window (`max_inflight`) bounds how many are out.
   let publishLoop () =
     task {
+      let mutable carry: PendingPublish option = None
+
       try
         while not stop.IsCancellationRequested do
-          let! first = queue.Reader.ReadAsync(stop.Token)
-          let batch = List<PendingPublish>([ first ])
-          let mutable more = Unchecked.defaultof<PendingPublish>
+          let! first =
+            match carry with
+            | Some p ->
+              carry <- None
+              Task.FromResult p
+            | None -> queue.Reader.ReadAsync(stop.Token).AsTask()
 
-          while batch.Count < options.maxBatch && queue.Reader.TryRead(&more) do
-            batch.Add more
-
-          let sent = List.ofSeq batch
+          let mutable sent: PendingPublish list = [ first ]
 
           try
             let c = connected ()
-            let! reply = c.SendRequest(Publish(sent |> List.map _.message))
-            awaitConfirm sent reply |> ignore
+            let maxFrame = int64 c.Session.maxFrame
+            let firstBytes = publishOverhead + messageBytes first.message
+
+            if firstBytes > maxFrame then
+              first.reply.TrySetException(
+                BrokerError(Code.TooLarge, $"message needs {firstBytes} bytes, over max_frame {maxFrame}")
+              )
+              |> ignore
+            else
+              let batch = List<PendingPublish>([ first ])
+              let mutable totalBytes = firstBytes
+              let mutable more = Unchecked.defaultof<PendingPublish>
+              let mutable adding = true
+
+              while adding && batch.Count < options.maxBatch && queue.Reader.TryRead(&more) do
+                let extra = messageBytes more.message
+                if totalBytes + extra > maxFrame then
+                  carry <- Some more
+                  adding <- false
+                else
+                  batch.Add more
+                  totalBytes <- totalBytes + extra
+
+              sent <- List.ofSeq batch
+              let! reply = c.SendRequest(Publish(sent |> List.map _.message))
+              awaitConfirm sent reply |> ignore
           with e ->
             failAll sent e
       with :? OperationCanceledException ->
         ()
+
+      match carry with
+      | Some p -> p.reply.TrySetCanceled() |> ignore
+      | None -> ()
     }
 
   /// Drains ACKs briefly and sends them together as multi-tag ACK frames, one per connection.
@@ -262,11 +334,12 @@ type ArteriaClient(options: ClientOptions) =
   /// reconnecting in the background either way.
   member _.StartAsync(?timeout: TimeSpan) : Task =
     task {
-      if loops.IsEmpty then
-        loops <-
-          [ Task.Run(fun () -> connectLoop () :> Task)
-            Task.Run(fun () -> publishLoop () :> Task)
-            Task.Run(fun () -> ackLoop () :> Task) ]
+      lock loopLock (fun () ->
+        if loops.IsEmpty then
+          loops <-
+            [ Task.Run(fun () -> connectLoop () :> Task)
+              Task.Run(fun () -> publishLoop () :> Task)
+              Task.Run(fun () -> ackLoop () :> Task) ])
 
       let wait = defaultArg timeout (TimeSpan.FromSeconds 10.0)
 
@@ -284,8 +357,19 @@ type ArteriaClient(options: ClientOptions) =
   member private _.Declare(body: Body) =
     task {
       lock declares (fun () -> if not (declares.Contains body) then declares.Add body)
-      let! _ = (connected ()).Request body
-      ()
+
+      try
+        let! _ = (connected ()).Request body
+        ()
+      with
+      | BrokerError(code, text) when
+        code = Code.Conflict
+        || code = Code.Denied
+        || code = Code.UnknownTopic
+        || code = Code.Invalid
+        ->
+        lock declares (fun () -> declares.Remove body |> ignore)
+        raise (BrokerError(code, text))
     }
 
   /// Creates topic `name` if missing; `0` takes the broker default.
@@ -317,9 +401,16 @@ type ArteriaClient(options: ClientOptions) =
   /// BrokerError with the broker's code.
   member _.PublishAsync(message: Message) : Task<Outcome> =
     task {
-      connected () |> ignore
-      let w = window
-      do! w.WaitAsync()
+      let c = connected ()
+      let w = c.PublishWindow
+      use linked = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, c.StopToken)
+
+      try
+        do! w.WaitAsync(linked.Token)
+      with
+      | :? OperationCanceledException
+      | :? ObjectDisposedException ->
+        raise (BrokerError(Code.Protocol, "connection closed"))
 
       try
         let reply = TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously)
@@ -329,7 +420,10 @@ type ArteriaClient(options: ClientOptions) =
 
         return! reply.Task
       finally
-        w.Release() |> ignore
+        try
+          w.Release() |> ignore
+        with :? ObjectDisposedException ->
+          ()
     }
 
   member this.PublishAsync(topic: string, body: byte[], ?key: string, ?headers: Header list, ?id: Id) : Task<Outcome> =
@@ -357,15 +451,23 @@ type ArteriaClient(options: ClientOptions) =
           let c = connected ()
           let chunkSize = max 1 (min maxBatch (int c.Session.maxInflight))
           let chunk = all |> List.skip offset |> List.truncate chunkSize
-          let w = window
+          let w = c.PublishWindow
           let mutable permits = 0
 
           try
-            for _ in chunk do
-              do! w.WaitAsync()
-              permits <- permits + 1
+            let linked = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, c.StopToken)
+            try
+              try
+                for _ in chunk do
+                  do! w.WaitAsync(linked.Token)
+                  permits <- permits + 1
+              with
+              | :? OperationCanceledException
+              | :? ObjectDisposedException ->
+                raise (BrokerError(Code.Protocol, "connection closed"))
+            finally
+              linked.Dispose()
 
-            let c = connected ()
             let! reply = c.Request(Publish chunk)
 
             match reply with
@@ -375,17 +477,17 @@ type ArteriaClient(options: ClientOptions) =
             | other -> raise (BrokerError(Code.Protocol, $"expected CONFIRM, got {other}"))
           finally
             for _ in 1 .. permits do
-              w.Release() |> ignore
+              try
+                w.Release() |> ignore
+              with :? ObjectDisposedException ->
+                ()
 
           offset <- offset + chunk.Length
 
         return List.ofSeq results
     }
 
-  /// Receives deliveries of `subscription` with `onDelivery`, called on the connection's read
-  /// loop. The caller acks or nacks each tag. Survives reconnects; tags of a lost connection are
-  /// no longer valid and the broker sends those messages again.
-  member _.Consume(subscription: string, credit: uint32, onDelivery: Delivery -> unit) : Task =
+  member private this.ConsumeWith(subscription: string, credit: uint32, onDelivery: Connection -> Delivery -> unit) : Task =
     task {
       let consumer =
         { subscription = subscription
@@ -399,6 +501,17 @@ type ArteriaClient(options: ClientOptions) =
       | _ -> ()
     }
 
+  /// Receives deliveries of `subscription` with `onDelivery`, called on the connection's read
+  /// loop. The caller acks or nacks each tag. Survives reconnects; tags of a lost connection are
+  /// no longer valid and the broker sends those messages again.
+  member this.Consume(subscription: string, credit: uint32, onDelivery: Delivery -> unit) : Task =
+    this.ConsumeWith(subscription, credit, fun _ d -> onDelivery d)
+
+  /// Like `Consume`, passing the connection that delivered each message so settlements can be
+  /// bound to it.
+  member this.ConsumeWithConnection(subscription: string, credit: uint32, onDelivery: Connection -> Delivery -> unit) : Task =
+    this.ConsumeWith(subscription, credit, onDelivery)
+
   member _.StopConsuming(subscription: string) : Task =
     task {
       consumers.TryRemove subscription |> ignore
@@ -410,46 +523,82 @@ type ArteriaClient(options: ClientOptions) =
       | _ -> ()
     }
 
-  /// Acks without waiting for a broker reply; acks completing together share one ACK frame.
-  /// A broker refusal goes to `options.log`.
-  member _.AckAsync(tag: uint64) : Task =
+  /// Acks `tag` on the connection that delivered it; a closed connection makes this a no-op.
+  member this.AckOnAsync(connection: Connection, tag: uint64) : Task =
     task {
-      let c = connected ()
-      let sent = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
-      if not (ackQueue.Writer.TryWrite { connection = c; tag = tag; sent = sent }) then
-        raise (BrokerError(Code.ShuttingDown, "client is stopping"))
-      return! sent.Task
+      if isNull (box connection) || not connection.IsOpen then
+        ()
+      else
+        let sent = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        if not (ackQueue.Writer.TryWrite { connection = connection; tag = tag; sent = sent }) then
+          raise (BrokerError(Code.ShuttingDown, "client is stopping"))
+
+        do! settleAck connection sent.Task
     }
 
-  member _.NackAsync(tag: uint64, dead: bool, reason: string, ?delay: TimeSpan) : Task =
-    let delayMs =
-      match delay with
-      | Some d -> uint32 (max 0.0 d.TotalMilliseconds)
-      | None -> 0u
+  /// Acks without waiting for a broker reply; acks completing together share one ACK frame.
+  /// A broker refusal goes to `options.log`.
+  member this.AckAsync(tag: uint64) : Task = this.AckOnAsync(connected (), tag)
 
-    let reasonText = if reason.Length > 1000 then reason.Substring(0, 1000) else reason
-    (connected ()).Send(Nack(tag, (if dead then Action.Dead else Action.Retry), delayMs, reasonText))
+  member private this.NackOnImpl(connection: Connection, tag: uint64, dead: bool, reason: string, delay: TimeSpan option) : Task =
+    task {
+      if isNull (box connection) || not connection.IsOpen then
+        ()
+      else
+        let delayMs =
+          match delay with
+          | Some d -> uint32 (max 0.0 d.TotalMilliseconds)
+          | None -> 0u
 
-  member _.ExtendAsync(tag: uint64, lease: TimeSpan) : Task =
-    (connected ()).Send(Extend(tag, uint32 lease.TotalMilliseconds))
+        let reasonText = if reason.Length > 1000 then reason.Substring(0, 1000) else reason
+
+        try
+          do! connection.Send(Nack(tag, (if dead then Action.Dead else Action.Retry), delayMs, reasonText))
+        with e ->
+          if connection.IsOpen then raise e
+    }
+
+  member this.NackOnAsync(connection: Connection, tag: uint64, dead: bool, reason: string, ?delay: TimeSpan) : Task =
+    this.NackOnImpl(connection, tag, dead, reason, delay)
+
+  member this.NackAsync(tag: uint64, dead: bool, reason: string, ?delay: TimeSpan) : Task =
+    this.NackOnImpl(connected (), tag, dead, reason, delay)
+
+  member private this.ExtendOnImpl(connection: Connection, tag: uint64, lease: TimeSpan) : Task =
+    task {
+      if isNull (box connection) || not connection.IsOpen then
+        ()
+      else
+        try
+          do! connection.Send(Extend(tag, uint32 lease.TotalMilliseconds))
+        with e ->
+          if connection.IsOpen then raise e
+    }
+
+  member this.ExtendOnAsync(connection: Connection, tag: uint64, lease: TimeSpan) : Task =
+    this.ExtendOnImpl(connection, tag, lease)
+
+  member this.ExtendAsync(tag: uint64, lease: TimeSpan) : Task =
+    this.ExtendOnImpl(connected (), tag, lease)
 
   /// Runs `handler` for every delivery, up to `credit` at a time. Success acks; DeadLetter
   /// dead-letters; any other exception nacks for a retry with the exception message.
   member this.SubscribeAsync(subscription: string, credit: uint32, handler: Delivery -> Task) : Task =
-    let run (d: Delivery) =
+    let run (connection: Connection) (d: Delivery) =
       task {
         try
           try
             do! handler d
-            do! this.AckAsync d.tag
+            do! this.AckOnAsync(connection, d.tag)
           with
-          | DeadLetter reason -> do! this.NackAsync(d.tag, true, reason)
-          | e -> do! this.NackAsync(d.tag, false, e.Message)
+          | DeadLetter reason -> do! this.NackOnAsync(connection, d.tag, true, reason)
+          | e -> do! this.NackOnAsync(connection, d.tag, false, e.Message)
         with e ->
           log $"cannot settle delivery {d.tag}: {e.Message}"
       }
 
-    this.Consume(subscription, credit, fun d -> Task.Run(fun () -> run d :> Task) |> ignore)
+    this.ConsumeWith(subscription, credit, fun connection d -> Task.Run(fun () -> run connection d :> Task) |> ignore)
 
   member _.DisposeAsync() : ValueTask =
     ValueTask(
@@ -457,19 +606,26 @@ type ArteriaClient(options: ClientOptions) =
         stop.Cancel()
         queue.Writer.TryComplete() |> ignore
         ackQueue.Writer.TryComplete() |> ignore
+        firstConnect.TrySetCanceled() |> ignore
 
         match current with
         | Some c -> do! c.CloseAsync()
         | None -> ()
 
+        let snapshot = lock loopLock (fun () -> loops)
+
         try
-          do! Task.WhenAll(loops)
+          do! Task.WhenAll(snapshot)
         with _ ->
           ()
 
         let mutable left = Unchecked.defaultof<AckItem>
         while ackQueue.Reader.TryRead(&left) do
           left.sent.TrySetCanceled() |> ignore
+
+        let mutable pending = Unchecked.defaultof<PendingPublish>
+        while queue.Reader.TryRead(&pending) do
+          pending.reply.TrySetCanceled() |> ignore
       }
     )
 

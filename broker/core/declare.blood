@@ -62,6 +62,7 @@ priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token,
         if b.subs[i].spec == spec { return accept(mut b, conn, corr) }
         return deny(mut b, conn, corr, .Conflict, "subscription $name exists with other settings")
     }
+    let topics_before = b.topics.len()
     let opened: Result<(), OpenError> = try open_sub(mut b, spec)
     if opened is .Err(e) { return deny(mut b, conn, corr, .Internal, e.text) }
     b.topology.subscriptions.push(spec.clone())
@@ -81,6 +82,7 @@ priv fn on_declare_subscription(mut b: Broker, conn: u64, corr: u32, tok: Token,
             let SubEntry { state, .. } = move e
             state.close()
         }
+        rollback_topics(mut b, topics_before)
         return deny(mut b, conn, corr, .Internal, "cannot write topology.json")
     }
     note(mut b, LogEvent.info(EVENT_SUBSCRIPTION_DECLARED, "subscription declared", [("arteria.subscription.name", name.clone()), ("arteria.subscription.topics", std.text.join(spec.topics, ",")), ("arteria.subscription.mode", spec.mode.clone()), ("arteria.token.name", tok.name.clone())]))

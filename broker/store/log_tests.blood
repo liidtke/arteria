@@ -77,6 +77,51 @@ test "segments roll and reads cross them" {
     }
 }
 
+/// Runs with the `k`th disk operation failing from the start: opens a small log, fills one
+/// segment and tries to roll into the next. When the roll fails, the partial new segment must
+/// be gone so a retry with a healthy disk succeeds. Returns whether a roll failed.
+priv fn roll_fault_case(k: u64) -> bool needs { std.sim.Disk, std.sys.Fs } fails { Error, std.sys.IoError } {
+    let opts = Options { segment_bytes: 120, index_every: 64 }
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: k, space: 0 })
+    let opened: Result<Log, Error> = try Log.open("/data/p0", opts)
+    let log = match move opened {
+        .Ok(l) => l,
+        .Err(_) => {
+            std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+            return false
+        },
+    }
+    let body = std.bytes.of_str("xxxxxxxxxxxxxxxxxxxx")
+    let first: Result<u64, Error> = try log.append(1000, id_of(0), "", [], body)
+    if first is .Err(_) {
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        log.close()
+        return false
+    }
+    let second: Result<u64, Error> = try log.append(1001, id_of(1), "", [], body)
+    if second is .Ok(_) {
+        std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+        log.close()
+        return false
+    }
+    assert !std.sys.Fs.exists(std.path.join("/data/p0", segment_name(1)))?
+    std.sim.Env.disk_faults(std.sim.SimFsFaults { eio_at: 0, space: 0 })
+    let retried = log.append(1001, id_of(1), "", [], body)?
+    assert log.next_offset() == retried + 1
+    log.close()
+    true
+}
+
+test "a roll that fails creating the next segment leaves no partial segment file" {
+    let hits: u64 = 0
+    for k in 1..16 {
+        provide { std.sim.SimDisk, std.sys.SimFs } {
+            if roll_fault_case(k)? { hits += 1 }
+        }
+    }
+    assert hits >= 6
+}
+
 test "read_from stops at the record and byte limits" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let log = Log.open("/data/p0", Options {})?
@@ -153,6 +198,23 @@ test "a flush point from before a roll leaves the roll's sync alone" {
         log.flushed_to(p)
         log.write_pending()?
         assert log.synced_next() == rolled && log.flush_point().is_some()
+        log.close()
+    }
+}
+
+test "rollback restores the newest timestamp of the surviving records" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", Options {})?
+        let _ = log.append(1000, id_of(0), "", [], body_of(0))?
+        log.sync()?
+        let _ = log.append(9000, id_of(1), "", [], body_of(1))?
+        assert log.segments[0].last_ts == 9000
+        log.rollback()?
+        assert log.segments[0].last_ts == 1000
+        assert log.next_offset() == 1
+        assert log.first_at_or_after(2000)? == 1
+        let _ = log.append(2000, id_of(1), "", [], body_of(1))?
+        assert log.segments[0].last_ts == 2000
         log.close()
     }
 }
@@ -272,6 +334,28 @@ priv fn is_corrupt<T>(r: Result<T, Error>) -> bool {
     match r {
         .Ok(_) => false,
         .Err(e) => e is .Corrupt(_),
+    }
+}
+
+test "a corrupt record length past the segment end fails reads as corrupt" {
+    provide { std.sim.SimDisk, std.sys.SimFs } {
+        let log = Log.open("/data/p0", Options { tail_bytes: 0, index_every: 128 })?
+        let _ = put(mut log, 0)?
+        let _ = put(mut log, 1)?
+        log.sync()?
+        let path = std.path.join("/data/p0", segment_name(0))
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let huge: [u8; 4] = [255, 255, 255, 255]
+        let wrote: Result<u64, std.sys.IoError> = try std.sys.Fs.write_at(fd, SEGMENT_HEADER_LEN, huge)
+        std.sys.Fs.close_quiet(move fd)
+        assert wrote? == 4
+        let one: Result<Option<Record>, Error> = try log.read_one(0)
+        assert is_corrupt(one)
+        let ts: Result<Option<u64>, Error> = try log.timestamp_at(0)
+        assert is_corrupt(ts)
+        let many: Result<Vec<Record>, Error> = try log.read_from(0, 10, 0)
+        assert is_corrupt(many)
+        log.close()
     }
 }
 

@@ -54,11 +54,16 @@ pub struct Session {
     priv paused: bool = false,
     /// Accepted while the broker was at its connection limit: answer `HELLO` with `CLOSE(Busy)`.
     priv busy: bool = false,
+    /// When this session entered `.Closing`, in clock nanoseconds.
+    priv closing_since_ns: Option<u64> = .None,
 }
 
 /// How long a frame may take to arrive once it started: a client that trickles bytes cannot
 /// hold a connection forever by keeping its heartbeat alive with them.
 pub const FRAME_TIMEOUT_MS: u32 = 30_000
+
+/// How long a closing connection may keep flushing its outbox before the server drops it.
+pub const CLOSING_TIMEOUT_MS: u32 = 10_000
 
 /// A new connection `id` opened at `now_ns`, waiting for `HELLO`.
 pub fn Session.new(id: u64, now_ns: u64) -> Session {
@@ -122,10 +127,17 @@ priv fn reply(mut s: Session, corr: u32, move body: arteria.wire.Body) {
     s.send(arteria.wire.Frame { corr, body })
 }
 
+priv fn mark_closing(mut s: Session, now_ns: u64) {
+    if s.phase != .Closing {
+        s.phase = .Closing
+        s.closing_since_ns = .Some(now_ns)
+    }
+}
+
 /// Sends `ERROR` for `e` and closes after the flush.
-priv fn refuse(mut s: Session, corr: u32, e: arteria.wire.Error) {
+priv fn refuse(mut s: Session, corr: u32, e: arteria.wire.Error, now_ns: u64) {
     reply(mut s, corr, arteria.wire.Body.of_error(e))
-    s.phase = .Closing
+    mark_closing(mut s, now_ns)
 }
 
 /// Unconfirmed messages this connection may have: more on a peer link, which carries the
@@ -139,25 +151,25 @@ priv fn heartbeat_ms(s: Session, cfg: Config) -> u32 {
     if s.peer { cfg.cluster.peer_heartbeat_ms } else { cfg.heartbeat_ms }
 }
 
-priv fn greet(mut s: Session, cfg: Config, corr: u32, move body: arteria.wire.Body) {
+priv fn greet(mut s: Session, cfg: Config, corr: u32, move body: arteria.wire.Body, now_ns: u64) {
     match move body {
         .Hello { version, features, name, token } => {
             if s.busy {
                 reply(mut s, corr, .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" })
-                s.phase = .Closing
+                mark_closing(mut s, now_ns)
                 return
             }
             if version != arteria.wire.VERSION {
-                refuse(mut s, corr, arteria.wire.Error.new(.UnsupportedVersion, "broker speaks version ${arteria.wire.VERSION}"))
+                refuse(mut s, corr, arteria.wire.Error.new(.UnsupportedVersion, "broker speaks version ${arteria.wire.VERSION}"), now_ns)
                 return
             }
             let .Some(index) = cfg.accepts(token) else {
-                refuse(mut s, corr, arteria.wire.Error.new(.Unauthorized, "unknown token"))
+                refuse(mut s, corr, arteria.wire.Error.new(.Unauthorized, "unknown token"), now_ns)
                 return
             }
             let peer = features & arteria.wire.FEATURE_PEER != 0
             if peer && !cfg.tokens[index].peer {
-                refuse(mut s, corr, arteria.wire.Error.new(.Denied, "token ${cfg.tokens[index].name} may not open a peer link"))
+                refuse(mut s, corr, arteria.wire.Error.new(.Denied, "token ${cfg.tokens[index].name} may not open a peer link"), now_ns)
                 return
             }
             s.name = name
@@ -172,12 +184,12 @@ priv fn greet(mut s: Session, cfg: Config, corr: u32, move body: arteria.wire.Bo
                 heartbeat_ms: if peer { cfg.cluster.peer_heartbeat_ms } else { cfg.heartbeat_ms },
             })
         },
-        _ => refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "expected HELLO")),
+        _ => refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "expected HELLO"), now_ns),
     }
 }
 
 /// Answers what the session handles itself; returns the frame when the broker should.
-priv fn answer(mut s: Session, move f: arteria.wire.Frame) -> Option<arteria.wire.Frame> {
+priv fn answer(mut s: Session, move f: arteria.wire.Frame, now_ns: u64) -> Option<arteria.wire.Frame> {
     let corr = f.corr
     match f.body {
         .Ping => {
@@ -187,20 +199,20 @@ priv fn answer(mut s: Session, move f: arteria.wire.Frame) -> Option<arteria.wir
         .Pong => return .None,
         .Close { .. } => {
             reply(mut s, corr, .Close { code: 0, text: "" })
-            s.phase = .Closing
+            mark_closing(mut s, now_ns)
             return .None
         },
         .Hello { .. } => {
-            refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "HELLO after WELCOME"))
+            refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "HELLO after WELCOME"), now_ns)
             return .None
         },
         .Welcome { .. } | .Ok | .Error { .. } | .Confirm(_) | .Deliver(_) | .PeerDeliver { .. } | .PeerBlocked(_) => {
-            refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "frame only the broker sends"))
+            refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "frame only the broker sends"), now_ns)
             return .None
         },
         .PeerSubscribe { .. } | .PeerCredit { .. } | .PeerUnsubscribe(_) => {
             if !s.peer {
-                refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "peer frames need a peer link"))
+                refuse(mut s, corr, arteria.wire.Error.new(.Protocol, "peer frames need a peer link"), now_ns)
                 return .None
             }
         },
@@ -229,7 +241,7 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.
                 break
             },
             .Err(e) => {
-                refuse(mut s, 0, e)
+                refuse(mut s, 0, e, now_ns)
                 break
             },
         }
@@ -240,12 +252,12 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.
             .Ok(f) => {
                 if s.phase == .Greeting {
                     let arteria.wire.Frame { corr, body } = move f
-                    greet(mut s, cfg, corr, move body)
-                } else if answer(mut s, move f) is .Some(req) {
+                    greet(mut s, cfg, corr, move body, now_ns)
+                } else if answer(mut s, move f, now_ns) is .Some(req) {
                     out.push(req)
                 }
             },
-            .Err(e) => refuse(mut s, 0, e),
+            .Err(e) => refuse(mut s, 0, e, now_ns),
         }
         continue
     }
@@ -253,30 +265,42 @@ pub fn Session.receive(mut s: Session, cfg: Config, now_ns: u64) -> Vec<arteria.
     out
 }
 
-/// Applies the timers: closes a connection that never said `HELLO` or stopped answering, and
-/// pings an idle one.
-pub fn Session.tick(mut s: Session, cfg: Config, now_ns: u64) {
+/// Applies the timers: closes a connection that never said `HELLO` or stopped answering,
+/// pings an idle one, and asks the server to drop a `.Closing` connection after
+/// `CLOSING_TIMEOUT_MS`. Returns whether the connection should be closed now.
+pub fn Session.tick(mut s: Session, cfg: Config, now_ns: u64) -> bool {
     match s.phase {
         .Greeting => {
             if now_ns - std.num.min(now_ns, s.opened_ns) >= ms(cfg.hello_timeout_ms) {
-                refuse(mut s, 0, arteria.wire.Error.new(.Unauthorized, "no HELLO in time"))
+                refuse(mut s, 0, arteria.wire.Error.new(.Unauthorized, "no HELLO in time"), now_ns)
             }
+            false
         },
         .Ready => {
             if s.partial_since is .Some(since) && now_ns - std.num.min(now_ns, since) >= ms(FRAME_TIMEOUT_MS) {
-                refuse(mut s, 0, arteria.wire.Error.new(.Protocol, "frame not completed in time"))
-                return
+                refuse(mut s, 0, arteria.wire.Error.new(.Protocol, "frame not completed in time"), now_ns)
+                return false
             }
             let idle = now_ns - std.num.min(now_ns, s.heard_ns)
             let beat = heartbeat_ms(s, cfg)
             if idle >= 3 * ms(beat) {
                 reply(mut s, 0, .Close { code: arteria.wire.Code.Protocol.to_u16(), text: "heartbeat timeout" })
-                s.phase = .Closing
+                mark_closing(mut s, now_ns)
             } else if idle >= ms(beat) && s.pinged_ns == 0 {
                 reply(mut s, 0, .Ping)
                 s.pinged_ns = now_ns
             }
+            false
         },
-        .Closing => {},
+        .Closing => {
+            let since = match s.closing_since_ns {
+                .Some(t) => t,
+                .None => {
+                    s.closing_since_ns = .Some(now_ns)
+                    now_ns
+                },
+            }
+            now_ns - std.num.min(now_ns, since) >= ms(CLOSING_TIMEOUT_MS)
+        },
     }
 }
