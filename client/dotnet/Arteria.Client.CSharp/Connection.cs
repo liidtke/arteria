@@ -1,5 +1,9 @@
 using System.Collections.Concurrent;
+using System.IO;
+using System.Net.Security;
 using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography.X509Certificates;
 using Arteria.Wire;
 
 namespace Arteria;
@@ -11,6 +15,12 @@ public sealed class ConnectionOptions
     public int Port { get; set; } = 5680;
     public string Name { get; set; } = "arteria-client";
     public string Token { get; set; } = "";
+    /// <summary>Connect with TLS 1.3 (the broker's <c>[tls]</c> listener).</summary>
+    public bool Tls { get; set; } = false;
+    /// <summary>PEM trust anchors for verifying the broker certificate; empty uses the OS trust store.</summary>
+    public string CaFile { get; set; } = "";
+    /// <summary>Certificate server name when it differs from <see cref="Host"/>.</summary>
+    public string ServerName { get; set; } = "";
     public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
 
     public static ConnectionOptions Default => new();
@@ -21,6 +31,9 @@ public sealed class ConnectionOptions
         Port = Port,
         Name = Name,
         Token = Token,
+        Tls = Tls,
+        CaFile = CaFile,
+        ServerName = ServerName,
         ConnectTimeout = ConnectTimeout,
     };
 }
@@ -91,7 +104,7 @@ public sealed record Session(uint MaxFrame, uint MaxInflight, TimeSpan Heartbeat
 public sealed class Connection : IAsyncDisposable
 {
     private readonly TcpClient _client;
-    private readonly NetworkStream _stream;
+    private readonly Stream _stream;
     private readonly Session _session;
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<Body>> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
@@ -101,7 +114,7 @@ public sealed class Connection : IAsyncDisposable
     private Action<Delivery> _onDelivery = _ => { };
     private Action<Code, string> _onError = (_, _) => { };
 
-    private Connection(TcpClient client, NetworkStream stream, Session session)
+    private Connection(TcpClient client, Stream stream, Session session)
     {
         _client = client;
         _stream = stream;
@@ -136,6 +149,7 @@ public sealed class Connection : IAsyncDisposable
                 tcs.TrySetException(e);
             }
         }
+        try { _stream.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
     }
 
@@ -182,20 +196,30 @@ public sealed class Connection : IAsyncDisposable
     private async Task ReadLoopAsync()
     {
         var buf = new byte[65536];
+        var start = 0;
         var count = 0;
         var silence = _session.Heartbeat * 3.0;
         try
         {
             while (!_stop.IsCancellationRequested)
             {
-                var n = WireCodec.FrameLen(buf, count, _session.MaxFrame);
+                var n = WireCodec.FrameLenAt(buf, start, count - start, _session.MaxFrame);
                 if (n is not null)
                 {
-                    var frame = WireCodec.DecodeAt(buf, 0, n.Value);
-                    Buffer.BlockCopy(buf, n.Value, buf, 0, count - n.Value);
-                    count -= n.Value;
+                    var frame = WireCodec.DecodeAt(buf, start, n.Value);
+                    start += n.Value;
                     await DispatchAsync(frame).ConfigureAwait(false);
                     continue;
+                }
+                if (start > 0)
+                {
+                    var live = count - start;
+                    if (live > 0)
+                    {
+                        Buffer.BlockCopy(buf, start, buf, 0, live);
+                    }
+                    start = 0;
+                    count = live;
                 }
                 if (count == buf.Length)
                 {
@@ -327,6 +351,45 @@ public sealed class Connection : IAsyncDisposable
 
     public ValueTask DisposeAsync() => new(CloseAsync());
 
+    private static async Task<Stream> OpenTlsStreamAsync(NetworkStream network, ConnectionOptions options, CancellationToken cancel)
+    {
+        var targetHost = string.IsNullOrEmpty(options.ServerName) ? options.Host : options.ServerName;
+        var sslOptions = new SslClientAuthenticationOptions
+        {
+            TargetHost = targetHost,
+            EnabledSslProtocols = SslProtocols.Tls13,
+        };
+        if (!string.IsNullOrEmpty(options.CaFile))
+        {
+            var roots = new X509Certificate2Collection();
+            roots.ImportFromPemFile(options.CaFile);
+            sslOptions.RemoteCertificateValidationCallback = (_, cert, _, errors) =>
+            {
+                if (cert is null || (errors & SslPolicyErrors.RemoteCertificateNameMismatch) != SslPolicyErrors.None)
+                {
+                    return false;
+                }
+                using var chain = new X509Chain();
+                chain.ChainPolicy.TrustMode = X509ChainTrustMode.CustomRootTrust;
+                chain.ChainPolicy.RevocationMode = X509RevocationMode.NoCheck;
+                chain.ChainPolicy.CustomTrustStore.AddRange(roots);
+                using var leaf = new X509Certificate2(cert);
+                return chain.Build(leaf);
+            };
+        }
+        var ssl = new SslStream(network, false);
+        try
+        {
+            await ssl.AuthenticateAsClientAsync(sslOptions, cancel).ConfigureAwait(false);
+            return ssl;
+        }
+        catch
+        {
+            ssl.Dispose();
+            throw new IOException("TLS handshake with the broker failed");
+        }
+    }
+
     public static async Task<Connection> ConnectAsync(ConnectionOptions options, CancellationToken cancel = default)
     {
         var client = new TcpClient { NoDelay = true };
@@ -335,7 +398,9 @@ public sealed class Connection : IAsyncDisposable
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             timeout.CancelAfter(options.ConnectTimeout);
             await client.ConnectAsync(options.Host, options.Port, timeout.Token).ConfigureAwait(false);
-            var stream = client.GetStream();
+            Stream stream = options.Tls
+                ? await OpenTlsStreamAsync(client.GetStream(), options, timeout.Token).ConfigureAwait(false)
+                : client.GetStream();
             var hello = WireCodec.Encode(new Frame(1, new Hello(WireConstants.Version, 0, options.Name, options.Token)));
             await stream.WriteAsync(hello, timeout.Token).ConfigureAwait(false);
 

@@ -3,7 +3,10 @@
 Package {
     name: "arteria.cli"
     version: "0.1.0"
-    deps: []
-    caps: [.Net, .Env, .Stdio]
-    test_caps: [.Net, .Env, .Stdio]
+    deps: [
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] },
+    ]
+    caps: [.Net, .Fs, .Random, .Env, .Stdio]
+    test_caps: [.Net, .Fs, .Random, .Env, .Stdio, .Scheduler]
 }

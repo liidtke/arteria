@@ -15,11 +15,32 @@ priv const FLUSHER: u64 = 9223372036854775806
 /// How long one `wait` may block, so timers run at least this often.
 priv const TICK_NS: u64 = 50_000_000
 
+/// How long a refilling burst window may hold the next group flush.
+priv const FLUSH_LINGER_NS: u64 = 200_000
+
 /// How often the periodic sweeps run, in milliseconds.
 priv const TICK_MS: u64 = 50
 
 /// Bytes read from a socket per readiness event.
 priv const READ_CHUNK: u64 = 262_144
+
+/// TLS state for one accepted or outbound connection, kept beside its descriptor in
+/// `Server.tls_peers` until the socket closes.
+priv enum TlsPeer {
+    Empty
+    Handshake { hs: tls.io.Handshake }
+    Stream { stream: tls.io.Stream }
+    /// The TLS layer already closed the descriptor on a handshake failure.
+    Closed
+}
+
+/// Result of one transport write/flush turn.
+@derive(Copy)
+priv struct WriteState {
+    ok: bool,
+    wants_write: bool,
+    tls_active: bool,
+}
 
 /// The socket loop: sessions, admin connections, peer links and the broker they feed.
 pub struct Server {
@@ -37,8 +58,17 @@ pub struct Server {
     priv next_id: u64,
     /// Whether some session has whole frames left in its inbox.
     priv backlog: bool,
+    /// Client connections that received raw `PEER_DELIVER` bytes this turn and need a flush.
+    priv raw_conns: Vec<u64>,
     /// Admin HTTP connections: request bytes in, response bytes out.
     priv admin: Map<i32, AdminConn>,
+    /// TLS configuration for accepted connections, when `[tls]` and/or `[admin_tls]` are set.
+    priv tls_server: Option<tls.Server>,
+    priv admin_tls_server: Option<tls.Server>,
+    /// TLS state by socket descriptor for client, peer and admin connections.
+    priv tls_peers: Vec<TlsPeer>,
+    priv tls_slots: Map<i32, u64>,
+    priv tls_free: Vec<u64>,
     /// In a cluster (`docs/cluster.md`): client requests go through the router, which reaches
     /// this node's broker as `SELF_CONN` and the others over `links`, one per node.
     priv clustered: bool,
@@ -156,6 +186,342 @@ priv fn close_fd(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
+priv fn new_tls_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { return .None }
+    let seed: [u8; 32] = [0; 32]
+    std.slice.copy_bytes(mut seed, raw.view_of())
+    .Some(seed)
+}
+
+priv fn cert_dns_names(chain_pem: [u8]) -> Vec<str> {
+    let chain: Vec<Vec<u8>> = match (try { tls.cfg_chain_pem(chain_pem)? }) {
+        .Ok(c) => c,
+        .Err(_) => return [],
+    }
+    if chain.is_empty() { return [] }
+    let cert: tls.Cert = match (try { tls.Cert.parse(chain[0].view_of())? }) {
+        .Ok(c) => c,
+        .Err(_) => return [],
+    }
+    let sans: Vec<tls.Cert.San> = match (try { cert.sans(chain[0].view_of())? }) {
+        .Ok(s) => s,
+        .Err(_) => return [],
+    }
+    let names: Vec<str> = []
+    for s in sans {
+        if s is .Dns(name) { names.push(name.clone()) }
+    }
+    names
+}
+
+priv fn tls_load_server(cert_path: str, key_path: str) -> tls.Server needs { std.sys.Fs, tls.Tls } fails { ServeError } {
+    let chain: Vec<u8> = try { std.sys.Fs.read(cert_path)? } catch {
+        e => fail serve_err("cannot read TLS certificate $cert_path: ${std.text.show(e)}"),
+    }
+    let key: Vec<u8> = try { std.sys.Fs.read(key_path)? } catch {
+        e => fail serve_err("cannot read TLS private key $key_path: ${std.text.show(e)}"),
+    }
+    defer std.crypto.Wipe.wipe_in_place(mut key)
+    let names = cert_dns_names(chain.view_of())
+    let identity: tls.ServerIdentity = try {
+        tls.ServerIdentity.from_pem(chain.view_of(), key.view_of(), names)?
+    } catch {
+        e => fail serve_err("invalid TLS key pair ($cert_path, $key_path): ${std.text.show(e)}"),
+    }
+    let server: tls.Server = try {
+        tls.Tls.open_server(tls.ServerConfig {
+            identities: [identity],
+            fallback: .Some(0),
+        })?
+    } catch {
+        _ => fail serve_err("cannot initialize TLS server"),
+    }
+    server
+}
+
+priv fn tls_load_trust(ca_path: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { ServeError } {
+    if ca_path.is_empty() {
+        let roots: tls.TrustStore = try { tls.TrustStore.system()? } catch {
+            err => fail serve_err("cannot load system TLS trust store: ${std.text.show(err)}"),
+        }
+        return roots
+    }
+    let pem: Vec<u8> = try { std.sys.Fs.read(ca_path)? } catch {
+        e => fail serve_err("cannot read TLS CA $ca_path: ${std.text.show(e)}"),
+    }
+    let roots: tls.TrustStore = try { tls.TrustStore.from_pem(pem.view_of())? } catch {
+        e => fail serve_err("invalid TLS CA $ca_path: ${std.text.show(e)}"),
+    }
+    roots
+}
+
+priv fn tls_swap_peer(mut slot: TlsPeer, move next: TlsPeer) -> TlsPeer {
+    std.mem.replace<TlsPeer>(mut slot, move next)
+}
+
+priv fn tls_peer_close(move peer: TlsPeer) needs { std.sys.Net, tls.Tls } {
+    match move peer {
+        .Empty => (),
+        .Handshake { hs } => hs.close(),
+        .Stream { stream } => {
+            let _ = stream.shutdown_write().close()
+        },
+        .Closed => (),
+    }
+}
+
+priv fn tls_peer_take(mut srv: Server, fd: i32) -> Option<TlsPeer> {
+    let .Some(slot) = srv.tls_slots.get_cloned(fd) else { return .None }
+    let peer = tls_swap_peer(mut srv.tls_peers[slot], TlsPeer.Empty)
+    .Some(move peer)
+}
+
+priv fn tls_peer_put(mut srv: Server, fd: i32, move peer: TlsPeer) needs { std.sys.Net, tls.Tls } {
+    if srv.tls_slots.get_cloned(fd) is .Some(slot) {
+        let old = tls_swap_peer(mut srv.tls_peers[slot], move peer)
+        tls_peer_close(move old)
+        return
+    }
+    if (try srv.tls_free.pop()).ok() is .Some(slot) {
+        let old = tls_swap_peer(mut srv.tls_peers[slot], move peer)
+        tls_peer_close(move old)
+        let _ = srv.tls_slots.put(fd, slot)
+        return
+    }
+    let slot = srv.tls_peers.len_linear()
+    srv.tls_peers.push(move peer)
+    let _ = srv.tls_slots.put(fd, slot)
+}
+
+priv fn tls_peer_remove(mut srv: Server, fd: i32) -> Option<TlsPeer> {
+    let .Some(slot) = srv.tls_slots.get_cloned(fd) else { return .None }
+    let _ = srv.tls_slots.remove(fd)
+    srv.tls_free.push(slot)
+    let peer = tls_swap_peer(mut srv.tls_peers[slot], TlsPeer.Empty)
+    .Some(move peer)
+}
+
+priv fn transport_close(mut srv: Server, fd: i32) needs { std.sys.Net, tls.Tls } {
+    match tls_peer_remove(mut srv, fd) {
+        .Some(peer) => tls_peer_close(move peer),
+        .None => close_fd(fd),
+    }
+}
+
+priv fn tls_is_stream(mut srv: Server, fd: i32) -> bool {
+    let .Some(slot) = srv.tls_slots.get_cloned(fd) else { return false }
+    match srv.tls_peers[slot] {
+        .Stream { .. } => true,
+        _ => false,
+    }
+}
+
+priv fn tls_has_peer(mut srv: Server, fd: i32) -> bool {
+    srv.tls_slots.contains(fd)
+}
+
+priv fn tls_start_server(mut srv: Server, fd: i32, admin: bool) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let seed = match new_tls_seed() {
+        .Some(s) => s,
+        .None => {
+            close_fd(fd)
+            return false
+        },
+    }
+    let now_ms = srv.clock.now_ms()
+    let timeout = srv.cfg.hello_timeout_ms.to_u64()
+    let owned = std.os.from_raw(fd)
+    let created: Result<tls.io.Handshake, tls.Error> = try {
+        if admin {
+            let .Some(server) = srv.admin_tls_server else {
+                std.sys.Net.close_quiet(move owned)
+                return false
+            }
+            .Ok(tls.io.Handshake.server(server, move owned, seed, now_ms, timeout)?)
+        } else {
+            let .Some(server) = srv.tls_server else {
+                std.sys.Net.close_quiet(move owned)
+                return false
+            }
+            .Ok(tls.io.Handshake.server(server, move owned, seed, now_ms, timeout)?)
+        }
+    } catch {
+        err => .Err(err),
+    }
+    match move created {
+        .Ok(hs) => {
+            tls_peer_put(mut srv, fd, .Handshake { hs })
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn tls_start_client(mut srv: Server, fd: i32, host: str) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+    let seed = match new_tls_seed() {
+        .Some(s) => s,
+        .None => {
+            close_fd(fd)
+            return false
+        },
+    }
+    let server_name: tls.ServerName = match (try { tls.ServerName.parse(host)? }) {
+        .Ok(n) => n,
+        .Err(_) => {
+            close_fd(fd)
+            return false
+        },
+    }
+    let roots: tls.TrustStore = match (try { tls_load_trust(srv.cfg.tls.ca)? }) {
+        .Ok(r) => r,
+        .Err(_) => {
+            close_fd(fd)
+            return false
+        },
+    }
+    let owned = std.os.from_raw(fd)
+    let cfg = tls.ClientConfig { server_name, roots, alpn: [], sig_schemes: [], groups: [] }
+    let created: Result<tls.io.Handshake, tls.Error> = try {
+        .Ok(tls.io.Handshake.client_manual(move cfg, move owned, seed, std.sys.Clock.wall())?)
+    } catch {
+        err => .Err(err),
+    }
+    match move created {
+        .Ok(hs) => {
+            tls_peer_put(mut srv, fd, .Handshake { hs })
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+priv fn tls_read_into(mut srv: Server, fd: i32, mut inbox: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net, tls.Tls } {
+    let total: u64 = 0
+    loop {
+        let held = tls_peer_take(mut srv, fd)
+        match move held {
+            .None => return .Failed,
+            .Some(.Empty) => return .Failed,
+            .Some(.Closed) => {
+                tls_peer_put(mut srv, fd, .Closed)
+                return .Failed
+            },
+            .Some(.Handshake { hs }) => {
+                let stepped: Result<tls.io.Drive, tls.Error> = try {
+                    .Ok(hs.advance()?)
+                } catch {
+                    err => .Err(err),
+                }
+                match move stepped {
+                    .Err(_) => {
+                        tls_peer_put(mut srv, fd, .Closed)
+                        return .Failed
+                    },
+                    .Ok(.Waiting { hs: next }) => {
+                        tls_peer_put(mut srv, fd, .Handshake { hs: next })
+                        return .Blocked
+                    },
+                    .Ok(.Open { stream }) => {
+                        tls_peer_put(mut srv, fd, .Stream { stream })
+                    },
+                }
+            },
+            .Some(.Stream { stream }) => {
+                let (next, flow) = stream.read(mut inbox)
+                tls_peer_put(mut srv, fd, .Stream { stream: next })
+                match move flow {
+                    .Moved { n } => {
+                        total += n
+                        if total >= max_bytes { return .Moved(total) }
+                        continue
+                    },
+                    .Blocked => return if total > 0 { .Moved(total) } else { .Blocked },
+                    .Ended => return if total > 0 { .Moved(total) } else { .Ended },
+                    .Failed { .. } => return .Failed,
+                }
+            },
+        }
+    }
+}
+
+priv fn transport_read(mut srv: Server, fd: i32, mut inbox: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net, tls.Tls } {
+    if tls_has_peer(mut srv, fd) {
+        return tls_read_into(mut srv, fd, mut inbox, max_bytes)
+    }
+    read_some_upto(fd, mut inbox, max_bytes)
+}
+
+priv fn tls_stream_write_flush(mut srv: Server, fd: i32, mut outbox: std.bytes.Bytes) -> WriteState needs { std.sys.Net, tls.Tls } {
+    loop {
+        let held = tls_peer_take(mut srv, fd)
+        match move held {
+            .Some(.Empty) => return WriteState { ok: false, wants_write: false, tls_active: false },
+            .Some(.Stream { stream }) => {
+                if !outbox.is_empty() {
+                    let take = std.num.min(16_384, outbox.len())
+                    let (next, flow) = stream.write(outbox.view_range(0, take))
+                    let wants = next.wants_write()
+                    tls_peer_put(mut srv, fd, .Stream { stream: next })
+                    match move flow {
+                        .Moved { n } => {
+                            outbox.consume(n)
+                            continue
+                        },
+                        .Blocked => return WriteState { ok: true, wants_write: wants, tls_active: true },
+                        .Ended | .Failed { .. } => return WriteState { ok: false, wants_write: false, tls_active: true },
+                    }
+                }
+                let flushed = stream.flush()
+                let wants = stream.wants_write()
+                tls_peer_put(mut srv, fd, .Stream { stream })
+                match move flushed {
+                    .Done => return WriteState { ok: true, wants_write: wants, tls_active: true },
+                    .Pending => return WriteState { ok: true, wants_write: wants, tls_active: true },
+                    .Failed { .. } => return WriteState { ok: false, wants_write: false, tls_active: true },
+                }
+            },
+            .Some(.Handshake { hs }) => {
+                let stepped: Result<tls.io.Drive, tls.Error> = try {
+                    .Ok(hs.advance()?)
+                } catch {
+                    err => .Err(err),
+                }
+                match move stepped {
+                    .Err(_) => {
+                        tls_peer_put(mut srv, fd, .Closed)
+                        return WriteState { ok: false, wants_write: false, tls_active: true }
+                    },
+                    .Ok(.Waiting { hs: next }) => {
+                        let wants = next.wants_write()
+                        tls_peer_put(mut srv, fd, .Handshake { hs: next })
+                        return WriteState { ok: true, wants_write: wants, tls_active: true }
+                    },
+                    .Ok(.Open { stream }) => {
+                        tls_peer_put(mut srv, fd, .Stream { stream })
+                        continue
+                    },
+                }
+            },
+            .Some(.Closed) => {
+                tls_peer_put(mut srv, fd, .Closed)
+                return WriteState { ok: false, wants_write: false, tls_active: true }
+            },
+            .None => return WriteState { ok: false, wants_write: false, tls_active: false },
+        }
+    }
+    WriteState { ok: false, wants_write: false, tls_active: true }
+}
+
+priv fn transport_write_flush(mut srv: Server, fd: i32, mut outbox: std.bytes.Bytes) -> WriteState needs { std.sys.Net, tls.Tls } {
+    if tls_has_peer(mut srv, fd) {
+        return tls_stream_write_flush(mut srv, fd, mut outbox)
+    }
+    let ok = write_out(fd, mut outbox)
+    WriteState { ok, wants_write: false, tls_active: false }
+}
+
 priv fn read_some_upto(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> Step needs { std.sys.Net } {
     let f = std.os.from_raw(fd)
     let got: Step = try {
@@ -164,10 +530,6 @@ priv fn read_some_upto(fd: i32, mut into: std.bytes.Bytes, max_bytes: u64) -> St
     } catch { err => step_of(err) }
     let _ = std.os.into_raw(move f)
     got
-}
-
-priv fn read_some(fd: i32, mut into: std.bytes.Bytes) -> Step needs { std.sys.Net } {
-    read_some_upto(fd, mut into, READ_CHUNK)
 }
 
 priv fn write_some(fd: i32, tx: std.bytes.Bytes, from: u64) -> Step needs { std.sys.Net } {
@@ -198,12 +560,13 @@ priv fn write_out(fd: i32, mut outbox: std.bytes.Bytes) -> bool needs { std.sys.
 /// Writes the outbox until it is empty or the socket is full, then watches the socket:
 /// writable while bytes remain (reads pause, which pushes back on the client), readable
 /// otherwise. Returns whether the connection stays open.
-priv fn flush(mut poll: std.sys.Poller, fd: i32, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net } {
-    if !write_out(fd, mut s.outbox) { return false }
-    if s.outbox.is_empty() && s.phase == .Closing { return false }
+priv fn flush(mut srv: Server, mut poll: std.sys.Poller, fd: i32, mut s: Session) -> bool needs { std.sys.Poll, std.sys.Net, tls.Tls } {
+    let ws = transport_write_flush(mut srv, fd, mut s.outbox)
+    if !ws.ok { return false }
+    if s.outbox.is_empty() && !ws.wants_write && s.phase == .Closing { return false }
     // Keep reading while writing (so ACKs and other requests still flow), unless the outbox
     // pause asks for backpressure; a change of interest is the only thing that costs a poll call.
-    let mode: u8 = if s.outbox.is_empty() { 0 } else if s.outbox_paused() { 2 } else { 1 }
+    let mode: u8 = if s.outbox.is_empty() && !ws.wants_write { 0 } else if s.outbox_paused() { 2 } else { 1 }
     if mode == s.interest { return true }
     s.interest = mode
     let interest = if mode == 0 {
@@ -216,16 +579,16 @@ priv fn flush(mut poll: std.sys.Poller, fd: i32, mut s: Session) -> bool needs {
     watch(mut poll, fd, interest)
 }
 
-priv fn hang_up(mut srv: Server, mut poll: std.sys.Poller, fd: i32, id: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn hang_up(mut srv: Server, mut poll: std.sys.Poller, fd: i32, id: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
     srv.broker.disconnect(id, srv.clock.now_ms())
     if srv.clustered { srv.router.disconnect(mut srv.broker, id) }
     srv.broker.record(LogEvent.info(EVENT_CLIENT_CLOSED, "connection closed", [("arteria.conn.id", "$id")]))
     let _ = srv.fds.remove(id)
     std.sys.Poll.deregister(mut poll, fd) ?? ()
-    close_fd(fd)
+    transport_close(mut srv, fd)
 }
 
-priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
     loop {
         let l = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try {
@@ -240,6 +603,10 @@ priv fn accept_all(mut srv: Server, mut poll: std.sys.Poller, listener: i32) nee
         if busy && srv.conn_count >= srv.cfg.max_connections + MAX_BUSY_GREETINGS {
             close_fd(fd)
         } else if watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
+            if !srv.cfg.tls.cert.is_empty() && !tls_start_server(mut srv, fd, false) {
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                continue
+            }
             let id = srv.next_id
             srv.next_id += 1
             srv.fds.insert(id, fd)
@@ -292,7 +659,7 @@ priv fn take_requests(mut srv: Server, mut s: Session) needs { std.sys.Fs, std.s
     if s.phase == .Ready && s.unconfirmed >= s.max_inflight(srv.cfg).to_u64() && !s.inbox.is_empty() { srv.backlog = true }
 }
 
-priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
     let .Some(slot) = session_slot(srv, fd) else { return }
     let .Some(s) = session_take(mut srv, slot) else { return }
     if ev.error {
@@ -303,7 +670,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
     // A session waiting for confirms, or with a full outbox or a full peer link, reads nothing
     // more until the backlog drains (TCP then pushes back on the client).
     if ev.readable && s.phase != .Closing && !s.outbox_paused() && !links_paused(srv) && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
-        match read_some(fd, mut s.inbox) {
+        match transport_read(mut srv, fd, mut s.inbox, READ_CHUNK) {
             .Moved(_) => take_requests(mut srv, mut s),
             .Blocked => {},
             _ => {
@@ -313,7 +680,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
             },
         }
     }
-    if flush(mut poll, fd, mut s) {
+    if flush(mut srv, mut poll, fd, mut s) {
         note_outbox(mut srv, mut s)
         session_put(mut srv, slot, move s)
     } else {
@@ -322,7 +689,7 @@ priv fn on_client(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sy
     }
 }
 
-priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock } {
+priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Random, tls.Tls } {
     loop {
         let l = std.os.from_raw(listener)
         let next: Option<std.os.Fd> = try {
@@ -336,31 +703,35 @@ priv fn accept_admin(mut srv: Server, mut poll: std.sys.Poller, listener: i32) n
         if srv.admin.len() >= MAX_ADMIN_CONNS || !watch(mut poll, fd, std.sys.Interest.of(.Readable)) {
             close_fd(fd)
         } else {
+            if !srv.cfg.admin_tls.cert.is_empty() && !tls_start_server(mut srv, fd, true) {
+                std.sys.Poll.deregister(mut poll, fd) ?? ()
+                continue
+            }
             srv.admin.insert(fd, AdminConn { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), answered: false, opened_ns: std.sys.Clock.now() })
         }
         continue
     }
 }
 
-priv fn close_admin(mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net } {
+priv fn close_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32) needs { std.sys.Poll, std.sys.Net, tls.Tls } {
     std.sys.Poll.deregister(mut poll, fd) ?? ()
-    close_fd(fd)
+    transport_close(mut srv, fd)
 }
 
 /// Reads an admin request, answers it once it is whole, and closes after the answer is out.
-priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
     let .Some(c) = srv.admin.remove(fd) else { return }
     if ev.error {
-        close_admin(mut poll, fd)
+        close_admin(mut srv, mut poll, fd)
         return
     }
-    if !c.answered && ev.readable {
+        if !c.answered && ev.readable {
         let room = std.num.max(1, MAX_ADMIN_REQUEST + 1 - c.inbox.len())
-        match read_some_upto(fd, mut c.inbox, room) {
+        match transport_read(mut srv, fd, mut c.inbox, room) {
             .Moved(_) => {},
             .Blocked => {},
             _ => {
-                close_admin(mut poll, fd)
+                close_admin(mut srv, mut poll, fd)
                 return
             },
         }
@@ -378,26 +749,44 @@ priv fn on_admin(mut srv: Server, mut poll: std.sys.Poller, fd: i32, ev: std.sys
             },
         }
     }
+    let ws = transport_write_flush(mut srv, fd, mut c.outbox)
+    if !ws.ok {
+        close_admin(mut srv, mut poll, fd)
+        return
+    }
     if c.answered {
-        if !write_out(fd, mut c.outbox) {
-            close_admin(mut poll, fd)
+        if c.outbox.is_empty() && !ws.wants_write {
+            close_admin(mut srv, mut poll, fd)
             return
         }
-        if c.outbox.is_empty() {
-            close_admin(mut poll, fd)
+        let interest = if ws.wants_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Writable)
+        }
+        if !watch(mut poll, fd, interest) {
+            close_admin(mut srv, mut poll, fd)
             return
         }
-        if !watch(mut poll, fd, std.sys.Interest.of(.Writable)) {
-            close_admin(mut poll, fd)
+    } else if ws.tls_active {
+        let interest = if ws.wants_write {
+            std.sys.Interest.of(.Readable).with(.Writable)
+        } else {
+            std.sys.Interest.of(.Readable)
+        }
+        if !watch(mut poll, fd, interest) {
+            close_admin(mut srv, mut poll, fd)
             return
         }
     }
     srv.admin.insert(fd, move c)
 }
 
-/// Queues frames for their sessions; in a cluster, the local broker's frames for `SELF_CONN`
-/// go to the router.
-priv fn to_sessions(mut srv: Server, mut poll: std.sys.Poller, move outs: Vec<Out>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+/// Queues frames for their sessions, coalescing all frames of one turn into one outbox flush per
+/// session; in a cluster, the local broker's frames for `SELF_CONN` go to the router.
+priv fn to_sessions(mut srv: Server, mut poll: std.sys.Poller, move outs: Vec<Out>) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
+    let touched: Vec<(u64, i32)> = []
+    let seen: Set<u64> = []
     for o in move outs {
         if srv.clustered && o.conn == arteria.cluster.SELF_CONN {
             if move o.frame is .Some(f) { srv.router.on_link(mut srv.broker, srv.router.me, move f, srv.clock.now_ms()) }
@@ -411,9 +800,15 @@ priv fn to_sessions(mut srv: Server, mut poll: std.sys.Poller, move outs: Vec<Ou
         // `max_inflight` go on with the frames still in its inbox.
         if o.released > 0 && !s.inbox.is_empty() && s.phase == .Ready && !s.outbox_paused() && !links_paused(srv) && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() { srv.backlog = true }
         if o.frame is .Some(f) { s.send(f) }
+        session_put(mut srv, slot, move s)
+        if (seen.insert(slot)) { touched.push((slot, fd)) }
+    }
+    for t in touched {
+        let (slot, fd) = t
+        let .Some(s) = session_take(mut srv, slot) else { continue }
         note_outbox(mut srv, mut s)
         srv.broker.client_status(s.id, s.phase, s.unconfirmed)
-        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
+        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut srv, mut poll, fd, mut s) } else { true }
         if open {
             note_outbox(mut srv, mut s)
             session_put(mut srv, slot, move s)
@@ -437,11 +832,19 @@ priv fn log_events(mut srv: Server, move events: Vec<LogEvent>) needs { std.sys.
 
 /// Hands the router's frames on: this node's to the broker, the others' to their links.
 /// Returns whether the broker got any, so the batch settles again.
-priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
+    srv.router.flush_acks(mut srv.broker, srv.clock.now_ms())
     let local = srv.router.take_local()
-    for lo in srv.router.take_links() {
-        if lo.node < srv.links.len() && srv.links[lo.node].phase == .Up {
-            srv.links[lo.node].send(lo.frame)
+    for lo in move srv.router.take_links() {
+        let node = lo.node
+        if node < srv.links.len() && srv.links[node].phase == .Up {
+            match move lo.raw {
+                .Some(raw) => srv.links[node].send_raw(move raw),
+                .None => match lo.frame {
+                    .Some(f) => srv.links[node].send(f),
+                    .None => {},
+                },
+            }
         }
     }
     for node in srv.router.take_closes() {
@@ -457,7 +860,7 @@ priv fn route_links(mut srv: Server, mut poll: std.sys.Poller) -> bool needs { s
 
 /// Settles the batch and writes every reply, delivery and timer frame. In a cluster the router
 /// runs too, and the batch settles again while the router has frames for this node's broker.
-priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
+priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys, tls.Tls } {
     let at = srv.clock.now_ms()
     let periodic = srv.last_tick_ms == std.u64.MAX || at - std.num.min(at, srv.last_tick_ms) >= TICK_MS
     if srv.cfg.disk_free_limit > 0 && (srv.last_disk_check_ms == 0 || at - std.num.min(at, srv.last_disk_check_ms) >= 1000) {
@@ -465,7 +868,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
         if probe_disk_free(srv.cfg.data_dir) is .Some(free) { srv.broker.set_disk_free(free) }
     }
     if srv.clustered {
-        tick_links(mut srv, mut poll)
+        if periodic || links_need_tick(srv) { tick_links(mut srv, mut poll) }
         if periodic { srv.router.tick(mut srv.broker, srv.clock.now_ms()) }
         let _ = route_links(mut srv, mut poll)
     }
@@ -485,6 +888,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
         log_events(mut srv, routed)
         if !more { break }
     }
+    if !srv.raw_conns.is_empty() { flush_raw_conns(mut srv, mut poll) }
     if periodic {
         srv.last_tick_ms = at
         let now = std.sys.Clock.now()
@@ -494,7 +898,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
             let .Some(s) = session_take(mut srv, slot) else { continue }
             s.tick(srv.cfg, now)
             srv.broker.client_status(s.id, s.phase, s.unconfirmed)
-            let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
+            let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut srv, mut poll, fd, mut s) } else { true }
             if open {
                 note_outbox(mut srv, mut s)
                 session_put(mut srv, slot, move s)
@@ -508,7 +912,7 @@ priv fn settle(mut srv: Server, mut poll: std.sys.Poller, flusher: Flusher) need
                 let late = if srv.admin.get_view(fd) is .Some(c) { now - std.num.min(now, c.opened_ns) >= ADMIN_TIMEOUT_NS } else { false }
                 if late {
                     let _ = srv.admin.remove(fd)
-                    close_admin(mut poll, fd)
+                    close_admin(mut srv, mut poll, fd)
                 }
             }
         }
@@ -545,15 +949,22 @@ priv fn take_flushes(mut srv: Server, flusher: Flusher) needs { std.sys.Fs } {
 // ---- peer links ----
 
 /// Writes a link's outbox until it is empty or the socket is full. Returns whether it stays open.
-priv fn flush_link(mut srv: Server, mut poll: std.sys.Poller, node: u64) -> bool needs { std.sys.Poll, std.sys.Net } {
+priv fn flush_link(mut srv: Server, mut poll: std.sys.Poller, node: u64) -> bool needs { std.sys.Poll, std.sys.Net, tls.Tls } {
     let fd = srv.links[node].fd
     if fd < 0 { return true }
-    if !write_out(fd, mut srv.links[node].outbox) { return false }
+    let link = std.mem.replace(mut srv.links[node], arteria.cluster.Link.placeholder(node))
+    let ws = transport_write_flush(mut srv, fd, mut link.outbox)
+    let _ = std.mem.replace(mut srv.links[node], move link)
+    if !ws.ok { return false }
     let was = srv.links[node].outbox_paused()
     srv.links[node].check_outbox(srv.cfg)
     if was && !srv.links[node].outbox_paused() { srv.backlog = true }
-    let mode: u8 = if srv.links[node].outbox.is_empty() {
-        if srv.links[node].phase == .Connecting { 2 } else { 0 }
+    let connecting_tcp = srv.links[node].phase == .Connecting && !ws.tls_active
+    let has_data = !srv.links[node].outbox.is_empty() || ws.wants_write
+    let mode: u8 = if connecting_tcp {
+        2
+    } else if !has_data {
+        0
     } else if srv.links[node].outbox_paused() {
         2
     } else {
@@ -572,14 +983,14 @@ priv fn flush_link(mut srv: Server, mut poll: std.sys.Poller, node: u64) -> bool
 }
 
 /// Closes the link to `node`: the router routes around it and the link retries after its backoff.
-priv fn close_link(mut srv: Server, mut poll: std.sys.Poller, node: u64, why: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn close_link(mut srv: Server, mut poll: std.sys.Poller, node: u64, why: str) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
     if node >= srv.links.len() { return }
     let fd = srv.links[node].fd
     let was = srv.links[node].phase
     if fd >= 0 {
         let _ = srv.link_fds.remove(fd)
         std.sys.Poll.deregister(mut poll, fd) ?? ()
-        close_fd(fd)
+        transport_close(mut srv, fd)
     }
     srv.links[node].reset(std.sys.Clock.now())
     if was == .Up {
@@ -588,9 +999,18 @@ priv fn close_link(mut srv: Server, mut poll: std.sys.Poller, node: u64, why: st
     srv.router.link_down(mut srv.broker, node, srv.clock.now_ms())
 }
 
+/// Whether any other node's link is not up, so `tick_links` must run before the next periodic
+/// tick (connecting links, or a down link waiting to retry).
+priv fn links_need_tick(srv: Server) -> bool {
+    for n in 0..srv.links.len() {
+        if n != srv.router.me && srv.links[n].phase != .Up { return true }
+    }
+    false
+}
+
 /// Starts a connection to every node whose link is down and due for another attempt, and runs
 /// the links' timers.
-priv fn tick_links(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn tick_links(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let now = std.sys.Clock.now()
     let beat = srv.cfg.cluster.peer_heartbeat_ms.to_u64()
     let timeout = srv.cfg.cluster.forward_timeout_ms.to_u64()
@@ -612,37 +1032,104 @@ priv fn tick_links(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Po
                 },
             }
             srv.link_fds.insert(fd, n)
-            srv.links[n].opened(fd, connected, srv.cfg.cluster.node, srv.cfg.cluster.secret, now)
+            if !srv.cfg.tls.cert.is_empty() {
+                srv.links[n].opened(fd, false, srv.cfg.cluster.node, srv.cfg.cluster.secret, now)
+                if connected && !tls_start_client(mut srv, fd, node.addr) {
+                    close_link(mut srv, mut poll, n, "TLS handshake failed")
+                    continue
+                }
+            } else {
+                srv.links[n].opened(fd, connected, srv.cfg.cluster.node, srv.cfg.cluster.secret, now)
+            }
             if !flush_link(mut srv, mut poll, n) { close_link(mut srv, mut poll, n, "connect failed") }
             continue
         }
         if srv.links[n].tick(beat, timeout, now) is .Some(why) {
             close_link(mut srv, mut poll, n, why)
-        } else if !srv.links[n].outbox.is_empty() && !flush_link(mut srv, mut poll, n) {
+        } else if (!srv.links[n].outbox.is_empty() || (srv.links[n].fd >= 0 && tls_has_peer(mut srv, srv.links[n].fd))) && !flush_link(mut srv, mut poll, n) {
             close_link(mut srv, mut poll, n, "write failed")
         }
     }
 }
 
+/// Writes a raw `PEER_DELIVER` frame into the target client's outbox as a `DELIVER`
+/// frame, rewriting only the header and copying the payload from byte 21 on.
+priv fn raw_peer_deliver(mut srv: Server, node: u64, raw: [u8], consumer: u32, remote_tag: u64, now_ms: u64) {
+    let .Some((conn, tag)) = srv.router.on_peer_deliver_raw(node, consumer, remote_tag, now_ms) else { return }
+    let .Some(fd) = srv.fds.lookup(conn) else { return }
+    let .Some(slot) = session_slot(srv, fd) else { return }
+    let .Some(s) = session_take(mut srv, slot) else { return }
+    s.push_peer_deliver_raw(tag, raw)
+    session_put(mut srv, slot, move s)
+    if !srv.raw_conns.contains(conn) { srv.raw_conns.push(conn) }
+}
+
+/// Flushes client sessions that received raw peer deliveries during the last turn.
+priv fn flush_raw_conns(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
+    let conns = std.mem.take(mut srv.raw_conns)
+    for conn in move conns {
+        let .Some(fd) = srv.fds.lookup(conn) else { continue }
+        let .Some(slot) = session_slot(srv, fd) else { continue }
+        let .Some(s) = session_take(mut srv, slot) else { continue }
+        if !s.outbox.is_empty() || s.phase == .Closing {
+            note_outbox(mut srv, mut s)
+            let open = flush(mut srv, mut poll, fd, mut s)
+            if open {
+                note_outbox(mut srv, mut s)
+                session_put(mut srv, slot, move s)
+            } else {
+                session_release(mut srv, fd, slot)
+                hang_up(mut srv, mut poll, fd, s.id)
+            }
+        } else {
+            session_put(mut srv, slot, move s)
+        }
+    }
+}
+
 /// Readiness on the link to `node`: finishes a connect, reads frames for the router, writes.
-priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: std.sys.PollEvent) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let fd = srv.links[node].fd
     if ev.error {
         return close_link(mut srv, mut poll, node, "socket error")
     }
+    let tls_on = !srv.cfg.tls.cert.is_empty()
     if srv.links[node].phase == .Connecting {
-        if !ev.writable { return }
-        let f = std.os.from_raw(fd)
-        let done: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(f)
-        let _ = std.os.into_raw(move f)
-        if done.is_err() { return close_link(mut srv, mut poll, node, "connect failed") }
-        srv.links[node].connected(srv.cfg.cluster.node, srv.cfg.cluster.secret)
+        if tls_on {
+            if !tls_has_peer(mut srv, fd) {
+                if !ev.writable { return }
+                let f = std.os.from_raw(fd)
+                let done: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(f)
+                let _ = std.os.into_raw(move f)
+                if done.is_err() { return close_link(mut srv, mut poll, node, "connect failed") }
+                let host = srv.cfg.cluster.nodes[node].addr.clone()
+                if !tls_start_client(mut srv, fd, host) {
+                    return close_link(mut srv, mut poll, node, "TLS handshake failed")
+                }
+            }
+        } else {
+            if !ev.writable { return }
+            let f = std.os.from_raw(fd)
+            let done: Result<(), std.sys.IoError> = try std.sys.Net.connect_finish(f)
+            let _ = std.os.into_raw(move f)
+            if done.is_err() { return close_link(mut srv, mut poll, node, "connect failed") }
+            srv.links[node].connected(srv.cfg.cluster.node, srv.cfg.cluster.secret)
+        }
     }
     if ev.readable && !srv.links[node].outbox_paused() {
-        match read_some(fd, mut srv.links[node].inbox) {
+        let link_io = std.mem.replace(mut srv.links[node], arteria.cluster.Link.placeholder(node))
+        let read_step = transport_read(mut srv, fd, mut link_io.inbox, READ_CHUNK)
+        let _ = std.mem.replace(mut srv.links[node], move link_io)
+        match read_step {
             .Moved(_) => {
-                let input = srv.links[node].receive(srv.cfg.max_frame, std.sys.Clock.now())
+                let max_frame = srv.cfg.max_frame
+                let now_ns = std.sys.Clock.now()
                 let at = srv.clock.now_ms()
+                let link = std.mem.replace(mut srv.links[node], arteria.cluster.Link.placeholder(node))
+                let input = link.receive_fast(max_frame, now_ns, { raw, consumer, remote_tag =>
+                    raw_peer_deliver(mut srv, node, raw, consumer, remote_tag, at)
+                })
+                let _ = std.mem.replace(mut srv.links[node], move link)
                 let arteria.cluster.LinkInput { opened, frames, failure } = move input
                 if opened {
                     let declares = srv.broker.declares()
@@ -657,11 +1144,15 @@ priv fn on_link_event(mut srv: Server, mut poll: std.sys.Poller, node: u64, ev: 
             _ => return close_link(mut srv, mut poll, node, "closed by the node"),
         }
     }
-    if !flush_link(mut srv, mut poll, node) { close_link(mut srv, mut poll, node, "write failed") }
+    if !flush_link(mut srv, mut poll, node) { return close_link(mut srv, mut poll, node, "write failed") }
+    if tls_on && srv.links[node].phase == .Connecting && tls_is_stream(mut srv, fd) {
+        srv.links[node].connected(srv.cfg.cluster.node, srv.cfg.cluster.secret)
+        if !flush_link(mut srv, mut poll, node) { return close_link(mut srv, mut poll, node, "write failed") }
+    }
 }
 
 /// Sessions that stopped at `max_inflight` with frames left go on now that confirms are out.
-priv fn drain_backlog(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+priv fn drain_backlog(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Clock, tls.Tls } {
     if !srv.backlog { return }
     if links_paused(srv) { return }
     srv.backlog = false
@@ -672,7 +1163,7 @@ priv fn drain_backlog(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys
         if s.phase == .Ready && !s.inbox.is_empty() && !s.outbox_paused() && s.unconfirmed < s.max_inflight(srv.cfg).to_u64() {
             take_requests(mut srv, mut s)
         }
-        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut poll, fd, mut s) } else { true }
+        let open = if !s.outbox.is_empty() || s.phase == .Closing { flush(mut srv, mut poll, fd, mut s) } else { true }
         if open {
             note_outbox(mut srv, mut s)
             session_put(mut srv, slot, move s)
@@ -683,8 +1174,35 @@ priv fn drain_backlog(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys
     }
 }
 
+/// Handles one poll event. Returns whether it woke the flusher, whose finished confirms were
+/// already pushed out to their sessions.
+priv fn on_poll_event(mut srv: Server, mut poll: std.sys.Poller, listener: i32, admin: Option<i32>, flusher: Flusher, ev: std.sys.PollEvent) -> bool needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, DiskFreeSys, tls.Tls } {
+    if ev.token.raw == LISTENER {
+        accept_all(mut srv, mut poll, listener)
+        false
+    } else if ev.token.raw == FLUSHER {
+        take_flushes(mut srv, flusher)
+        let outs = srv.broker.take_outs()
+        if !outs.is_empty() { to_sessions(mut srv, mut poll, move outs) }
+        true
+    } else if ev.token.raw == ADMIN_LISTENER {
+        if admin is .Some(a) { accept_admin(mut srv, mut poll, a) }
+        false
+    } else {
+        let fd = (ev.token.raw - 1).to_i32()
+        if srv.admin.contains(fd) {
+            on_admin(mut srv, mut poll, fd, ev)
+        } else if srv.link_fds.lookup(fd) is .Some(node) {
+            on_link_event(mut srv, mut poll, node, ev)
+        } else {
+            on_client(mut srv, mut poll, fd, ev)
+        }
+        false
+    }
+}
+
 /// Serves on raw `listener` until a stop signal or a failed wait. Returns the failure, if any.
-priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, flusher: Flusher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
+priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sys.Poller, signals: std.sys.SignalWatcher, flusher: Flusher) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     if !watch_token(mut poll, listener, LISTENER, std.sys.Interest.of(.Readable)) {
         return .Some(std.sys.io(std.sys.IoKind.Invalid, "listener"))
     }
@@ -698,22 +1216,42 @@ priv fn run(mut srv: Server, listener: i32, admin: Option<i32>, mut poll: std.sy
         drain_backlog(mut srv, mut poll)
         let failed: Option<std.sys.IoError> = try {
             let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(timeout))?
+            let woke_flusher = false
+            // Confirms first: a finished flush frees publisher windows before sockets are read
+            // and before the next flush starts.
             for ev in ready {
-                if ev.token.raw == LISTENER {
-                    accept_all(mut srv, mut poll, listener)
-                } else if ev.token.raw == FLUSHER {
-                    take_flushes(mut srv, flusher)
-                } else if ev.token.raw == ADMIN_LISTENER {
-                    if admin is .Some(a) { accept_admin(mut srv, mut poll, a) }
-                } else {
-                    let fd = (ev.token.raw - 1).to_i32()
-                    if srv.admin.contains(fd) {
-                        on_admin(mut srv, mut poll, fd, ev)
-                    } else if srv.link_fds.lookup(fd) is .Some(node) {
-                        on_link_event(mut srv, mut poll, node, ev)
-                    } else {
-                        on_client(mut srv, mut poll, fd, ev)
+                if ev.token.raw == FLUSHER && on_poll_event(mut srv, mut poll, listener, admin, flusher, ev) { woke_flusher = true }
+            }
+            for ev in ready {
+                if ev.token.raw != FLUSHER {
+                    let _ = on_poll_event(mut srv, mut poll, listener, admin, flusher, ev)
+                }
+            }
+            if woke_flusher {
+                // The confirms are out and their publish window is free: drain queued frames
+                // and sockets that became readable, so they join the next flush.
+                drain_backlog(mut srv, mut poll)
+                let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(0))?
+                for ev in ready {
+                    let _ = on_poll_event(mut srv, mut poll, listener, admin, flusher, ev)
+                }
+                drain_backlog(mut srv, mut poll)
+            }
+            if srv.broker.should_linger_flush() {
+                // A burst just finished and the next window is refilling: wait briefly for more
+                // publishes instead of starting a stub flush. Mixed steady traffic never waits.
+                let deadline = std.sys.Clock.now() + FLUSH_LINGER_NS
+                loop {
+                    if !srv.broker.should_linger_flush() { break }
+                    let now = std.sys.Clock.now()
+                    if now >= deadline { break }
+                    let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(deadline - now))?
+                    let empty = ready.is_empty()
+                    for ev in ready {
+                        let _ = on_poll_event(mut srv, mut poll, listener, admin, flusher, ev)
                     }
+                    drain_backlog(mut srv, mut poll)
+                    if empty { break }
                 }
             }
             settle(mut srv, mut poll, flusher)
@@ -742,7 +1280,7 @@ priv fn busy(srv: Server) -> bool {
 
 /// Stops taking connections and handing out deliveries, then runs the loop until every
 /// publish is confirmed and every reply written, for at most `SHUTDOWN_NS`.
-priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32, admin: Option<i32>, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
+priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32, admin: Option<i32>, flusher: Flusher) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     std.sys.Poll.deregister(mut poll, listener) ?? ()
     if admin is .Some(a) { std.sys.Poll.deregister(mut poll, a) ?? () }
     srv.broker.stop_delivering()
@@ -772,7 +1310,7 @@ priv fn drain_and_stop(mut srv: Server, mut poll: std.sys.Poller, listener: i32,
 
 /// Tells every client the broker is stopping and closes their sockets and the peer links,
 /// after up to a second for the `CLOSE` frames to go out.
-priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs } {
+priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, tls.Tls } {
     for n in 0..srv.links.len() {
         if srv.links[n].fd >= 0 {
             let fd = srv.links[n].fd
@@ -787,7 +1325,7 @@ priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
         let .Some(slot) = session_slot(srv, fd) else { continue }
         let .Some(s) = session_take(mut srv, slot) else { continue }
         s.send(arteria.wire.Frame { corr: 0, body: .Close { code: arteria.wire.Code.ShuttingDown.to_u16(), text: "broker stopping" } })
-        if flush(mut poll, fd, mut s) && !s.outbox.is_empty() {
+        if flush(mut srv, mut poll, fd, mut s) && !s.outbox.is_empty() {
             session_put(mut srv, slot, move s)
         } else {
             session_release(mut srv, fd, slot)
@@ -805,7 +1343,7 @@ priv fn close_all(mut srv: Server, mut poll: std.sys.Poller) needs { std.sys.Pol
             let fd = (ev.token.raw - 1).to_i32()
             let .Some(slot) = session_slot(srv, fd) else { continue }
             let .Some(s) = session_take(mut srv, slot) else { continue }
-            if !ev.error && flush(mut poll, fd, mut s) && !s.outbox.is_empty() {
+            if !ev.error && flush(mut srv, mut poll, fd, mut s) && !s.outbox.is_empty() {
                 session_put(mut srv, slot, move s)
             } else {
                 session_release(mut srv, fd, slot)
@@ -837,7 +1375,7 @@ priv fn listen_raw(addr: str, port: u16) -> i32 needs { std.sys.Net } fails { st
 
 /// Runs the poll loop and tears everything down, with an optional OTLP log sink already wired
 /// to a worker.
-priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move broker: Broker, raw: i32, admin: Option<i32>, mut poll: std.sys.Poller, move w: std.sys.SignalWatcher, move export_sink: Option<LogExportSink>) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } {
+priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move broker: Broker, raw: i32, admin: Option<i32>, mut poll: std.sys.Poller, move w: std.sys.SignalWatcher, move export_sink: Option<LogExportSink>, move tls_server: Option<tls.Server>, move admin_tls_server: Option<tls.Server>) -> Option<std.sys.IoError> needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let srv = Server {
         cfg: cfg.clone(),
         log: log.clone(),
@@ -850,7 +1388,13 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move 
         fds: Map.new(),
         next_id: 1,
         backlog: false,
+        raw_conns: [],
         admin: Map.new(),
+        tls_server,
+        admin_tls_server,
+        tls_peers: Vec.new_linear<TlsPeer>(),
+        tls_slots: Map.new(),
+        tls_free: [],
         clustered: cfg.clustered(),
         router: arteria.cluster.Router.new(cfg, clock.now_ms()),
         links: [arteria.cluster.Link.new(n) for n in 0..cfg.cluster.nodes.len()],
@@ -868,10 +1412,12 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move 
             let flusher = Flusher.new(move wk)
             let result = scope {
                 let worker = fork { flush_worker(flusher) }
+                let aux_task = fork { aux_worker(flusher) }
                 let r = run(mut srv, raw, admin, mut poll, w, flusher)
                 drain_and_stop(mut srv, mut poll, raw, admin, flusher)
-                // The thread finishes its last flush before the files close.
+                // The threads finish their last jobs before the files close.
                 flusher.stop()
+                let _ = std.tasks.Task.join<(), std.tasks.NoError>(move aux_task)
                 let _ = std.tasks.Task.join<(), std.tasks.NoError>(move worker)
                 take_flushes(mut srv, flusher)
                 r
@@ -884,7 +1430,16 @@ priv fn run_server_loop(cfg: Config, log: LogSettings, clock: SteadyClock, move 
     let synced: Result<(), AdminError> = try srv.broker.sync_all()
     if synced is .Err(e) { log_events(mut srv, [LogEvent.error(EVENT_STORAGE_FINAL_SYNC_FAILED, "final sync failed", [("error.message", e.text.clone())])]) }
     log_events(mut srv, srv.broker.take_events())
-    let Server { broker: b, log_sink, .. } = move srv
+    let Server { broker: b, log_sink, tls_server: ts, admin_tls_server: ats, tls_peers, .. } = move srv
+    for peer in move tls_peers { tls_peer_close(move peer) }
+    match ts {
+        .Some(server) => tls.Tls.close_server(move server),
+        .None => (),
+    }
+    match ats {
+        .Some(server) => tls.Tls.close_server(move server),
+        .None => (),
+    }
     match move log_sink {
         .Some(h) => h.close(),
         .None => (),
@@ -907,9 +1462,44 @@ priv fn serve_err(text: str) -> ServeError {
     ServeError { text: text.clone() }
 }
 
+priv struct TlsServers {
+    priv client: Option<tls.Server>,
+    priv admin: Option<tls.Server>,
+}
+
+priv fn load_tls_servers(cfg: Config) -> TlsServers needs { std.sys.Fs, tls.Tls } fails { ServeError } {
+    let client: Option<tls.Server> = if cfg.tls.cert.is_empty() {
+        Option.None
+    } else {
+        let server = try { tls_load_server(cfg.tls.cert, cfg.tls.key)? } catch {
+            err => fail err,
+        }
+        Option.Some(server)
+    }
+    let loaded_admin: Result<Option<tls.Server>, ServeError> = try {
+        if cfg.admin_tls.cert.is_empty() {
+            Result.Ok(Option.None)
+        } else {
+            Result.Ok(Option.Some(tls_load_server(cfg.admin_tls.cert, cfg.admin_tls.key)?))
+        }
+    } catch {
+        err => Result.Err(err),
+    }
+    match move loaded_admin {
+        .Ok(admin) => TlsServers { client, admin },
+        .Err(err) => {
+            match move client {
+                .Some(server) => tls.Tls.close_server(move server),
+                .None => (),
+            }
+            fail err
+        },
+    }
+}
+
 /// Opens the broker on `cfg.data_dir`, listens on `cfg.addr:cfg.port` and serves until SIGTERM
 /// or SIGINT, then settles, syncs and closes everything.
-pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys } fails { ServeError } {
+pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Stdio, std.tasks.Tasks, DiskFreeSys, tls.Tls, std.sys.TlsRoots } fails { ServeError } {
     if !log.otlp_endpoint.is_empty() && parse_otlp_endpoint(log.otlp_endpoint) is .None {
         fail serve_err("invalid OTLP endpoint: use http://HOST[:PORT] with an IP or localhost")
     }
@@ -940,8 +1530,25 @@ pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, s
     match (move opened, move watcher) {
         (.Ok(q), .Ok(w)) => {
             let poll = q
+            let loaded: Result<TlsServers, ServeError> = try {
+                .Ok(load_tls_servers(cfg)?)
+            } catch {
+                err => .Err(err),
+            }
+            let servers = match move loaded {
+                .Ok(s) => s,
+                .Err(err) => {
+                    std.sys.Poll.close(mut poll) ?? ()
+                    std.sys.Signals.close(move w) ?? ()
+                    close_fd(raw)
+                    if admin is .Some(a) { close_fd(a) }
+                    broker.close()
+                    fail err
+                },
+            }
+            let TlsServers { client: tls_server, admin: admin_tls_server } = move servers
             let stopped: Option<std.sys.IoError> = if log.otlp_endpoint.is_empty() {
-                run_server_loop(cfg, log, clock, move broker, raw, admin, mut poll, move w, .None)
+                run_server_loop(cfg, log, clock, move broker, raw, admin, mut poll, move w, .None, move tls_server, move admin_tls_server)
             } else {
                 scope {
                     let export_queue = LogExportQueue.new(log.otlp_queue)
@@ -954,7 +1561,7 @@ pub fn serve(cfg: Config, log: LogSettings) needs { std.sys.Poll, std.sys.Net, s
                         let _ = std.tasks.Task.join<(), std.tasks.NoError>(move export_worker)
                         export_queue.close()
                     }
-                    run_server_loop(cfg, log, clock, move broker, raw, admin, mut poll, move w, move .Some(export_sink))
+                    run_server_loop(cfg, log, clock, move broker, raw, admin, mut poll, move w, move .Some(export_sink), move tls_server, move admin_tls_server)
                 }
             }
             if stopped is .Some(e) { fail serve_err("poll failed: ${std.text.show(e.kind)}") }

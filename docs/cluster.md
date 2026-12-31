@@ -79,7 +79,7 @@ The Raft options keep every confirmed message through the loss of a disk, but st
 - The link is the only place the `PEER_*` frames (3.11) are allowed.
 - Heartbeats on peer links every `peer_heartbeat_ms` (default 1,000); three missed beats, a forward timeout, or a closed socket mark the link down. The node reconnects with backoff from 100 ms to 5 s and routes around the peer meanwhile.
 - A peer link has its own in-flight limit, `peer_max_inflight` (default 8,192), since it carries the publishes of many clients.
-- Traffic is not encrypted: Blood's `pkg/tls` is unaudited (`plan.md` 3.7). Nodes sit on a private network or a WireGuard mesh. Native TLS becomes a config switch once `pkg/tls` is fit for production.
+- Traffic is encrypted when every node sets the same `[tls]` certificate/key pair and a `ca` trust bundle (native TLS 1.3, backed by Blood's unaudited `pkg/tls`); node `addr` hosts are checked against certificate SANs. Without `[tls]`, keep nodes on a private network or a WireGuard mesh ([`tls.md`](tls.md)).
 
 ### 3.6 Failures
 
@@ -255,4 +255,4 @@ Open:
 
 1. Is losing a node's unconsumed messages with its disk acceptable for the first version, with the mirror of section 5 only on demand?
 2. Is the credit split (3.3) worth its complexity, or may a client in a cluster hold up to its credit from each node? The second is a few lines, but it changes the contract the F# client relies on.
-3. Cluster traffic without native TLS on a private network or WireGuard until `pkg/tls` is fit for production, or block clustering on TLS?
+3. Native TLS is available as an optional `[tls]` switch (Blood `pkg/tls` is still pre-alpha and unaudited); plaintext peer links remain supported on private networks or WireGuard.

@@ -13,14 +13,19 @@ public sealed class ArteriaClient : IAsyncDisposable
 {
     private sealed record Consumer(string Subscription, uint Credit, System.Action<Delivery> OnDelivery);
     private sealed record PendingPublish(Message Message, TaskCompletionSource<Outcome> Reply);
+    private sealed record AckItem(Connection Connection, ulong Tag, TaskCompletionSource Sent);
 
     private readonly ClientOptions _options;
     private readonly Action<string> _log;
     private readonly List<Body> _declares = new();
     private readonly object _declareLock = new();
     private readonly ConcurrentDictionary<string, Consumer> _consumers = new();
+    private static readonly TimeSpan AckLinger = TimeSpan.FromMilliseconds(1);
+    private const int MaxAckBatch = 1024;
     private readonly Channel<PendingPublish> _queue =
         Channel.CreateUnbounded<PendingPublish>(new UnboundedChannelOptions { SingleReader = true });
+    private readonly Channel<AckItem> _ackQueue =
+        Channel.CreateUnbounded<AckItem>(new UnboundedChannelOptions { SingleReader = true });
     private readonly TaskCompletionSource _firstConnect = new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly CancellationTokenSource _stop = new();
     private Connection? _current;
@@ -221,6 +226,74 @@ public sealed class ArteriaClient : IAsyncDisposable
         }
     }
 
+    private async Task AckLoopAsync()
+    {
+        try
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                var first = await _ackQueue.Reader.ReadAsync(_stop.Token).ConfigureAwait(false);
+                // Let handlers that finish together share one frame.
+                await Task.Delay(AckLinger, _stop.Token).ConfigureAwait(false);
+                var items = new List<AckItem>(MaxAckBatch) { first };
+                while (items.Count < MaxAckBatch && _ackQueue.Reader.TryRead(out var item))
+                {
+                    items.Add(item);
+                }
+                var groups = new Dictionary<Connection, List<AckItem>>();
+                foreach (var item in items)
+                {
+                    if (!groups.TryGetValue(item.Connection, out var group))
+                    {
+                        group = new List<AckItem>();
+                        groups[item.Connection] = group;
+                    }
+                    group.Add(item);
+                }
+                foreach (var pair in groups)
+                {
+                    var connection = pair.Key;
+                    var group = pair.Value;
+                    if (!connection.IsOpen)
+                    {
+                        var error = new BrokerException(Code.Protocol, "connection closed");
+                        foreach (var item in group)
+                        {
+                            item.Sent.TrySetException(error);
+                        }
+                        continue;
+                    }
+                    try
+                    {
+                        await connection.SendAsync(new Ack(group.Select(a => a.Tag).ToList())).ConfigureAwait(false);
+                        foreach (var item in group)
+                        {
+                            item.Sent.TrySetResult();
+                        }
+                    }
+                    catch (Exception e)
+                    {
+                        foreach (var item in group)
+                        {
+                            item.Sent.TrySetException(e);
+                        }
+                    }
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception e)
+        {
+            _log($"cannot send acks: {e.Message}");
+        }
+        while (_ackQueue.Reader.TryRead(out var left))
+        {
+            left.Sent.TrySetCanceled();
+        }
+    }
+
     public async Task StartAsync(TimeSpan? timeout = null, CancellationToken ct = default)
     {
         lock (_loops)
@@ -231,6 +304,7 @@ public sealed class ArteriaClient : IAsyncDisposable
                 {
                     Task.Run(ConnectLoopAsync),
                     Task.Run(PublishLoopAsync),
+                    Task.Run(AckLoopAsync),
                 };
             }
         }
@@ -376,7 +450,16 @@ public sealed class ArteriaClient : IAsyncDisposable
         }
     }
 
-    public Task AckAsync(ulong tag) => Connected().SendAsync(new Ack(new[] { tag }));
+    public async Task AckAsync(ulong tag)
+    {
+        var connection = Connected();
+        var sent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        if (!_ackQueue.Writer.TryWrite(new AckItem(connection, tag, sent)))
+        {
+            throw new BrokerException(Code.ShuttingDown, "client is stopping");
+        }
+        await sent.Task.ConfigureAwait(false);
+    }
 
     public Task NackAsync(ulong tag, bool deadLetter, string reason, TimeSpan? delay = null)
     {
@@ -428,6 +511,7 @@ public sealed class ArteriaClient : IAsyncDisposable
         }
         _stop.Cancel();
         _queue.Writer.TryComplete();
+        _ackQueue.Writer.TryComplete();
         if (_current is { } current)
         {
             try { await current.CloseAsync().ConfigureAwait(false); } catch { }
@@ -443,6 +527,10 @@ public sealed class ArteriaClient : IAsyncDisposable
         }
         catch
         {
+        }
+        while (_ackQueue.Reader.TryRead(out var left))
+        {
+            left.Sent.TrySetCanceled();
         }
     }
 }

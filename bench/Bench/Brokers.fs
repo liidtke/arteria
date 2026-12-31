@@ -81,6 +81,9 @@ let KafkaClusterNames = [ for i in 0 .. KafkaClusterNodes - 1 -> kafkaClusterNam
 /// Partitions per topic. Six matches the six-CPU broker budget and lets four drain
 /// consumers (the bench's DrainConsumers) share the work.
 let KafkaPartitions = 6
+/// Arteria topics use the same six partitions as Kafka, so cluster publishes spread over
+/// the nodes instead of all landing on one node per topic.
+let ArteriaPartitions = 6us
 let Token = "secret"
 let TokenSha = "2bb80d537b1da3e38bd30361aa855686bde0eacd7162fef6a25fe97bf527a25b"
 

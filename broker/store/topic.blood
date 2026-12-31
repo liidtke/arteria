@@ -5,7 +5,7 @@ namespace arteria.store
 pub struct Topic {
     pub name: str,
     priv logs: Vec<Log>,
-    /// Round-robin position for messages without a key.
+    /// Sticky round-robin position for messages without a key; advances once per written batch.
     priv rr: u64,
     /// Place messages without a key by their id instead of round-robin (`place_by_id`).
     priv by_id: bool,
@@ -92,14 +92,13 @@ pub fn Topic.place_by_id(mut t: Topic) {
 }
 
 /// The partition for a message with `key` and `id`: `key_partition`, or for an empty key the
-/// next one round-robin, or `id_partition` after `place_by_id`.
-pub fn Topic.partition_for(mut t: Topic, key: str, id: arteria.wire.Id) -> u64 {
+/// current sticky round-robin partition (Kafka KIP-480 style: one partition per written batch),
+/// or `id_partition` after `place_by_id`.
+pub fn Topic.partition_for(t: Topic, key: str, id: arteria.wire.Id) -> u64 {
     let n = t.logs.len()
     if !key.is_empty() { return key_partition(key, n) }
     if t.by_id { return id_partition(id, n) }
-    let p = t.rr % n
-    t.rr += 1
-    p
+    t.rr % n
 }
 
 /// Appends `m` to its partition. Durable after the next `sync`.
@@ -111,9 +110,12 @@ pub fn Topic.append(mut t: Topic, timestamp_ms: u64, m: arteria.wire.Message) ->
 
 /// Makes every appended record in every partition durable.
 pub fn Topic.sync(mut t: Topic) needs { std.sys.Fs } fails { Error } {
+    let wrote = false
     for i in 0..t.logs.len() {
+        if t.logs[i].has_pending() { wrote = true }
         t.logs[i].sync()?
     }
+    if wrote { t.rr += 1 }
 }
 
 /// `Log.write_pending` on every partition that has records to write. Returns the partitions
@@ -121,11 +123,16 @@ pub fn Topic.sync(mut t: Topic) needs { std.sys.Fs } fails { Error } {
 /// `next_offset` on.
 pub fn Topic.write_pending(mut t: Topic) -> Vec<(u16, Error)> needs { std.sys.Fs } {
     let failed: Vec<(u16, Error)> = []
+    let wrote = false
     for p in 0..t.logs.len() {
         if !t.logs[p].has_pending() { continue }
+        wrote = true
         let r: Result<(), Error> = try t.logs[p].write_pending()
         if r is .Err(e) { failed.push((p.to_u16(), e)) }
     }
+    // Advance the sticky partition once per written batch, not per record: an unkeyed burst
+    // dirties one partition file per flush while spreading across partitions over time.
+    if wrote { t.rr += 1 }
     failed
 }
 

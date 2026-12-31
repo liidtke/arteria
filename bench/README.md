@@ -36,7 +36,7 @@ The bench cleans each node's data directory after its run (`podman unshare rm -r
 
 ## The mixed workload
 
-One layout and one set of messages, the same for every broker. On Arteria a topic and a subscription; on RabbitMQ a fanout exchange per topic and a queue per subscription; on Kafka one topic and a consumer group per subscription.
+One layout and one set of messages, the same for every broker. On Arteria a 6-partition topic and a subscription; on RabbitMQ a fanout exchange per topic and a queue per subscription; on Kafka one topic with 6 partitions and a consumer group per subscription.
 
 | Topic | Published on | Subscription | Body (JSON) | Steady share |
 | --- | --- | --- | --- | --- |
@@ -272,6 +272,73 @@ In this run `arteria-cluster` published the backlog at 209,024 msg/s versus 286,
 - **Different drives amplify the gap in this run.** The earlier all-on-one-disk cluster run (`results/cluster/tables.md`) was only about 7% slower than its single node on backlog drain (227,942 vs 244,545 msg/s) and nearly level on backlog publish (208,369 vs 212,873). Here the three nodes are deliberately placed on NVMe btrfs, SATA SSD xfs and SATA HDD ext4, so a cluster publish batch can be held back by the XFS/HDD owner's `100 ms` interval flush and a drain can wait for the slowest owner's disk reads. That explains why the separate-drive cluster is 27% slower on these phases rather than the ~7% seen on one disk.
 
 This is a trade of the shared-nothing cluster design, not a correctness issue: the cluster still confirms before acknowledging every message on its owner and delivers every message exactly where it was stored; the backlog phases are where the forwarding hop, credit fan-in and heterogeneous disk I/O are most exposed. For workloads that mostly consume while they publish, the burst result shows the extra event loops can still win.
+
+## Tier 1 hot-path rerun (Arteria 1 and 3 nodes)
+
+After the Tier 1 server/router/log optimizations in `docs/tier1-plan.md` (coalesced session
+flushes, fire-and-forget batched peer ACKs, raw `PEER_DELIVER` pass-through, zero-clone
+`PUBLISH` forwarding with a single-destination fast path, lean ACK credit bookkeeping, page-sized
+single-record reads), the same 1-node and 3-node Arteria benchmark was rerun on 2026-12-30 with
+the same 6 CPUs / 2 GiB per-node limits and three drive roots:
+
+```sh
+bench/run.sh --suite mixed --scale 0.25 --idle 2 --settle 1000 --runs 3 \
+  --brokers arteria,arteria-interval,arteria-cluster \
+  --cluster-drives /home/aldo/.cache/arteria-bench/data,/media/Backup/podman-volume,/media/Storage/arteria-bench \
+  --results results/tier1-arteria-1-3
+```
+
+Medians of 3 runs; full tables in `results/tier1-arteria-1-3/tables.md`, baseline in
+`results/cluster-3-drives/tables.md`:
+
+| Metric | arteria-interval before | after | arteria-cluster before | after |
+| --- | ---: | ---: | ---: | ---: |
+| Burst publish (msg/s) | 173,926 | 382,953 | 190,588 | 446,886 |
+| Backlog publish (msg/s) | 286,473 | 503,250 | 209,024 | 492,788 |
+| Backlog drain (msg/s) | 215,339 | 548,840 | 158,083 | 519,783 |
+| Burst confirm p50 (ms) | 1.39 | 0.56 | 1.24 | 0.43 |
+| Burst broker CPU-s / 100k msgs | 0.60 | 0.20 | 1.40 | 0.60 |
+| Drain broker CPU (s) | 0.02 | 0.01 | 0.08 | 0.03 |
+
+The cluster no longer falls behind on backlog phases: backlog publish is within ~2% of one
+interval node and drain within ~5%, while burst throughput is 2.3x the old cluster result.
+`arteria` (`sync = "group"`) drain also went from 222,925 to 531,279 msg/s and burst from 78,991
+to 90,029 msg/s, with steady CPU unchanged (0.32 s at 500 msg/s).
+
+A later rerun on Blood `0.0.28` (same command, results in
+`results/tier1-arteria-1-3-blood-0.0.28/tables.md`) had medians: `arteria-interval` burst
+274,137 msg/s (range 267,559-360,066), backlog publish 517,278, drain 537,706; `arteria-cluster`
+burst 374,332 (263,931-416,673), backlog publish 399,507 (256,943-494,178), drain 591,636;
+steady CPU 0.21 s / 0.32 s and idle RSS 6.9 / 21.1 MiB. Per-message CPU and memory are
+essentially unchanged; the 0.0.28 burst/backlog medians have wider run-to-run ranges.
+
+### Six-partition Arteria topics
+
+The benchmark now declares Arteria topics with 6 partitions, matching Kafka
+(`ArteriaPartitions` in `bench/Bench/Brokers.fs`), so the mixed workload spreads over every
+cluster node instead of putting each topic on one node (`arteria-cluster` publishes can now
+touch all three nodes). Same command and drives as above, results in
+`results/tier1-arteria-1-3-partitions6/tables.md`:
+
+| Metric | arteria-interval 1p | 6p | arteria-cluster 1p | 6p |
+| --- | ---: | ---: | ---: | ---: |
+| Burst publish (msg/s) | 274,137 | 315,995 | 374,332 | 440,420 |
+| Backlog publish (msg/s) | 517,278 | 400,448 | 399,507 | 542,360 |
+| Backlog drain (msg/s) | 537,706 | 541,619 | 591,636 | 525,755 |
+| Steady 500/s CPU (s) | 0.21 | 0.28 | 0.32 | 0.41 |
+| Steady confirm p99 (ms) | 0.14 | 0.14 | 0.19 | 125.89 |
+| Burst confirm p50 / p99 (ms) | 0.56 / 7.40 | 0.70 / 1.37 | 0.46 / 4.21 | 0.44 / 1.65 |
+
+- The cluster now scales on publish: burst is 1.39x and backlog publish 1.35x the single
+  interval node, with backlog publish up 36% from the 1-partition run. Drain is within 3% of
+  one node.
+- The extra partition logs cost single-node CPU at steady load (0.21 s to 0.28 s for
+  `arteria-interval`), and `arteria` (`sync = "group"`) paid much more for multiple partition
+  fsyncs: burst fell from 88,093 to 48,731 msg/s (backlog publish 98,505 to 48,217), CPU-s per
+  100k burst messages rose from 0.50 to 1.20. Its drain rose from 544,204 to 589,978 msg/s.
+- The cluster steady p99 rose from 0.19 ms to 125.89 ms because topics now write to the HDD
+  node as well; the HDD node's 100 ms background `fdatasync` stalls its event loop's `pwrite`.
+  This is the separate HDD fdatasync recommendation, now more visible.
 
 ## Limits
 

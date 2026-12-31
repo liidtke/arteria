@@ -45,6 +45,7 @@ do! client.SubscribeAsync("works-accounting", 32u, fun d -> task { ... })     //
 
   Leave `UserCreated` out of `app-default` to make it the global subscription for every other type: a topic bound to two subscriptions is delivered to both (fanout), each with its own credit and dead-letter state, so both would see every `UserCreated` only if two independent handlers should receive it. The credit windows are independent (up to the sum of both in flight); the broker caps each at `max_credit` (default 1024). Declare `mode` and `retry` (`max_attempts`, backoff, lease) per subscription too. With manual `Consume`, route each delivery by `d.subscription`; delivery tags are unique per connection, so `AckAsync`, `NackAsync` and `ExtendAsync` work across all subscriptions. `CREDIT` can be changed per subscription (the F# client currently sets credit at subscribe time and replays it on reconnect).
 - `Arteria.Wolverine` supports several named subscriptions in one host with `AddSubscription` (each with its own credit, mode and retry policy), or one subscription per host as a separate service; see below.
+- **TLS:** set `tls = true` on `ConnectionOptions` (F#) / `Tls = true` (C#) to connect with TLS 1.3 via `SslStream`. Set `caFile`/`CaFile` to a PEM trust bundle when the broker certificate is not from an OS-trusted CA (empty uses the OS store) and `serverName`/`ServerName` when the certificate name differs from `host`. Live tests enable TLS when `ARTERIA_TEST_TLS_CA` is set (and optionally `ARTERIA_TEST_TLS_SERVER_NAME`).
 
 ## F# Arteria.Wolverine
 
@@ -199,4 +200,5 @@ opts.UseArteria(a =>
 ```sh
 dotnet test                                  # F# + C# codec/loopback tests; live tests skip
 ARTERIA_TEST=127.0.0.1:5680 dotnet test      # against a running broker (see the root README for its config)
+ARTERIA_TEST=localhost:15680 ARTERIA_TEST_TLS_CA=/etc/arteria/tls/ca.crt dotnet test   # native TLS
 ```

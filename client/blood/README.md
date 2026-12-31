@@ -23,6 +23,10 @@ let next = client.next_delivery(.Some(1_000))?
 arteria.client.Client.close(move client)
 ```
 
+For native TLS set `tls = true`, optionally `tls_ca` (PEM trust bundle, empty for system
+roots) and `tls_server_name` on `Config`, and provide `tls.Unaudited` at the program/test root
+(alongside `std.sys.Host`). Blood TLS is pre-alpha and unaudited; see [`docs/tls.md`](../../docs/tls.md).
+
 - `Conn` is the single connection: `HELLO`/`WELCOME`, request/reply correlation, heartbeats,
   and `next_delivery` with a timeout. `Client` wraps it with reconnects.
 - `Client` is linear. Declarations and consumers are remembered and replayed on every new

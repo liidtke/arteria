@@ -68,7 +68,7 @@ let private arteriaClient (name: string) (maxBatch: int) (port: int) =
 let private arteriaDeclare (names: Names) =
   task {
     let! c = arteriaClient "bench-admin" 256 ArteriaPort
-    do! c.DeclareTopicAsync names.topic
+    do! c.DeclareTopicAsync(names.topic, ArteriaPartitions)
     do! c.DeclareSubscriptionAsync(names.subscription, [ names.topic ])
     do! c.DisposeAsync()
   }
@@ -424,7 +424,7 @@ let declareTopology (kind: Kind) (topics: string list) (subscriptions: (string *
       let! c = arteriaClient "bench-admin" 256 ArteriaPort
 
       for t in topics do
-        do! c.DeclareTopicAsync t
+        do! c.DeclareTopicAsync(t, ArteriaPartitions)
 
       for sub, bound in subscriptions do
         do! c.DeclareSubscriptionAsync(sub, bound)

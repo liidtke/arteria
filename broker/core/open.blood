@@ -254,6 +254,7 @@ pub fn Broker.open(cfg: Config, key: std.crypto.SipKey, now_ms: u64) -> Broker n
         draining: false,
         flushing: .None,
         next_flush: 1,
+        last_flush_msgs: 0,
         aux_jobs: [],
         next_aux: 1,
         state_sync_flight: .None,

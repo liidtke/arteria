@@ -22,7 +22,7 @@ One binary, one TOML file and one data directory. Durable topics, fanout and com
 
 ### Prerequisites
 
-- [Blood](https://github.com/anomalyco/blood/releases) toolchain **0.0.26**. Check with `blood --version`.
+- [Blood](https://github.com/anomalyco/blood/releases) toolchain **0.0.28**. Check with `blood --version`.
 - Docker or Podman if you prefer the container image.
 
 ### Build and run
@@ -37,7 +37,7 @@ blood build arteria.main -o arteria
 ./arteria serve deploy/arteria.toml
 ```
 
-[`deploy/arteria.toml`](deploy/arteria.toml) lists every setting with its default and comments. Without any `[[token]]`, every client is refused. There is no TLS yet: listen on localhost or a private network, or put an Envoy/stunnel TLS terminator in front ([`docs/tls.md`](docs/tls.md)). `SIGTERM` or `SIGINT` stops the broker cleanly.
+[`deploy/arteria.toml`](deploy/arteria.toml) lists every setting with its default and comments. Without any `[[token]]`, every client is refused. Native TLS 1.3 is optional via `[tls]` (client/peer listener) and `[admin_tls]` (admin HTTP); leave it off to listen on localhost or a private network, or put an Envoy/stunnel TLS terminator in front ([`docs/tls.md`](docs/tls.md)). `SIGTERM` or `SIGINT` stops the broker cleanly.
 
 ### Container
 
@@ -73,14 +73,16 @@ Environment variables override the config file ([`deploy/container.toml`](deploy
 | `ARTERIA_DATA_DIR`, `ARTERIA_BACKUP_DIR` | Data and snapshot directories |
 | `ARTERIA_SYNC`, `ARTERIA_SYNC_INTERVAL_MS` | `interval`, `group` or `off`, and its interval |
 | `ARTERIA_LOG_FORMAT`, `ARTERIA_LOG_LEVEL` | `logfmt` or `json`; `debug`, `info`, `warn` or `error` |
+| `ARTERIA_TLS_CERT`, `ARTERIA_TLS_KEY`, `ARTERIA_TLS_CA` | PEM certificate chain, key and peer trust roots for native TLS on the client/peer listener |
+| `ARTERIA_ADMIN_TLS_CERT`, `ARTERIA_ADMIN_TLS_KEY` | PEM certificate chain and key for native TLS on the admin listener |
 | `ARTERIA_TOKEN` | Adds a plain client token (ignored when empty); name defaults to `client`, publish/consume to `*`, `declare = true` |
 | `ARTERIA_TOKEN_NAME`, `ARTERIA_TOKEN_PUBLISH`, `ARTERIA_TOKEN_CONSUME`, `ARTERIA_TOKEN_DECLARE` | Name, comma-separated topic/subscription globs and `true`/`false` for `ARTERIA_TOKEN` |
 | `ARTERIA_ADMIN_TOKEN` | Adds a plain admin token named `admin` for `/api/*`, `arteria ctl` and `arteria tui` |
 | `ARTERIA_CLUSTER_TOKEN` | Plain peer token for `[cluster]` nodes |
 
-The root [`Dockerfile`](Dockerfile) builds the binary from source (Blood 0.0.26 by default; override with `--build-arg BLOOD_VERSION=...`) and runs it as the unprivileged `arteria` user with `/data` as a volume and a `/health` healthcheck on the admin port. It ships no tokens. Once published by [`.github/workflows/container.yml`](.github/workflows/container.yml), it can also be pulled as `aldoliidtke/arteria` (`latest` from the default branch, version tags from `v*` tags; set repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`).
+The root [`Dockerfile`](Dockerfile) builds the binary from source (Blood 0.0.28 by default; override with `--build-arg BLOOD_VERSION=...`) and runs it as the unprivileged `arteria` user with `/data` as a volume and a `/health` healthcheck on the admin port. It ships no tokens. Once published by [`.github/workflows/container.yml`](.github/workflows/container.yml), it can also be pulled as `aldoliidtke/arteria` (`latest` from the default branch, version tags from `v*` tags; set repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`).
 
-The admin port has no TLS; publish it on `127.0.0.1` only or keep it on a private network. If you disable the admin listener, disable the healthcheck with `--no-healthcheck`.
+The admin port is plaintext by default; enable `[admin_tls]` for native TLS, or publish it on `127.0.0.1` only / keep it on a private network. If you disable the admin listener or enable `[admin_tls]`, disable the plaintext healthcheck with `--no-healthcheck` (or use an HTTPS probe).
 
 ## Core ideas
 
@@ -132,6 +134,7 @@ let cfg = arteria.client.Config {
     nodes: [arteria.client.Address.parse("127.0.0.1:5680")?],
     name: "works-app",
     token: token,
+    // tls: true, tls_ca: "/etc/arteria/tls/ca.crt",
 }
 let client = arteria.client.Client.new(cfg)
 client.declare_topic("PaymentConfirmed", 0)?
@@ -148,7 +151,7 @@ let next = client.next_delivery(.Some(1_000))?
 arteria.client.Client.close(move client)
 ```
 
-`Client` is linear and reconnecting: declarations and consumers replay after a reconnect, the starting node is chosen at random and the client rotates to the next node on `CLOSE(ShuttingDown)` or `CLOSE(Busy)`, nodes are tried with exponential backoff, and `publish_batch` pipelines confirmed publishes. `declare_topic_with` passes `max_bytes`, `max_age_ms` and the `min_age_ms` retention floor used for replay windows. Settle deliveries with `ack`, `nack` (retry or dead-letter) or `extend`.
+`Client` is linear and reconnecting: declarations and consumers replay after a reconnect, the starting node is chosen at random and the client rotates to the next node on `CLOSE(ShuttingDown)` or `CLOSE(Busy)`, nodes are tried with exponential backoff, and `publish_batch` pipelines confirmed publishes. `declare_topic_with` passes `max_bytes`, `max_age_ms` and the `min_age_ms` retention floor used for replay windows. Settle deliveries with `ack`, `nack` (retry or dead-letter) or `extend`. Set `tls = true` in `arteria.client.Config` for native TLS (with optional `tls_ca` and `tls_server_name`) and provide `tls.Unaudited` at the client's root; see [`docs/tls.md`](docs/tls.md).
 
 ### F# and C# clients
 
@@ -201,7 +204,7 @@ Arteria is a practical example of the new [Blood](https://github.com/anomalyco/b
 workspace.blood
 Workspace {
     members: ["wire", "broker", "ctl", "tui", "client/blood"]
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
 }
 ```
 
@@ -216,7 +219,7 @@ blood build arteria.main -o arteria     # broker binary
 ```
 
 - **Why Blood fits:** explicit capabilities for file and network I/O, linear types for the client connection, deterministic single-threaded state, and a small native binary with no runtime to deploy.
-- **Version pinning:** Blood is pre-alpha with no back-compat before 1.0, so Arteria pins toolchain `0.0.26` in `workspace.blood`. Upgrade deliberately.
+- **Version pinning:** Blood is pre-alpha with no back-compat before 1.0, so Arteria pins toolchain `0.0.28` in `workspace.blood`. Upgrade deliberately.
 - **Getting started with Blood:** install from the [Blood releases](https://github.com/anomalyco/blood/releases), run `blood --version`, then `blood guide` for the language and workflow. The repo's [`.kiro/skills/blood/`](.kiro/skills/blood/SKILL.md) skill documents the language rules used here.
 
 ## Operate it
@@ -275,7 +278,7 @@ peer = true
 ARTERIA_CLUSTER_TOKEN=... ./arteria serve a.toml
 ```
 
-Peer links run on the client port without TLS: keep nodes on a private network or WireGuard. Clients connect to any node. [`deploy/cluster-local.sh`](deploy/cluster-local.sh) starts three nodes locally for development; `arteria ctl cluster` and the `arteria_cluster_*` metrics show each node's view of the others. With every node's admin address (`--admin a:5681,b:5681,c:5681` or `ARTERIA_ADMIN`), `arteria ctl` runs each command on every node and merges the answers ([`docs/admin.md`](docs/admin.md#arteria-ctl)).
+Peer links run on the client port and use the same optional `[tls]` configuration (set `ca` to the trust bundle for node certificates); without TLS keep nodes on a private network or WireGuard. Clients connect to any node. [`deploy/cluster-local.sh`](deploy/cluster-local.sh) starts three nodes locally for development; `arteria ctl cluster` and the `arteria_cluster_*` metrics show each node's view of the others. With every node's admin address (`--admin a:5681,b:5681,c:5681` or `ARTERIA_ADMIN`), `arteria ctl` runs each command on every node and merges the answers ([`docs/admin.md`](docs/admin.md#arteria-ctl)).
 
 ## Benchmark
 
@@ -352,7 +355,7 @@ The extra Arteria nodes cost about 1.7x steady CPU and 3x idle memory, made the 
 | [`docs/plan.md`](docs/plan.md) | Design, phases, decisions and status |
 | [`docs/group-mode-plan.md`](docs/group-mode-plan.md) | Draft plan for `sync = "group"` optimizations (items 2–6) |
 | [`docs/protocol.md`](docs/protocol.md) | Wire protocol byte layout |
-| [`docs/tls.md`](docs/tls.md) | TLS terminator pattern for AWS / multi-host deployments |
+| [`docs/tls.md`](docs/tls.md) | Native TLS configuration, clients and terminator pattern for AWS / multi-host deployments |
 | [`docs/cluster.md`](docs/cluster.md) | Cluster design and operations |
 | [`docs/admin.md`](docs/admin.md) | Admin HTTP API, `ctl` and `tui` |
 | [`docs/logging.md`](docs/logging.md) | Log formats, event catalog and OTLP export |
@@ -379,6 +382,8 @@ ARTERIA_TEST=127.0.0.1:5680 blood test broker/live_tests.blood
 ARTERIA_TEST=127.0.0.1:5680 dotnet test client/dotnet
 ```
 
+For a native-TLS broker, set `ARTERIA_TEST=host:port` and `ARTERIA_TEST_TLS_CA=/path/ca.crt` (optionally `ARTERIA_TEST_TLS_SERVER_NAME`) when running the .NET live tests; see [`docs/tls.md`](docs/tls.md).
+
 `ARTERIA_TEST_CLUSTER=host:port,host:port,...` runs the cluster live test: it publishes through the first node and consumes everything through the last.
 
 After a deliberate protocol change, rewrite the golden frames with `ARTERIA_WRITE_GOLDEN=1 blood test wire/ -k golden`, then update the F# and C# samples in `client/dotnet/Arteria.Client.Tests/WireTests.fs` and `client/dotnet/Arteria.Client.CSharp.Tests/WireTests.cs`.
@@ -391,11 +396,11 @@ Not yet done: collecting concurrent Blood publishes into shared frames and the `
 
 Known boundaries:
 
-- **No TLS yet** on the client or admin ports. Keep them on localhost or a private network (WireGuard or a TLS terminator; see [`docs/tls.md`](docs/tls.md)).
+- **Native TLS is unaudited.** `[tls]`/`[admin_tls]` and the Blood/.NET client TLS options use Blood's pre-alpha `pkg/tls` package; keep ports on localhost/private networks or use a TLS terminator where that matters ([`docs/tls.md`](docs/tls.md)).
 - **At-least-once, not exactly-once.** Handlers should be idempotent; producer deduplication softens retries and outbox replays within its window.
 - **`sync = "interval"`** can lose the last interval on a machine crash (power loss or kernel panic); a broker crash loses nothing. Use `sync = "group"` when every confirm must survive power loss.
 - **No automatic replication/failover.** A node's stored messages stay on that node until it returns; use `arteria ctl snapshot` for backups.
-- **Blood is pre-alpha** with no back-compat before 1.0. Arteria pins toolchain `0.0.26`.
+- **Blood is pre-alpha** with no back-compat before 1.0. Arteria pins toolchain `0.0.28`.
 
 ## License
 

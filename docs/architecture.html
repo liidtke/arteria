@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Arteria — Architecture</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #ffffff;
+      --fg: #1b1f24;
+      --muted: #5b6573;
+      --border: #d0d7de;
+      --box: #f6f8fa;
+      --group: rgba(11, 107, 203, 0.045);
+      --line: #6e7781;
+      --accent: #0b6bcb;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --fg: #e6edf3;
+        --muted: #9aa4b2;
+        --border: #30363d;
+        --box: #161b22;
+        --group: rgba(88, 166, 255, 0.07);
+        --line: #8b949e;
+        --accent: #58a6ff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 2rem 1.25rem 4rem;
+      background: var(--bg);
+      color: var(--fg);
+      font: 15px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+    }
+    main { max-width: 1240px; margin: 0 auto; }
+    h1 { margin: 0 0 .25rem; font-size: 1.75rem; }
+    p.lead { margin: 0 0 1.5rem; color: var(--muted); }
+    .card {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--bg);
+      padding: 1rem;
+      overflow-x: auto;
+    }
+    svg { display: block; width: 100%; min-width: 820px; height: auto; }
+    svg text { font-family: inherit; }
+    .group rect { fill: var(--group); stroke: var(--border); stroke-width: 1.2; stroke-dasharray: 5 4; }
+    .group-title { fill: var(--muted); font-size: 11px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase; }
+    .box rect { fill: var(--box); stroke: var(--border); stroke-width: 1.2; }
+    .box-title { fill: var(--fg); font-size: 13px; font-weight: 600; }
+    .box-sub { fill: var(--muted); font-size: 10.5px; }
+    .note { fill: var(--muted); font-size: 10px; font-style: italic; }
+    .flow { fill: none; stroke: var(--line); stroke-width: 1.5; stroke-linejoin: round; }
+    .flow.dotted { stroke-dasharray: 4 4; }
+    h2 { margin-top: 2rem; font-size: 1.15rem; }
+    ul { margin: .5rem 0 0; padding-left: 1.25rem; }
+    li { margin-bottom: .35rem; }
+    code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: .9em;
+      background: var(--box);
+      border: 1px solid var(--border);
+      border-radius: 4px;
+      padding: 0 .25em;
+    }
+    footer { margin-top: 2.5rem; color: var(--muted); font-size: .85rem; }
+    footer a { color: var(--accent); }
+  </style>
+</head>
+<body>
+<main>
+  <h1>Arteria architecture</h1>
+  <p class="lead">
+    High-level component view of a single broker node, its clients and admin tooling,
+    with the optional cluster layer and local storage. Source: <code>docs/architecture.md</code>.
+  </p>
+
+  <div class="card">
+    <svg viewBox="0 0 1240 850" role="img" aria-labelledby="diagram-title diagram-desc" xmlns="http://www.w3.org/2000/svg">
+      <title id="diagram-title">Arteria architecture component diagram</title>
+      <desc id="diagram-desc">
+        Clients (Blood, F# and C#) speak the Arteria wire protocol through the shared arteria.wire
+        codec to the broker's server and session layer. Admin tools (ctl, tui, probes) use the admin
+        HTTP API. Inside the broker, server, admin, cluster, core, store, subscriptions, flusher,
+        config and logging cooperate over local storage and, optionally, cluster peers and OTLP export.
+      </desc>
+      <defs>
+        <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 9 5 L 0 9 z" fill="var(--line)"/>
+        </marker>
+      </defs>
+
+      <!-- Clients -->
+      <g class="group">
+        <rect x="20" y="90" width="230" height="220" rx="10"/>
+        <text class="group-title" x="36" y="114">Clients</text>
+      </g>
+      <g class="box">
+        <rect x="35" y="130" width="200" height="48" rx="8"/>
+        <text class="box-title" x="135" y="150" text-anchor="middle">Blood client</text>
+        <text class="box-sub" x="135" y="166" text-anchor="middle">arteria.client</text>
+      </g>
+      <g class="box">
+        <rect x="35" y="188" width="200" height="48" rx="8"/>
+        <text class="box-title" x="135" y="208" text-anchor="middle">F# client</text>
+        <text class="box-sub" x="135" y="224" text-anchor="middle">Arteria.Client + Wolverine</text>
+      </g>
+      <g class="box">
+        <rect x="35" y="246" width="200" height="48" rx="8"/>
+        <text class="box-title" x="135" y="266" text-anchor="middle">C# client</text>
+        <text class="box-sub" x="135" y="282" text-anchor="middle">Arteria.Client.CSharp + Wolverine</text>
+      </g>
+
+      <!-- Admin tooling -->
+      <g class="group">
+        <rect x="20" y="360" width="230" height="230" rx="10"/>
+        <text class="group-title" x="36" y="384">Admin tooling</text>
+      </g>
+      <g class="box">
+        <rect x="35" y="400" width="200" height="48" rx="8"/>
+        <text class="box-title" x="135" y="420" text-anchor="middle">arteria ctl</text>
+        <text class="box-sub" x="135" y="436" text-anchor="middle">scriptable admin client</text>
+      </g>
+      <g class="box">
+        <rect x="35" y="458" width="200" height="48" rx="8"/>
+        <text class="box-title" x="135" y="478" text-anchor="middle">arteria tui</text>
+        <text class="box-sub" x="135" y="494" text-anchor="middle">terminal dashboard</text>
+      </g>
+      <g class="box">
+        <rect x="35" y="516" width="200" height="48" rx="8"/>
+        <text class="box-title" x="135" y="536" text-anchor="middle">curl / Prometheus</text>
+        <text class="box-sub" x="135" y="552" text-anchor="middle">health probes</text>
+      </g>
+
+      <!-- Shared codec -->
+      <g class="group">
+        <rect x="290" y="85" width="205" height="150" rx="10"/>
+        <text class="group-title" x="306" y="109">Shared codec</text>
+      </g>
+      <g class="box">
+        <rect x="305" y="120" width="175" height="90" rx="8"/>
+        <text class="box-title" x="392.5" y="150" text-anchor="middle">arteria.wire</text>
+        <text class="box-sub" x="392.5" y="168" text-anchor="middle">frame codec,</text>
+        <text class="box-sub" x="392.5" y="184" text-anchor="middle">golden frames</text>
+      </g>
+
+      <!-- Broker -->
+      <g class="group">
+        <rect x="520" y="25" width="440" height="775" rx="12"/>
+        <text class="group-title" x="536" y="50">arteria broker · single process, poll loop</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="70" width="370" height="50" rx="8"/>
+        <text class="box-title" x="735" y="91" text-anchor="middle">server + session</text>
+        <text class="box-sub" x="735" y="107" text-anchor="middle">TCP accept, bytes, framing, outbox and backpressure</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="160" width="370" height="50" rx="8"/>
+        <text class="box-title" x="735" y="181" text-anchor="middle">admin HTTP</text>
+        <text class="box-sub" x="735" y="197" text-anchor="middle">/health  /ready  /metrics  /api/*</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="250" width="370" height="50" rx="8"/>
+        <text class="box-title" x="735" y="271" text-anchor="middle">arteria.cluster</text>
+        <text class="box-sub" x="735" y="287" text-anchor="middle">router: placement, peer links, credit split, forward</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="340" width="370" height="50" rx="8"/>
+        <text class="box-title" x="735" y="361" text-anchor="middle">broker core</text>
+        <text class="box-sub" x="735" y="377" text-anchor="middle">open, declare, publish, consume, settle, inspect</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="435" width="175" height="58" rx="8"/>
+        <text class="box-title" x="637.5" y="455" text-anchor="middle">arteria.store</text>
+        <text class="box-sub" x="637.5" y="470" text-anchor="middle">topic partitions, segment logs,</text>
+        <text class="box-sub" x="637.5" y="484" text-anchor="middle">dedup, checkpoints, $dlq</text>
+      </g>
+      <g class="box">
+        <rect x="755" y="435" width="170" height="58" rx="8"/>
+        <text class="box-title" x="840" y="455" text-anchor="middle">arteria.subs</text>
+        <text class="box-sub" x="840" y="470" text-anchor="middle">credit, leases, retries,</text>
+        <text class="box-sub" x="840" y="484" text-anchor="middle">ordered delivery, DLQ</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="540" width="370" height="50" rx="8"/>
+        <text class="box-title" x="735" y="561" text-anchor="middle">flusher + fsio</text>
+        <text class="box-sub" x="735" y="577" text-anchor="middle">group/interval fsync, snapshots</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="635" width="370" height="45" rx="8"/>
+        <text class="box-title" x="735" y="654" text-anchor="middle">config</text>
+        <text class="box-sub" x="735" y="670" text-anchor="middle">arteria.toml + env overrides</text>
+      </g>
+      <g class="box">
+        <rect x="550" y="720" width="370" height="45" rx="8"/>
+        <text class="box-title" x="735" y="739" text-anchor="middle">logging</text>
+        <text class="box-sub" x="735" y="755" text-anchor="middle">structured events, history, OTLP export</text>
+      </g>
+
+      <!-- Cluster peers -->
+      <g class="group">
+        <rect x="990" y="210" width="230" height="140" rx="10"/>
+        <text class="group-title" x="1006" y="234">Cluster peers (optional)</text>
+      </g>
+      <g class="box">
+        <rect x="1005" y="250" width="200" height="60" rx="8"/>
+        <text class="box-title" x="1105" y="274" text-anchor="middle">arteria nodes</text>
+        <text class="box-sub" x="1105" y="290" text-anchor="middle">same wire protocol, PEER_* frames</text>
+      </g>
+
+      <!-- Local filesystem -->
+      <g class="group">
+        <rect x="990" y="390" width="230" height="250" rx="10"/>
+        <text class="group-title" x="1006" y="414">Local filesystem</text>
+      </g>
+      <g class="box">
+        <rect x="1005" y="435" width="200" height="65" rx="8"/>
+        <text class="box-title" x="1105" y="458" text-anchor="middle">data_dir</text>
+        <text class="box-sub" x="1105" y="474" text-anchor="middle">segment logs, journals,</text>
+        <text class="box-sub" x="1105" y="488" text-anchor="middle">checkpoints</text>
+      </g>
+      <g class="box">
+        <rect x="1005" y="545" width="200" height="65" rx="8"/>
+        <text class="box-title" x="1105" y="568" text-anchor="middle">backup_dir</text>
+        <text class="box-sub" x="1105" y="586" text-anchor="middle">snapshots</text>
+      </g>
+
+      <!-- External -->
+      <g class="group">
+        <rect x="990" y="700" width="230" height="120" rx="10"/>
+        <text class="group-title" x="1006" y="724">External services</text>
+      </g>
+      <g class="box">
+        <rect x="1005" y="745" width="200" height="50" rx="8"/>
+        <text class="box-title" x="1105" y="766" text-anchor="middle">OTLP collector</text>
+        <text class="box-sub" x="1105" y="782" text-anchor="middle">optional log export</text>
+      </g>
+
+      <!-- Client flows -->
+      <path class="flow" d="M 235 154 L 305 145" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 235 212 L 305 165" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 235 270 L 305 190" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 480 165 L 550 95" marker-end="url(#arrow)"/>
+      <text class="note" x="492" y="120">TCP :5680</text>
+
+      <!-- Admin flows -->
+      <path class="flow" d="M 235 424 L 550 180" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 235 482 L 550 188" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 235 540 L 550 200" marker-end="url(#arrow)"/>
+      <text class="note" x="330" y="410">HTTP admin API</text>
+
+      <!-- Broker internal flows -->
+      <path class="flow" d="M 550 95 L 531 95 L 531 365 L 550 365" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 550 185 L 541 185 L 541 365 L 550 365" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 735 300 L 735 340" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 637 390 L 637 435" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 840 390 L 840 435" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 725 464 L 755 464" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 637 493 L 637 540" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+
+      <!-- Cluster and storage flows -->
+      <path class="flow" d="M 920 275 L 1005 280" marker-start="url(#arrow)" marker-end="url(#arrow)"/>
+      <text class="note" x="930" y="266">peer links</text>
+      <path class="flow" d="M 920 558 L 1005 465" marker-end="url(#arrow)"/>
+      <path class="flow" d="M 920 575 L 1005 578" marker-end="url(#arrow)"/>
+      <text class="note" x="946" y="608">snapshots</text>
+      <path class="flow dotted" d="M 920 742 L 1005 770" marker-end="url(#arrow)"/>
+      <text class="note" x="922" y="724">OTLP</text>
+    </svg>
+  </div>
+
+  <h2>Topic topology: retry and dead letters</h2>
+  <p class="lead">
+    A topic fans out to every bound subscription. Each subscription owns its delivery state:
+    credit-based consumers, in-place delayed retries, and a dead-letter topic when a message
+    cannot be delivered. Admin redrive copies pending dead letters back into the subscription
+    through its <code>$redrive.&lt;subscription&gt;</code> stream.
+  </p>
+
+  <div class="card">
+    <svg viewBox="0 0 1240 680" role="img" aria-labelledby="topo-title topo-desc" xmlns="http://www.w3.org/2000/svg">
+      <title id="topo-title">Topic topology with retry and dead-letter topics</title>
+      <desc id="topo-desc">
+        A producer publishes to a topic with partitions. The topic fans out to every bound
+        subscription. Inside one subscription, messages are delivered to a consumer within its
+        credit window. ACK settles and checkpoints the offset. NACK retry or an expired lease
+        schedules an in-place delayed retry with backoff and jitter until max attempts. NACK dead
+        or exhausted attempts append the message to the dead-letter topic $dlq.subscription.
+        Admin redrive copies pending dead letters into $redrive.subscription, which is consumed
+        as a normal stream by the subscription; admin purge drops pending dead letters and
+        advances the floor.
+      </desc>
+      <defs>
+        <marker id="arrow2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+          <path d="M 0 1 L 9 5 L 0 9 z" fill="var(--line)"/>
+        </marker>
+      </defs>
+
+      <!-- Top row: producer, topic, subscriptions -->
+      <g class="box">
+        <rect x="30" y="72" width="160" height="58" rx="8"/>
+        <text class="box-title" x="110" y="96" text-anchor="middle">Producer</text>
+        <text class="box-sub" x="110" y="112" text-anchor="middle">keyed / id publish</text>
+      </g>
+      <g class="box">
+        <rect x="230" y="70" width="250" height="60" rx="8"/>
+        <text class="box-title" x="355" y="95" text-anchor="middle">Topic T</text>
+        <text class="box-sub" x="355" y="112" text-anchor="middle">P partitions · segment logs · dedup</text>
+      </g>
+      <g class="box">
+        <rect x="560" y="38" width="280" height="68" rx="8"/>
+        <text class="box-title" x="700" y="62" text-anchor="middle">Subscription S</text>
+        <text class="box-sub" x="700" y="79" text-anchor="middle">mode shared / ordered</text>
+        <text class="box-sub" x="700" y="94" text-anchor="middle">retry policy · own cursors</text>
+      </g>
+      <g class="box">
+        <rect x="880" y="38" width="280" height="68" rx="8"/>
+        <text class="box-title" x="1020" y="62" text-anchor="middle">Other subscriptions</text>
+        <text class="box-sub" x="1020" y="79" text-anchor="middle">every bound subscription gets</text>
+        <text class="box-sub" x="1020" y="94" text-anchor="middle">every message (fanout)</text>
+      </g>
+
+      <path class="flow" d="M 190 101 L 230 101" marker-end="url(#arrow2)"/>
+      <path class="flow" d="M 480 88 L 560 74" marker-end="url(#arrow2)"/>
+      <text class="note" x="492" y="66">fanout</text>
+      <path class="flow" d="M 355 70 L 355 18 L 1020 18 L 1020 38" marker-end="url(#arrow2)"/>
+      <text class="note" x="560" y="14">fanout to every bound subscription</text>
+
+      <!-- Lifecycle detail -->
+      <g class="group">
+        <rect x="30" y="220" width="1180" height="430" rx="12"/>
+        <text class="group-title" x="46" y="244">Delivery lifecycle inside one subscription</text>
+      </g>
+
+      <g class="box">
+        <rect x="60" y="300" width="190" height="70" rx="8"/>
+        <text class="box-title" x="155" y="327" text-anchor="middle">DELIVER</text>
+        <text class="box-sub" x="155" y="344" text-anchor="middle">tag, lease, attempt</text>
+      </g>
+      <g class="box">
+        <rect x="320" y="300" width="190" height="70" rx="8"/>
+        <text class="box-title" x="415" y="327" text-anchor="middle">Consumer</text>
+        <text class="box-sub" x="415" y="344" text-anchor="middle">within credit window</text>
+      </g>
+      <g class="box">
+        <rect x="600" y="280" width="220" height="66" rx="8"/>
+        <text class="box-title" x="710" y="304" text-anchor="middle">ACK → settle</text>
+        <text class="box-sub" x="710" y="321" text-anchor="middle">offset checkpointed, credit freed</text>
+      </g>
+      <g class="box">
+        <rect x="600" y="385" width="230" height="80" rx="8"/>
+        <text class="box-title" x="715" y="409" text-anchor="middle">Retry schedule</text>
+        <text class="box-sub" x="715" y="426" text-anchor="middle">in-place delayed retry</text>
+        <text class="box-sub" x="715" y="441" text-anchor="middle">backoff + jitter, attempt &lt; max_attempts</text>
+      </g>
+      <g class="box">
+        <rect x="580" y="495" width="240" height="66" rx="8"/>
+        <text class="box-title" x="700" y="519" text-anchor="middle">$dlq.&lt;subscription&gt;</text>
+        <text class="box-sub" x="700" y="536" text-anchor="middle">dead-letter topic log (1 partition)</text>
+      </g>
+      <g class="box">
+        <rect x="580" y="580" width="240" height="48" rx="8"/>
+        <text class="box-title" x="700" y="600" text-anchor="middle">admin purge</text>
+        <text class="box-sub" x="700" y="616" text-anchor="middle">drop pending DLQ, advance floor</text>
+      </g>
+      <g class="box">
+        <rect x="930" y="480" width="230" height="66" rx="8"/>
+        <text class="box-title" x="1045" y="504" text-anchor="middle">$redrive.&lt;subscription&gt;</text>
+        <text class="box-sub" x="1045" y="521" text-anchor="middle">ordinary topic stream</text>
+      </g>
+
+      <!-- Subscription into lifecycle -->
+      <path class="flow" d="M 700 106 L 700 195 L 40 195 L 40 335 L 60 335" marker-end="url(#arrow2)"/>
+      <text class="note" x="716" y="140">delivery state machine</text>
+
+      <!-- Delivery flow -->
+      <path class="flow" d="M 250 335 L 320 335" marker-end="url(#arrow2)"/>
+      <path class="flow" d="M 510 320 L 600 314" marker-end="url(#arrow2)"/>
+      <text class="note" x="548" y="306">ACK</text>
+      <path class="flow" d="M 510 350 L 600 420" marker-end="url(#arrow2)"/>
+      <text class="note" x="518" y="376">NACK retry / lease expiry</text>
+      <path class="flow" d="M 715 385 L 715 272 L 275 272 L 275 340 L 250 340" marker-end="url(#arrow2)"/>
+      <text class="note" x="330" y="290">attempt + 1 after backoff</text>
+
+      <!-- Dead-lettering -->
+      <path class="flow" d="M 415 370 L 415 528 L 580 528" marker-end="url(#arrow2)"/>
+      <text class="note" x="425" y="490">NACK dead</text>
+      <path class="flow" d="M 700 465 L 700 495" marker-end="url(#arrow2)"/>
+      <text class="note" x="708" y="483">max_attempts</text>
+      <path class="flow" d="M 700 561 L 700 580" marker-end="url(#arrow2)"/>
+
+      <!-- Redrive -->
+      <path class="flow" d="M 820 513 L 930 513" marker-end="url(#arrow2)"/>
+      <text class="note" x="830" y="504">redrive</text>
+      <path class="flow" d="M 1045 480 L 1045 175 L 780 175 L 780 106" marker-end="url(#arrow2)"/>
+      <text class="note" x="790" y="192">redriven records join the subscription</text>
+    </svg>
+  </div>
+
+  <h2>Notes</h2>
+  <ul>
+    <li><strong>Clients and tools</strong> touch the node only through boundaries: the client wire
+      protocol (<code>broker/session.blood</code> drives it socket-free, <code>broker/server.blood</code>
+      moves the bytes) and the admin HTTP API (<code>broker/admin.blood</code>). All three client
+      libraries share the <code>arteria.wire</code> codec and its golden frames.</li>
+    <li><strong>Broker core</strong> (<code>broker/core/</code>) is socket-free logic: open, declare,
+      publish, consume, settle and inspect. It coordinates subscriptions (<code>broker/subs/</code>,
+      the delivery state machine with its journal) and storage (<code>broker/store/</code>,
+      append-only segment logs per topic/partition with sealing, retention and checkpoints;
+      <code>$dlq.*</code> and <code>$redrive.*</code> are ordinary topics stored there).</li>
+    <li><strong>Durability</strong> lives below the core: <code>broker/flusher.blood</code> and
+      <code>broker/fsio.blood</code> apply the configured sync policy and write snapshots;
+      <code>data_dir</code> holds logs, journals and checkpoints, <code>backup_dir</code> holds snapshots.</li>
+    <li><strong>Cluster</strong> (<code>broker/cluster/</code>) is an optional layer that routes publishes
+      to a partition's owner, mirrors subscriptions across nodes via peer links speaking the same wire
+      protocol, and splits credit, without changing the core's semantics.</li>
+    <li><strong>Cross-cutting</strong>: <code>config.blood</code> loads TOML plus environment overrides,
+      <code>log.blood</code> records structured events and optionally exports them over OTLP,
+      <code>admin.blood</code> serves the operations API and metrics, and <code>ctl</code>/<code>tui</code>
+      are thin admin clients.</li>
+  </ul>
+
+  <footer>
+    Related docs:
+    <a href="protocol.md">protocol.md</a> ·
+    <a href="cluster.md">cluster.md</a> ·
+    <a href="admin.md">admin.md</a> ·
+    <a href="logging.md">logging.md</a> ·
+    <a href="tls.md">tls.md</a>
+  </footer>
+</main>
+</body>
+</html>

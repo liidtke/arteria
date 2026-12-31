@@ -127,6 +127,31 @@ test "log settings are read, validated and overridden by OTEL environment variab
     assert o2.otlp_endpoint == "http://127.0.0.1:4320" && !o2.otlp_gzip
 }
 
+test "tls settings are read, validated and overridden by environment variables" {
+    let cfg = Config.parse("[tls]\ncert = \"/certs/server.crt\"\nkey = \"/certs/server.key\"\nca = \"/certs/ca.crt\"\n[admin_tls]\ncert = \"/certs/admin.crt\"\nkey = \"/certs/admin.key\"")?
+    assert cfg.tls == TlsConfig { cert: "/certs/server.crt", key: "/certs/server.key", ca: "/certs/ca.crt" }
+    assert cfg.admin_tls == AdminTlsConfig { cert: "/certs/admin.crt", key: "/certs/admin.key" }
+    assert refusal("[tls]\ncert = \"only-cert\"").contains("both cert and key")
+    assert refusal("[tls]\nkey = \"only-key\"").contains("both cert and key")
+    assert refusal("[admin_tls]\ncert = \"only-cert\"").contains("both cert and key")
+    assert refusal("tls = 1").contains("[tls]")
+    assert refusal("admin_tls = 1").contains("[admin_tls]")
+    let base = Config.parse("")?
+    let env = EnvOverrides {
+        tls_cert: .Some("/e/cert.pem"),
+        tls_key: .Some("/e/key.pem"),
+        tls_ca: .Some("/e/ca.pem"),
+        admin_tls_cert: .Some("/e/admin.crt"),
+        admin_tls_key: .Some("/e/admin.key"),
+        ..EnvOverrides {}
+    }
+    assert try { Config.apply_env(mut base, env)? } is .Ok(_)
+    assert base.tls == TlsConfig { cert: "/e/cert.pem", key: "/e/key.pem", ca: "/e/ca.pem" }
+    assert base.admin_tls == AdminTlsConfig { cert: "/e/admin.crt", key: "/e/admin.key" }
+    assert env_refusal(EnvOverrides { tls_cert: .Some("/only/cert"), ..EnvOverrides {} }).contains("ARTERIA_TLS_CERT and ARTERIA_TLS_KEY")
+    assert env_refusal(EnvOverrides { admin_tls_key: .Some("/only/key"), ..EnvOverrides {} }).contains("ARTERIA_ADMIN_TLS_CERT and ARTERIA_ADMIN_TLS_KEY")
+}
+
 test "environment overrides apply after the config file" {
     let env = EnvOverrides {
         listen: .Some("0.0.0.0:7000"),

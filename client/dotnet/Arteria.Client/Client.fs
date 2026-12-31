@@ -60,6 +60,11 @@ type private Consumer =
     credit: uint32
     onDelivery: Delivery -> unit }
 
+type private AckItem =
+  { connection: Connection
+    tag: uint64
+    sent: TaskCompletionSource }
+
 /// A connection to the broker that comes back after failures. Declares and consumers are
 /// replayed on every new connection. Publishes are batched into PUBLISH frames and pipelined up
 /// to the broker's `max_inflight`, so concurrent `PublishAsync` calls share one broker fsync.
@@ -71,6 +76,9 @@ type ArteriaClient(options: ClientOptions) =
   let declares = List<Body>()
   let consumers = ConcurrentDictionary<string, Consumer>()
   let queue = Channel.CreateUnbounded<PendingPublish>(UnboundedChannelOptions(SingleReader = true))
+  let ackQueue = Channel.CreateUnbounded<AckItem>(UnboundedChannelOptions(SingleReader = true))
+  let ackLinger = TimeSpan.FromMilliseconds 1.0
+  let maxAckBatch = 1024
   let firstConnect = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
   let mutable current: Connection option = None
   let mutable window: SemaphoreSlim = new SemaphoreSlim(256, 256)
@@ -209,12 +217,56 @@ type ArteriaClient(options: ClientOptions) =
         ()
     }
 
+  /// Drains ACKs briefly and sends them together as multi-tag ACK frames, one per connection.
+  let ackLoop () =
+    task {
+      try
+        while not stop.IsCancellationRequested do
+          let! first = ackQueue.Reader.ReadAsync(stop.Token)
+          // Let handlers that finish together share one frame.
+          do! Task.Delay(ackLinger, stop.Token)
+          let items = ResizeArray<AckItem>([ first ])
+          let mutable item = Unchecked.defaultof<AckItem>
+          while items.Count < maxAckBatch && ackQueue.Reader.TryRead(&item) do
+            items.Add item
+          let groups = Dictionary<Connection, ResizeArray<AckItem>>()
+          for it in items do
+            let group =
+              match groups.TryGetValue it.connection with
+              | true, g -> g
+              | _ ->
+                let g = ResizeArray<AckItem>()
+                groups[it.connection] <- g
+                g
+            group.Add it
+          for KeyValue(conn, group) in groups do
+            if not conn.IsOpen then
+              let e = BrokerError(Code.Protocol, "connection closed")
+              for a in group do a.sent.TrySetException e |> ignore
+            else
+              try
+                let tags = group |> Seq.map (fun a -> a.tag) |> Seq.toList
+                do! conn.Send(Ack tags)
+                for a in group do a.sent.TrySetResult() |> ignore
+              with e ->
+                for a in group do a.sent.TrySetException e |> ignore
+      with
+      | :? OperationCanceledException -> ()
+      | e -> log $"cannot send acks: {e.Message}"
+      let mutable left = Unchecked.defaultof<AckItem>
+      while ackQueue.Reader.TryRead(&left) do
+        left.sent.TrySetCanceled() |> ignore
+    }
+
   /// Starts connecting and waits for the first connection, up to `timeout`. The client keeps
   /// reconnecting in the background either way.
   member _.StartAsync(?timeout: TimeSpan) : Task =
     task {
       if loops.IsEmpty then
-        loops <- [ Task.Run(fun () -> connectLoop () :> Task); Task.Run(fun () -> publishLoop () :> Task) ]
+        loops <-
+          [ Task.Run(fun () -> connectLoop () :> Task)
+            Task.Run(fun () -> publishLoop () :> Task)
+            Task.Run(fun () -> ackLoop () :> Task) ]
 
       let wait = defaultArg timeout (TimeSpan.FromSeconds 10.0)
 
@@ -358,8 +410,16 @@ type ArteriaClient(options: ClientOptions) =
       | _ -> ()
     }
 
-  /// Acks without waiting; a broker refusal goes to `options.log`.
-  member _.AckAsync(tag: uint64) : Task = (connected ()).Send(Ack [ tag ])
+  /// Acks without waiting for a broker reply; acks completing together share one ACK frame.
+  /// A broker refusal goes to `options.log`.
+  member _.AckAsync(tag: uint64) : Task =
+    task {
+      let c = connected ()
+      let sent = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+      if not (ackQueue.Writer.TryWrite { connection = c; tag = tag; sent = sent }) then
+        raise (BrokerError(Code.ShuttingDown, "client is stopping"))
+      return! sent.Task
+    }
 
   member _.NackAsync(tag: uint64, dead: bool, reason: string, ?delay: TimeSpan) : Task =
     let delayMs =
@@ -396,6 +456,7 @@ type ArteriaClient(options: ClientOptions) =
       task {
         stop.Cancel()
         queue.Writer.TryComplete() |> ignore
+        ackQueue.Writer.TryComplete() |> ignore
 
         match current with
         | Some c -> do! c.CloseAsync()
@@ -405,6 +466,10 @@ type ArteriaClient(options: ClientOptions) =
           do! Task.WhenAll(loops)
         with _ ->
           ()
+
+        let mutable left = Unchecked.defaultof<AckItem>
+        while ackQueue.Reader.TryRead(&left) do
+          left.sent.TrySetCanceled() |> ignore
       }
     )
 

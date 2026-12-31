@@ -87,6 +87,24 @@ pub struct ClusterConfig {
     pub secret: str = "",
 }
 
+/// `[tls]`: native TLS 1.3 on the client/peer listener and outgoing peer links. Empty `cert` and
+/// `key` keep the listener plaintext. `ca` is the PEM trust store for verifying peer certificates
+/// (empty uses the system trust store).
+@derive(Eq, Show)
+pub struct TlsConfig {
+    pub cert: str = "",
+    pub key: str = "",
+    pub ca: str = "",
+}
+
+/// `[admin_tls]`: native TLS 1.3 on the admin HTTP listener. Empty `cert` and `key` keep it
+/// plaintext.
+@derive(Eq, Show)
+pub struct AdminTlsConfig {
+    pub cert: str = "",
+    pub key: str = "",
+}
+
 /// `[log]`: line format, minimum level and resource metadata for log records.
 @derive(Eq, Show)
 pub struct LogConfig {
@@ -126,6 +144,11 @@ pub struct EnvOverrides {
     pub sync_interval_ms: Option<str> = .None,
     pub log_format: Option<str> = .None,
     pub log_level: Option<str> = .None,
+    pub tls_cert: Option<str> = .None,
+    pub tls_key: Option<str> = .None,
+    pub tls_ca: Option<str> = .None,
+    pub admin_tls_cert: Option<str> = .None,
+    pub admin_tls_key: Option<str> = .None,
     /// Plain client token; `publish`/`consume` default to `*`, `declare` to true.
     pub token: Option<str> = .None,
     pub token_name: Option<str> = .None,
@@ -186,6 +209,8 @@ pub struct Config {
     pub topics: Vec<TopicConfig> = [],
     pub subscriptions: Vec<SubscriptionConfig> = [],
     pub cluster: ClusterConfig = ClusterConfig {},
+    pub tls: TlsConfig = TlsConfig {},
+    pub admin_tls: AdminTlsConfig = AdminTlsConfig {},
     pub log: LogConfig = LogConfig {},
 }
 
@@ -363,10 +388,43 @@ pub fn Config.parse(text: str) -> Config fails { ConfigError } {
     if doc.get_table("cluster") is .Some(c) {
         cfg.cluster = parse_cluster(c, cfg.tokens)?
     }
+    cfg.tls = parse_tls(doc)?
+    cfg.admin_tls = parse_admin_tls(doc)?
     if doc.get_table("log") is .Some(l) {
         parse_log(l, mut cfg)?
     }
     cfg
+}
+
+priv fn parse_tls(doc: toml.Value) -> TlsConfig fails { ConfigError } {
+    let .Some(t) = doc.get_table("tls") else {
+        if doc.get("tls").is_some() { fail bad("[tls] must be a table") }
+        return TlsConfig {}
+    }
+    let out = TlsConfig {
+        cert: string(t, "cert", "")?,
+        key: string(t, "key", "")?,
+        ca: string(t, "ca", "")?,
+    }
+    if out.cert.is_empty() != out.key.is_empty() {
+        fail bad("[tls] needs both cert and key")
+    }
+    out
+}
+
+priv fn parse_admin_tls(doc: toml.Value) -> AdminTlsConfig fails { ConfigError } {
+    let .Some(t) = doc.get_table("admin_tls") else {
+        if doc.get("admin_tls").is_some() { fail bad("[admin_tls] must be a table") }
+        return AdminTlsConfig {}
+    }
+    let out = AdminTlsConfig {
+        cert: string(t, "cert", "")?,
+        key: string(t, "key", "")?,
+    }
+    if out.cert.is_empty() != out.key.is_empty() {
+        fail bad("[admin_tls] needs both cert and key")
+    }
+    out
 }
 
 /// `[log]`: format, level and resource metadata.
@@ -488,6 +546,11 @@ pub fn EnvOverrides.from_env() -> EnvOverrides needs { std.sys.Env } {
         sync_interval_ms: std.sys.Env.var("ARTERIA_SYNC_INTERVAL_MS"),
         log_format: std.sys.Env.var("ARTERIA_LOG_FORMAT"),
         log_level: std.sys.Env.var("ARTERIA_LOG_LEVEL"),
+        tls_cert: std.sys.Env.var("ARTERIA_TLS_CERT"),
+        tls_key: std.sys.Env.var("ARTERIA_TLS_KEY"),
+        tls_ca: std.sys.Env.var("ARTERIA_TLS_CA"),
+        admin_tls_cert: std.sys.Env.var("ARTERIA_ADMIN_TLS_CERT"),
+        admin_tls_key: std.sys.Env.var("ARTERIA_ADMIN_TLS_KEY"),
         token: std.sys.Env.var("ARTERIA_TOKEN"),
         token_name: std.sys.Env.var("ARTERIA_TOKEN_NAME"),
         token_publish: std.sys.Env.var("ARTERIA_TOKEN_PUBLISH"),
@@ -565,6 +628,17 @@ pub fn Config.apply_env(mut cfg: Config, env: EnvOverrides) fails { ConfigError 
     if env.log_level is .Some(raw) {
         let .Some(l) = LogLevel.of_name(raw.trim()) else { fail bad("ARTERIA_LOG_LEVEL must be debug, info, warn or error") }
         cfg.log.level = l
+    }
+    if env.tls_cert is .Some(raw) { cfg.tls.cert = raw.trim() }
+    if env.tls_key is .Some(raw) { cfg.tls.key = raw.trim() }
+    if env.tls_ca is .Some(raw) { cfg.tls.ca = raw.trim() }
+    if env.admin_tls_cert is .Some(raw) { cfg.admin_tls.cert = raw.trim() }
+    if env.admin_tls_key is .Some(raw) { cfg.admin_tls.key = raw.trim() }
+    if cfg.tls.cert.is_empty() != cfg.tls.key.is_empty() {
+        fail bad("ARTERIA_TLS_CERT and ARTERIA_TLS_KEY must be set together")
+    }
+    if cfg.admin_tls.cert.is_empty() != cfg.admin_tls.key.is_empty() {
+        fail bad("ARTERIA_ADMIN_TLS_CERT and ARTERIA_ADMIN_TLS_KEY must be set together")
     }
     if env.token is .Some(raw) && !raw.trim().is_empty() {
         let plain = raw.trim()

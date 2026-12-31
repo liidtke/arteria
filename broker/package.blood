@@ -9,9 +9,11 @@ Package {
     deps: [
         Dep { name: "arteria.wire", source: .Path { path: "../wire" }, caps: [] },
         Dep { name: "toml", source: .Blood, caps: [] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
-        Dep { name: "arteria.cli", source: .Path { path: "../ctl" }, caps: [.Net, .Env, .Stdio] },
-        Dep { name: "arteria.dashboard", source: .Path { path: "../tui" }, caps: [.Net, .Env, .Stdio, .Scheduler], allow_ffi: true },
+        Dep { name: "arteria.cli", source: .Path { path: "../ctl" }, caps: [.Net, .Fs, .Random, .Env, .Stdio] },
+        Dep { name: "arteria.dashboard", source: .Path { path: "../tui" }, caps: [.Net, .Fs, .Random, .Env, .Stdio, .Scheduler], allow_ffi: true },
     ]
     test_deps: [Dep { name: "verify", source: .Blood }]
     caps: [.Fs, .Net, .Clock, .Env, .Stdio, .Random, .Process, .Scheduler]

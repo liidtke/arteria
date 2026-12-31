@@ -223,7 +223,7 @@ Secrets in headers are held in `std.Redacted<str>` and never appear in `Show`, l
 - Retries: up to 2 retries with 100/200 ms backoff on HTTP `429`, `502`, `503`, `504` and transport/timeout errors, bounded by the timeout and shutdown deadline.
 - Queue full drops the newest record and counts it; failures count the affected batch and print one stderr line per distinct error message (never header values).
 - On SIGTERM/SIGINT the channel closes after the broker drains and syncs, the worker flushes within `otlp_shutdown_ms`, and any leftover records are counted as failed.
-- **Transport limits:** this build speaks cleartext HTTP/1.1 to an IP literal or `localhost` only. `https://` endpoints and `http/protobuf` are rejected; route remote or TLS-protected intakes through a local collector/agent. A local collector over loopback or a private network is the intended deployment.
+- **Transport limits:** OTLP/HTTP JSON export speaks cleartext HTTP/1.1 to an IP literal or `localhost` only. `https://` endpoints and `http/protobuf` are rejected; route remote or TLS-protected intakes through a local collector/agent. A local collector over loopback or a private network is the intended deployment.
 
 ## Admin API, `ctl`, TUI and metrics
 
@@ -327,7 +327,7 @@ export OTEL_EXPORTER_OTLP_HEADERS='Authorization=ApiKey%20<id:api_key>'
 
 ## Limitations and next steps
 
-- Cleartext OTLP/HTTP JSON only; TLS and protobuf are not wired (use a local collector/agent for remote intakes).
+- OTLP/HTTP JSON export is cleartext HTTP/1.1 only; TLS and protobuf are not wired there (use a local collector/agent for remote intakes). Broker/client/admin TLS is configured separately ([`tls.md`](tls.md)).
 - Logs are best-effort; there is no on-disk spool in the broker. Durable buffering, sampling and routing belong in the collector.
 - Broker tracing/Otlp traces and OTLP metrics are not exported; Prometheus `/metrics` remains the metrics endpoint and broker spans are future work (`pkg/otel`).
 - `arteria.serve.stopped` is stderr-only as described above; an optional async stderr writer remains a later change (plan phase 5).

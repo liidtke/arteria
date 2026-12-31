@@ -10,7 +10,7 @@ priv fn config_path(args: [str]) -> str needs { std.sys.Env } {
     std.sys.Env.var("ARTERIA_CONFIG") ?? "arteria.toml"
 }
 
-priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Env, std.tasks.Tasks, DiskFreeSys } {
+priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.Env, std.sys.TlsRoots, std.tasks.Tasks, DiskFreeSys, tls.Tls } {
     let loaded: Result<Config, ConfigError> = try Config.load(path)
     let cfg = match move loaded {
         .Ok(c) => move c,
@@ -68,23 +68,23 @@ priv fn run_serve(path: str, cluster_token: Option<str>) -> u8 needs { std.sys.S
 }
 
 /// The `arteria` binary: `serve`, `hash-token`, `ctl` and `tui`. Returns the exit status.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Poll, std.sys.Net, std.sys.Dns, std.sys.Clock, std.sys.Fs, std.sys.Signals, std.sys.Random, std.sys.TlsRoots } {
     let args = std.os.args()
     if args.is_empty() || args[0] == "serve" {
         // Pool threads flush the files of one batch at once (`arteria.fsio.sync_all`).
         let path = config_path(args)
         let cluster_token = std.sys.Env.var("ARTERIA_CLUSTER_TOKEN")
-        return provide { std.tasks.PoolTasks, DiskFreeSys } { run_serve(path, cluster_token) }
+        return provide { std.tasks.PoolTasks, DiskFreeSys, tls.Unaudited } { run_serve(path, cluster_token) }
     }
     if args[0] == "hash-token" && args.len() == 2 {
         let written: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out("${std.enc.hex_str(token_digest(args[1]))}\n")
         return if written.is_ok() { 0 } else { 1 }
     }
     if args[0] == "ctl" {
-        return arteria.cli.run_cli(args[1..])
+        return provide { tls.Unaudited } { arteria.cli.run_cli(args[1..]) }
     }
     if args[0] == "tui" {
-        return provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup } { arteria.dashboard.run_cli(args[1..]) }
+        return provide { terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.tasks.PoolTasks, std.os.Libc, std.os.ExitCleanup, tls.Unaudited } { arteria.dashboard.run_cli(args[1..]) }
     }
     std.sys.Stdio.eprintln(USAGE)
     2

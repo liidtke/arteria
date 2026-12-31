@@ -635,15 +635,18 @@ priv fn keyed(n: u64) -> arteria.wire.Message {
 
 /// Runs `job` as the flusher would.
 priv fn run_job(move job: FlushJob) -> FlushDone needs { std.sys.Fs, std.tasks.Tasks } {
-    let failures: Vec<Option<str>> = []
-    for r in arteria.fsio.sync_all(job.fds) {
-        failures.push(if r is .Some(e) { .Some(std.text.show(e)) } else { .None })
-    }
-    FlushDone { id: job.id, failures, micros: 700 }
+    let done = arteria.run_flush(job)
+    FlushDone { micros: 700, ..done }
 }
 
 priv fn failing(move job: FlushJob) -> FlushDone {
-    FlushDone { id: job.id, failures: [.Some("EIO") for _ in job.fds] }
+    let FlushJob { id, fds, aux } = move job
+    let aux_done: Vec<AuxDone> = []
+    for a in move aux {
+        let (aid, afds) = a
+        aux_done.push(AuxDone { id: aid, failures: [.Some("EIO") for _ in afds] })
+    }
+    FlushDone { id, failures: [.Some("EIO") for _ in fds], aux: aux_done }
 }
 
 test "under the flusher, publishes during a flush wait for the next one and are confirmed in order" {
@@ -673,6 +676,39 @@ test "under the flusher, publishes during a flush wait for the next one and are 
         assert c2.len() == 1 && c2[0].corr == 2 && confirmed(c2)[0].offset == 1
         assert deliveries(to(last, 2)).len() == 1
         assert b.metrics(0, 3).contains("arteria_fsync_seconds_count 2") && b.metrics(0, 3).contains("arteria_fsync_seconds_sum 0.0014")
+        b.close()
+    }
+}
+
+test "adaptive flush linger waits only for a small refill after a burst" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        // Steady traffic (last flush one message) never lingers.
+        req(mut b, 1, 0, 1, .Publish([keyed(1)]), 0)
+        let (_, job) = b.settle_async(0)
+        let .Some(j1) = job else { fail OpenError { text: "no flush" } }
+        b.flushed(run_job(j1))
+        req(mut b, 1, 0, 2, .Publish([keyed(2)]), 1)
+        assert !b.should_linger_flush()
+        let (_, job) = b.settle_async(1)
+        let .Some(j2) = job else { fail OpenError { text: "no flush" } }
+        b.flushed(run_job(j2))
+        // A burst flush leaves a refill of 5 messages pending: that is less than half of 16.
+        req(mut b, 1, 0, 3, .Publish([keyed(n) for n in 0..16]), 2)
+        let (_, job) = b.settle_async(2)
+        let .Some(j3) = job else { fail OpenError { text: "no burst flush" } }
+        req(mut b, 1, 0, 4, .Publish([keyed(n) for n in 16..21]), 3)
+        let (_, during) = b.settle_async(3)
+        assert during.is_none()
+        b.flushed(run_job(j3))
+        assert b.should_linger_flush()
+        // Once the refill reaches half the burst, flush at once.
+        req(mut b, 1, 0, 5, .Publish([keyed(n) for n in 21..24]), 4)
+        assert !b.should_linger_flush()
+        let (_, job) = b.settle_async(4)
+        let .Some(j4) = job else { fail OpenError { text: "no refill flush" } }
+        b.flushed(run_job(j4))
         b.close()
     }
 }
@@ -783,6 +819,30 @@ test "journal fsync is an auxiliary job; only its completion survives a crash" {
     let applied = provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } { journal_aux_run(true)? }
     let pending = provide { std.sim.SimTapeStore, std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } { journal_aux_run(false)? }
     assert applied == 0 && pending == 1
+}
+
+test "a due journal sync piggybacks on the next group flush" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.tasks.Tasks.Deterministic } {
+        let b = open_broker()?
+        setup(mut b)
+        req(mut b, 1, 0, 1, .Publish([msg("T", 1)]), 0)
+        let _ = settle_now(mut b, 0)
+        req(mut b, 2, 0, 2, .Subscribe { subscription: "works-a", credit: 10 }, 0)
+        let ds = deliveries(to(settle_now(mut b, 0), 2))
+        assert ds.len() == 1
+        req(mut b, 2, 0, 3, .Ack([ds[0].tag]), 1000)
+        req(mut b, 1, 0, 4, .Publish([keyed(9)]), 1000)
+        let (_, job) = b.settle_async(1000)
+        let .Some(j) = job else { fail OpenError { text: "no flush" } }
+        assert j.aux.len() == 1
+        assert b.take_aux_jobs().is_empty()
+        assert b.aux_busy()
+        b.flushed(arteria.run_flush(j))
+        assert !b.aux_busy()
+        assert confirmed(to(b.settle_async(1001).0, 1)).len() == 1
+        assert b.take_aux_jobs().is_empty()
+        b.close()
+    }
 }
 
 test "a failed auxiliary state sync keeps the changes pending" {

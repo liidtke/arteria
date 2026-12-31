@@ -102,7 +102,7 @@ The console accepts the same commands as `arteria ctl`, without repeating `arter
 
 ### Container example
 
-Both the source-built root `Dockerfile` and the local host-built `deploy/Containerfile` ship no tokens. Set `ARTERIA_TOKEN` (client) and `ARTERIA_ADMIN_TOKEN` (admin API), or mount your own config over `/etc/arteria/arteria.toml`. The admin port has no TLS; publish it on localhost only:
+Both the source-built root `Dockerfile` and the local host-built `deploy/Containerfile` ship no tokens. Set `ARTERIA_TOKEN` (client) and `ARTERIA_ADMIN_TOKEN` (admin API), or mount your own config over `/etc/arteria/arteria.toml`. The admin port is plaintext by default; publish it on localhost only, or enable `[admin_tls]` (see [`tls.md`](tls.md)) and use `https://` with `--ca`:
 
 ```sh
 docker run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
@@ -111,7 +111,7 @@ docker run -d --name some-arteria -p 5680:5680 -p 127.0.0.1:5681:5681 \
 ARTERIA_ADMIN=127.0.0.1:5681 ARTERIA_ADMIN_TOKEN=admin-secret ./arteria tui
 ```
 
-For per-token ACLs, use `arteria hash-token "$TOKEN"` in an `arteria.toml` and run with `-v ./arteria.toml:/etc/arteria/arteria.toml:ro`; all `ARTERIA_*` overrides are listed in [`README.md`](../README.md#container). Keep the admin port on loopback, an SSH tunnel or a private network.
+For per-token ACLs, use `arteria hash-token "$TOKEN"` in an `arteria.toml` and run with `-v ./arteria.toml:/etc/arteria/arteria.toml:ro`; all `ARTERIA_*` overrides are listed in [`README.md`](../README.md#container). Keep the admin port on loopback, an SSH tunnel or a private network unless `[admin_tls]` is enabled. With `[admin_tls]`, `arteria ctl` and `arteria tui` take an `https://` address (`--admin https://HOST:5681 --ca ca.crt`, or `ARTERIA_ADMIN=...`, `ARTERIA_ADMIN_CA`, `ARTERIA_ADMIN_SERVER_NAME`). Remember to disable or replace the plaintext container healthcheck when the admin port uses TLS.
 
 ## Screenshots
 

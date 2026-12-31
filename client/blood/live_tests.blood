@@ -12,7 +12,7 @@ priv fn test_token() -> str needs { std.sys.Env } {
 }
 
 test "live: declare topic and subscription, publish and consume with ack" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -55,7 +55,7 @@ test "live: declare topic and subscription, publish and consume with ack" {
 }
 
 test "live: publish_batch splits large batches into frames and consumes them" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -109,7 +109,7 @@ test "live: publish_batch splits large batches into frames and consumes them" {
 }
 
 test "live: nack retries a delivery and the second attempt succeeds" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -168,7 +168,7 @@ test "live: nack retries a delivery and the second attempt succeeds" {
 }
 
 test "live: refused token fails Unauthorized" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -192,7 +192,7 @@ test "live: refused token fails Unauthorized" {
 }
 
 test "live: node list moves past a refused node" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -214,7 +214,7 @@ test "live: node list moves past a refused node" {
 }
 
 test "live: corr 0 broker errors are captured for take_error" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -242,7 +242,7 @@ test "live: corr 0 broker errors are captured for take_error" {
 }
 
 test "live: one publish fans out to two subscriptions" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -291,7 +291,7 @@ test "live: one publish fans out to two subscriptions" {
 }
 
 test "live: one connection consumes two subscriptions with separate credits" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()
@@ -362,7 +362,7 @@ test "live: one connection consumes two subscriptions with separate credits" {
 }
 
 test "live: credit bounds unacked deliveries and ack returns credit" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let found_target = test_target()
         let .Some(target) = found_target else {
             assert found_target.is_none()

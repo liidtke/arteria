@@ -52,15 +52,8 @@ priv struct Flush {
 pub struct FlushJob {
     pub id: u64,
     pub fds: Vec<i32>,
-}
-
-/// The flusher's answer to a `FlushJob`: per descriptor, in order, `.None` or why its fsync
-/// failed, and how long the whole flush took.
-@derive(Eq, Show)
-pub struct FlushDone {
-    pub id: u64,
-    pub failures: Vec<Option<str>>,
-    pub micros: u64 = 0,
+    /// Due auxiliary descriptor syncs merged into this flush: `(aux job id, fds)`.
+    pub aux: Vec<(u64, Vec<i32>)> = [],
 }
 
 /// An fsync or directory sync that runs on the flush thread beside the topic flushes.
@@ -78,6 +71,16 @@ pub enum AuxJob {
 pub struct AuxDone {
     pub id: u64,
     pub failures: Vec<Option<str>>,
+    pub micros: u64 = 0,
+}
+
+/// The flusher's answer to a `FlushJob`: per descriptor, in order, `.None` or why its fsync
+/// failed, the answers for any piggybacked auxiliary syncs, and how long the whole flush took.
+@derive(Eq, Show)
+pub struct FlushDone {
+    pub id: u64,
+    pub failures: Vec<Option<str>>,
+    pub aux: Vec<AuxDone> = [],
     pub micros: u64 = 0,
 }
 
@@ -355,6 +358,8 @@ pub struct Broker {
     /// The flush the flusher runs now, if any (`settle_async`, `flushed`).
     priv flushing: Option<Flush>,
     priv next_flush: u64,
+    /// Messages in the last group flush's pending batch, for the server's burst micro-linger.
+    priv last_flush_msgs: u64,
     /// Auxiliary fsyncs queued for the flusher, and the state of those it is running.
     priv aux_jobs: Vec<AuxJob>,
     priv next_aux: u64,

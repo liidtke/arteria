@@ -4,7 +4,7 @@ priv fn msg(key: str, i: u64) -> arteria.wire.Message {
     arteria.wire.Message { topic: "T", key: key.clone(), id: arteria.wire.Id { hi: 0, lo: i }, body: std.bytes.of_str("m$i") }
 }
 
-test "one key always lands in one partition; no key spreads round-robin" {
+test "one key always lands in one partition; no key sticks per write and rotates" {
     provide { std.sim.SimDisk, std.sys.SimFs } {
         let t = Topic.open("/data", "PaymentConfirmed", 4, Options {})?
         let first = t.append(0, msg("org-2", 0))?
@@ -16,8 +16,13 @@ test "one key always lands in one partition; no key spreads round-robin" {
         let back = t.read_from(first.partition, 0, 100, 0)?
         assert back.len() == 20 && back[19].body == std.bytes.of_str("m19")
         let seen: Set<u16> = []
-        for i in 0..4 {
-            let _ = seen.insert(t.append(0, msg("", i))?.partition)
+        for b in 0..4 {
+            let p = t.append(0, msg("", b * 4))?.partition
+            for j in 1..4 {
+                assert t.append(0, msg("", b * 4 + j))?.partition == p
+            }
+            assert t.write_pending().is_empty()
+            let _ = seen.insert(p)
         }
         assert seen.len() == 4
         t.close()
@@ -207,7 +212,13 @@ test "topics flush together on pool threads on the real file system" {
         for n in ["A", "B", "C", "D"] {
             topics.push(Topic.open(tmp.path(), n, 2, Options {})?)
         }
-        for i in 0..40 {
+        for i in 0..20 {
+            let _ = topics[i % 4].append(0, msg("", i))?
+        }
+        for t in 0..4 {
+            assert topics[t].write_pending().is_empty()
+        }
+        for i in 20..40 {
             let _ = topics[i % 4].append(0, msg("", i))?
         }
         let which: Vec<u64> = [0, 1, 2, 3]

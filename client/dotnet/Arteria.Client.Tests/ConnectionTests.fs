@@ -292,6 +292,67 @@ let ``Client rotates to another node when the first sends CLOSE(Busy)`` () =
   }
 
 [<Test>]
+let ``AckAsync batches concurrent acks into multi-tag frames`` () =
+  task {
+    let listener, port = startListener ()
+    let acks = ResizeArray<uint64 list>()
+    let received = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let broker =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          tcp.NoDelay <- true
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readFrame stream inbox MaxPreauthFrame
+
+          do!
+            writeFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+
+          let mutable total = 0
+
+          while total < 20 do
+            let! f = readFrame stream inbox 1_048_576u
+
+            match f.body with
+            | Ack tags ->
+              acks.Add(List.ofSeq tags)
+              total <- total + tags.Length
+            | _ -> ()
+
+          received.TrySetResult() |> ignore
+        finally
+          listener.Stop()
+      }
+
+    let c =
+      new ArteriaClient(
+        { ClientOptions.Default with
+            connection =
+              { ConnectionOptions.Default with
+                  host = "127.0.0.1"
+                  port = port
+                  name = "ack-batch-test"
+                  token = "test" } }
+      )
+
+    do! c.StartAsync(TimeSpan.FromSeconds 5.0)
+    let tasks = [ for i in 1 .. 20 -> c.AckAsync(uint64 i) ]
+    do! Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! received.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(acks.Count, Is.LessThan(20))
+    let all = acks |> Seq.collect id |> Seq.sort |> List.ofSeq
+    Assert.That((all = [ 1UL .. 20UL ]), Is.True)
+    do! c.DisposeAsync()
+    do! broker.WaitAsync(TimeSpan.FromSeconds 5.0)
+  }
+
+[<Test>]
 let ``DeclareTopicAsync sends min_age_ms and DeclareSubscriptionAsync accepts a sequence`` () =
   task {
     let listener, port = startListener ()

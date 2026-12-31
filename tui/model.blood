@@ -76,6 +76,8 @@ priv struct SubRow {
 struct App {
     admin: str,
     token: str,
+    ca: str = "",
+    server_name: str = "",
     tab: Tab = .Overview,
     width: u64 = 80,
     height: u64 = 24,
@@ -126,7 +128,7 @@ priv const CONSOLE_MAX_HISTORY: u64 = 200
 // ---- admin data ----
 
 /// The list at `path`; a failure names `label`, the panel it was for.
-priv fn fetch_json<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Vec<T> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { arteria.cli.CliError } {
+priv fn fetch_json<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Vec<T> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { arteria.cli.CliError } {
     try { arteria.cli.decode_json<Vec<T>>(arteria.cli.admin_ok(a, "GET", path)?)? } catch { arteria.cli.CliError { text } => fail arteria.cli.CliError { text: "$label: $text" } }
 }
 
@@ -138,7 +140,7 @@ priv struct RefreshSnapshot {
     logs: Vec<arteria.cli.LogEntry>,
 }
 
-priv fn fetch_panel<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Result<Vec<T>, str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn fetch_panel<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str) -> Result<Vec<T>, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
     let got: Result<Vec<T>, arteria.cli.CliError> = try fetch_json<T>(a, path, label)
     match got {
         .Ok(v) => .Ok(move v),
@@ -148,7 +150,7 @@ priv fn fetch_panel<T: std.Json>(a: arteria.cli.AdminAuth, path: str, label: str
 
 /// Fetches one snapshot of every panel, returning `.None` once `stop` is set so a slow admin
 /// server cannot keep a background poller alive after the dashboard exits.
-priv fn fetch_snapshot(auth: arteria.cli.AdminAuth, stop: std.sync.Atomic<bool>) -> Option<Result<RefreshSnapshot, str>> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn fetch_snapshot(auth: arteria.cli.AdminAuth, stop: std.sync.Atomic<bool>) -> Option<Result<RefreshSnapshot, str>> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
     if stop.load(std.sync.Ordering.Acquire) { return .None }
     let topics = match fetch_panel<arteria.cli.TopicInfo>(auth, "/api/topics", "topics") {
         .Ok(v) => move v,

@@ -251,13 +251,13 @@ public static class WireCodec
         return bytes;
     }
 
-    public static int? FrameLen(byte[] buf, int count, uint maxFrame)
+    public static int? FrameLenAt(byte[] buf, int offset, int length, uint maxFrame)
     {
-        if (count < 4)
+        if (length < 4)
         {
             return null;
         }
-        var len = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(0, 4));
+        var len = BinaryPrimitives.ReadUInt32BigEndian(buf.AsSpan(offset, 4));
         if (len < 5)
         {
             throw new WireException(Code.Protocol, $"frame length {len} is below 5");
@@ -271,8 +271,11 @@ public static class WireCodec
             throw new WireException(Code.TooLarge, $"frame length {len} is too large");
         }
         var total = (int)len + 4;
-        return count < total ? null : total;
+        return length < total ? null : total;
     }
+
+    public static int? FrameLen(byte[] buf, int count, uint maxFrame) =>
+        FrameLenAt(buf, 0, count, maxFrame);
 
     public static Frame DecodeAt(byte[] buf, int offset, int length)
     {

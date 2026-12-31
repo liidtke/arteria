@@ -25,6 +25,10 @@ priv fn cli_err(text: str) -> CliError {
 pub struct AdminAuth {
     pub admin: str,
     pub token: str,
+    /// PEM trust anchors for `https://` admin addresses; empty uses the system trust store.
+    pub ca: str = "",
+    /// Certificate server name for `https://` when it differs from the address host.
+    pub server_name: str = "",
 }
 
 priv fn ms_timespec(ms: u64) -> std.os.Timespec {
@@ -60,9 +64,8 @@ priv fn raw_close(fd: i32) needs { std.sys.Net } {
     std.sys.Net.close_quiet(move f)
 }
 
-priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, writable: bool) -> bool needs { std.sys.Poll } {
+priv fn watch_interest(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest) -> bool needs { std.sys.Poll } {
     let token = std.sys.Token { raw: 1 }
-    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
     try {
         std.sys.Poll.modify(mut poll, fd, token, interest)?
         true
@@ -76,47 +79,318 @@ priv fn watch_fd(mut poll: std.sys.Poller, fd: i32, writable: bool) -> bool need
     }
 }
 
-priv fn wait_io(mut poll: std.sys.Poller, fd: i32, writable: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
-    if !watch_fd(mut poll, fd, writable) { return false }
+priv fn wait_ready(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    if !watch_interest(mut poll, fd, interest) { return false }
     let ready = Vec.with_capacity(1)
     loop {
         let now = std.sys.Clock.now()
         if now >= deadline_ns { return false }
+        ready.clear()
         let got: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut ready, .Some(deadline_ns - now))
-        if got is .Err(_) { return false }
-        for ev in ready {
-            if ev.error { return false }
-            if writable && ev.writable { return true }
-            if !writable && ev.readable { return true }
+        match got {
+            .Err(_) => return false,
+            .Ok(n) => if n > 0 { return true },
         }
-        continue
+        if poll.was_interrupted() { continue }
+        if std.sys.Clock.now() >= deadline_ns { return false }
     }
+    false
+}
+
+priv fn wait_io(mut poll: std.sys.Poller, fd: i32, writable: bool, deadline_ns: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let interest = if writable { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    wait_ready(mut poll, fd, interest, deadline_ns)
 }
 
 priv fn expiry_why(deadline_ns: u64) -> str needs { std.sys.Clock } {
     if std.sys.Clock.now() >= deadline_ns { "timed out" } else { "socket error" }
 }
 
+@derive(Eq, Show)
+priv struct AdminTarget {
+    priv host: str,
+    priv port: u16,
+    priv tls: bool,
+}
+
+priv fn parse_admin_target(text: str) -> AdminTarget fails { CliError } {
+    let raw: view str = text.trim()
+    if raw.is_empty() { fail cli_err("--admin address is empty") }
+    let tls = false
+    let rest: view str = raw
+    if raw.starts_with("https://") {
+        tls = true
+        rest = raw[8..]
+    } else if raw.starts_with("http://") {
+        rest = raw[7..]
+    }
+    if rest.starts_with("[") {
+        let close = (try rest.find("]:")).ok() ?? fail cli_err("--admin must be [IPV6]:PORT")
+        let host: str = rest[1..close].clone()
+        let port_text: str = rest[close + 2..].clone()
+        let port = std.num.parse_u64(port_text) ?? fail cli_err("--admin must be ADDR:PORT")
+        if port == 0 || port > 65535 || host.is_empty() { fail cli_err("--admin must be ADDR:PORT") }
+        return AdminTarget { host, port: port.to_u16(), tls }
+    }
+    let colon = (try rest.rfind(":")).ok() ?? fail cli_err("--admin must be ADDR:PORT")
+    let host: str = rest[0..colon].clone()
+    let port_text: str = rest[colon + 1..].clone()
+    let port = std.num.parse_u64(port_text) ?? fail cli_err("--admin must be ADDR:PORT")
+    if port == 0 || port > 65535 || host.is_empty() { fail cli_err("--admin must be ADDR:PORT") }
+    AdminTarget { host, port: port.to_u16(), tls }
+}
+
+priv fn admin_addrs(t: AdminTarget) -> Vec<std.sys.SocketAddr> needs { std.sys.Dns } fails { CliError } {
+    let host_port = if t.host.contains(":") { "[${t.host}]:${t.port}" } else { "${t.host}:${t.port}" }
+    match (try std.sys.SocketAddr.parse(host_port)) {
+        .Ok(addr) => return [addr],
+        .Err(_) => (),
+    }
+    let hosts: Vec<str> = try { std.sys.Dns.resolve(t.host)? } catch {
+        e => fail cli_err("cannot resolve admin host ${t.host}: ${std.text.show(e)}"),
+    }
+    match (try std.sys.SocketAddr.from_dns(hosts, t.port)) {
+        .Ok(addrs) => if addrs.is_empty() { fail cli_err("no addresses for ${t.host}") } else { addrs },
+        .Err(_) => fail cli_err("resolver returned an invalid address for ${t.host}"),
+    }
+}
+
+priv fn load_roots(ca: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { CliError } {
+    if ca.is_empty() {
+        let roots: tls.TrustStore = try { tls.TrustStore.system()? } catch {
+            e => fail cli_err("cannot load system TLS trust store: ${std.text.show(e)}"),
+        }
+        return roots
+    }
+    let pem: Vec<u8> = try { std.sys.Fs.read(ca)? } catch {
+        e => fail cli_err("cannot read TLS CA file $ca: ${std.text.show(e)}"),
+    }
+    let roots: tls.TrustStore = try { tls.TrustStore.from_pem(pem.view_of())? } catch {
+        e => fail cli_err("invalid TLS CA file $ca: ${std.text.show(e)}"),
+    }
+    roots
+}
+
+priv fn tls_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { return .None }
+    let seed: [u8; 32] = [0; 32]
+    std.slice.copy_bytes(mut seed, raw.view_of())
+    .Some(seed)
+}
+
+priv struct TlsAdminConn {
+    priv stream: tls.io.Stream,
+    priv poll: std.sys.Poller,
+}
+
+priv fn tls_admin_write_step(mut t: TlsAdminConn, chunk: [u8]) -> Result<Option<u64>, str> needs { std.sys.Net, tls.Tls } {
+    let cur = move t.stream
+    let (next, flow) = cur.write(chunk)
+    t.stream = next
+    match move flow {
+        .Moved { n } => .Ok(.Some(n)),
+        .Blocked => .Ok(.None),
+        .Ended => .Err("TLS stream ended while writing"),
+        .Failed { error } => .Err(std.text.show(error)),
+    }
+}
+
+priv fn tls_admin_write_all(mut t: TlsAdminConn, data: [u8], deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let at: u64 = 0
+    loop {
+        if std.sys.Clock.now() >= deadline_ns { break .Err("admin request timed out") }
+        if at == data.len() {
+            let flushed = t.stream.flush()
+            match move flushed {
+                .Done => break .Ok(()),
+                .Pending => {
+                    if !wait_ready(mut t.poll, t.stream.borrow_fd().raw_fd(), std.sys.Interest.of(.Writable), deadline_ns) { break .Err("admin request timed out") }
+                },
+                .Failed { error } => break .Err(std.text.show(error)),
+            }
+        } else {
+            let chunk = std.num.min(16_384, data.len() - at)
+            match move tls_admin_write_step(mut t, data[at..at + chunk]) {
+                .Err(e) => break .Err(e.clone()),
+                .Ok(.Some(n)) => { at += n },
+                .Ok(.None) => {
+                    if !wait_ready(mut t.poll, t.stream.borrow_fd().raw_fd(), std.sys.Interest.of(.Writable), deadline_ns) { break .Err("admin request timed out") }
+                },
+            }
+        }
+    }
+}
+
+priv fn tls_admin_read_all(mut t: TlsAdminConn, mut out: std.bytes.Bytes, deadline_ns: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    loop {
+        if std.sys.Clock.now() >= deadline_ns { break .Err("admin response timed out") }
+        let cur = move t.stream
+        let (next, flow) = cur.read(mut out)
+        t.stream = next
+        match move flow {
+            .Moved { .. } => continue,
+            .Ended => break .Ok(()),
+            .Blocked => {
+                let interest = if t.stream.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                };
+                if !wait_ready(mut t.poll, t.stream.borrow_fd().raw_fd(), interest, deadline_ns) { break .Err("admin response timed out") }
+            },
+            .Failed { error } => break .Err(std.text.show(error)),
+        }
+    }
+}
+
+priv fn tls_admin_open(a: AdminAuth, target: AdminTarget, fd: i32) -> Result<TlsAdminConn, CliError> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
+    let owned = std.os.from_raw(fd)
+    let nb: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(owned, true)
+    if nb is .Err(e) { std.sys.Net.close_quiet(move owned); return .Err(cli_err("cannot configure admin connection: ${std.text.show(e)}")) }
+    let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
+    let poll = match move opened {
+        .Ok(p) => p,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move owned)
+            return .Err(cli_err("cannot wait on the admin server: ${std.text.show(e)}"))
+        },
+    }
+    let seed = match tls_seed() {
+        .Some(s) => s,
+        .None => {
+            std.sys.Net.close_quiet(move owned)
+            std.sys.Poll.close(mut poll) ?? ()
+            return .Err(cli_err("no random source for the TLS handshake"))
+        },
+    }
+    let host = if a.server_name.is_empty() { target.host.clone() } else { a.server_name.clone() }
+    let name_res: Result<tls.ServerName, tls.BadServerName> = try { .Ok(tls.ServerName.parse(host)?) } catch { e => .Err(e) }
+    let server_name = match move name_res {
+        .Ok(n) => n,
+        .Err(_) => {
+            std.sys.Net.close_quiet(move owned)
+            std.sys.Poll.close(mut poll) ?? ()
+            return .Err(cli_err("invalid TLS server name '$host'"))
+        },
+    }
+    let roots_res: Result<tls.TrustStore, CliError> = try { .Ok(load_roots(a.ca)?) } catch { e => .Err(e) }
+    let roots = match move roots_res {
+        .Ok(r) => r,
+        .Err(e) => {
+            std.sys.Net.close_quiet(move owned)
+            std.sys.Poll.close(mut poll) ?? ()
+            return .Err(e)
+        },
+    }
+    let cfg = tls.ClientConfig { server_name, roots, alpn: [], sig_schemes: [], groups: [] }
+    let initial_res: Result<tls.io.Handshake, tls.Error> = try { .Ok(tls.io.Handshake.client_manual(move cfg, move owned, seed, std.sys.Clock.wall())?) } catch { e => .Err(e) }
+    std.mem.volatile_zero(mut seed)
+    let initial = match move initial_res {
+        .Ok(hs) => hs,
+        .Err(e) => {
+            std.sys.Poll.close(mut poll) ?? ()
+            return .Err(cli_err("TLS handshake failed: ${std.text.show(e)}"))
+        },
+    }
+    let deadline = std.u64.saturating_add(std.sys.Clock.now(), EXCHANGE_TIMEOUT_MS * 1_000_000)
+    let raw = fd
+    loop (hs: tls.io.Handshake = initial) {
+        if std.sys.Clock.now() >= deadline {
+            hs.close()
+            std.sys.Poll.close(mut poll) ?? ()
+            return .Err(cli_err("TLS handshake timed out"))
+        }
+        let step: Result<tls.io.Drive, tls.Error> = try { .Ok(hs.advance()?) } catch { e => .Err(e) }
+        let drive = match move step {
+            .Ok(d) => d,
+            .Err(e) => {
+                std.sys.Poll.close(mut poll) ?? ()
+                return .Err(cli_err("TLS handshake failed: ${std.text.show(e)}"))
+            },
+        }
+        match move drive {
+            .Open { stream } => break .Ok(TlsAdminConn { stream, poll }),
+            .Waiting { hs: next } => {
+                let interest = if next.wants_write() { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+                if !wait_ready(mut poll, raw, interest, deadline) {
+                    next.close()
+                    std.sys.Poll.close(mut poll) ?? ()
+                    return .Err(cli_err("TLS handshake timed out"))
+                }
+                continue(next)
+            },
+        }
+    }
+}
+
+priv fn build_request(a: AdminAuth, target: AdminTarget, method: str, target_path: str) -> str {
+    let host = if target.host.contains(":") { "[${target.host}]:${target.port}" } else { "${target.host}:${target.port}" }
+    let auth = if a.token.is_empty() { "" } else { "Authorization: Bearer ${a.token}\r\n" }
+    "$method $target_path HTTP/1.1\r\nHost: $host\r\n${auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+}
+
+priv fn parse_response(got: std.bytes.Bytes) -> (u16, str) fails { CliError } {
+    let text = std.text.from_utf8_lossy(got)
+    let head_end = (try text.find("\r\n\r\n")).ok() ?? fail cli_err("the admin server sent no HTTP response")
+    let status_line = text[0..head_end].clone().split("\r\n")[0].clone()
+    let parts = status_line.split(" ")
+    let status = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0
+    (status.to_u16(), text[head_end + 4..].clone())
+}
+
 /// Status code and body of one HTTP exchange with the admin server.
-priv fn admin_exchange(a: AdminAuth, method: str, target: str) -> (u16, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
-    let admin = a.admin
-    let addr = std.sys.SocketAddr.parse(admin) ?? fail cli_err("--admin must be IP:PORT, not $admin")
-    let dialed: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addr, .Some(ms_timespec(CONNECT_TIMEOUT_MS)))
-    let fd = match move dialed {
-        .Ok(f) => std.os.into_raw(move f),
-        .Err(e) => fail cli_err("cannot reach the admin server at $admin: ${std.text.show(e.kind)}"),
+priv fn admin_exchange(a: AdminAuth, method: str, target: str) -> (u16, str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { CliError } {
+    let t = parse_admin_target(a.admin)?
+    let addrs = admin_addrs(t)?
+    let last_why = "no addresses"
+    let fd_owned: std.os.Fd = loop (i: u64 = 0) {
+        if i >= addrs.len() { fail cli_err("cannot reach the admin server at ${a.admin}: $last_why") }
+        let dialed: Result<std.os.Fd, std.sys.IoError> = try std.sys.Net.connect(addrs[i], .Some(ms_timespec(CONNECT_TIMEOUT_MS)))
+        match move dialed {
+            .Ok(f) => break f,
+            .Err(e) => {
+                last_why = std.text.show(e)
+                continue(i + 1)
+            },
+        }
+    }
+    let fd = std.os.into_raw(move fd_owned)
+    if t.tls {
+        let opened: Result<TlsAdminConn, CliError> = tls_admin_open(a, t, fd)
+        let conn = match move opened {
+            .Ok(c) => c,
+            .Err(e) => fail e,
+        }
+        defer {
+            conn.stream.close()
+            std.sys.Poll.close(mut conn.poll) ?? ()
+        }
+        let deadline = std.u64.saturating_add(std.sys.Clock.now(), EXCHANGE_TIMEOUT_MS * 1_000_000)
+        let req = build_request(a, t, method, target)
+        let req_buf = std.bytes.Bytes.new()
+        req_buf.push_str(req)
+        let sent = tls_admin_write_all(mut conn, req_buf.view_of(), deadline)
+        if sent is .Err(why) { fail cli_err("admin request $why") }
+        let got = std.bytes.Bytes.new()
+        let read = tls_admin_read_all(mut conn, mut got, deadline)
+        match move read {
+            .Ok(_) => {},
+            .Err(why) => fail cli_err("admin response $why"),
+        }
+        return parse_response(got)?
     }
     defer raw_close(fd)
     let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let poll = match move opened {
         .Ok(p) => p,
-        .Err(e) => fail cli_err("cannot wait on the admin server at $admin: ${std.text.show(e)}"),
+        .Err(e) => fail cli_err("cannot wait on the admin server at ${a.admin}: ${std.text.show(e)}"),
     }
     defer { std.sys.Poll.close(mut poll) ?? () }
     if raw_set_nonblocking(fd, true) is .Err(e) { fail cli_err("admin request failed: ${std.text.show(e)}") }
     let deadline = std.u64.saturating_add(std.sys.Clock.now(), EXCHANGE_TIMEOUT_MS * 1_000_000)
-    let auth = if a.token.is_empty() { "" } else { "Authorization: Bearer ${a.token}\r\n" }
-    let req = "$method $target HTTP/1.1\r\nHost: $admin\r\n${auth}Content-Length: 0\r\nConnection: close\r\n\r\n"
+    let req = build_request(a, t, method, target)
     let tx = std.bytes.Bytes.new()
     tx.push_str(req)
     let sent = loop (at: u64 = 0) {
@@ -144,12 +418,7 @@ priv fn admin_exchange(a: AdminAuth, method: str, target: str) -> (u16, str) nee
         }
     }
     if !read_ok { fail cli_err("admin response ${expiry_why(deadline)}") }
-    let text = std.text.from_utf8_lossy(got)
-    let head_end = (try text.find("\r\n\r\n")).ok() ?? fail cli_err("the admin server sent no HTTP response")
-    let status_line = text[0..head_end].clone().split("\r\n")[0].clone()
-    let parts = status_line.split(" ")
-    let status = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0
-    (status.to_u16(), text[head_end + 4..].clone())
+    parse_response(got)?
 }
 
 /// `body` when `status` is 200; otherwise the server's answer as the error.
@@ -159,7 +428,7 @@ priv fn expect_ok(status: u16, body: str) -> str fails { CliError } {
 }
 
 /// The body of `method target`, which the server must answer with 200.
-pub fn admin_ok(a: AdminAuth, method: str, target: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
+pub fn admin_ok(a: AdminAuth, method: str, target: str) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { CliError } {
     let (status, body) = admin_exchange(a, method, target)?
     expect_ok(status, body)?
 }

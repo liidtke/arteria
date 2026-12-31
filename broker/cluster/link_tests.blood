@@ -27,7 +27,7 @@ test "a link says HELLO with the peer bit and opens on WELCOME" {
     assert l.phase == .Greeting
     feed(mut l, welcome(arteria.wire.FEATURE_PEER), 1)?
     feed(mut l, .PeerBlocked(3), 0)?
-    let got = l.receive(1_114_112, 10)
+    let got = l.receive_fast(1_114_112, 10, { _, _, _ => {} })
     assert got.opened && got.failure.is_none()
     assert l.phase == .Up
     assert got.frames.len() == 1 && got.frames[0].body == arteria.wire.Body.PeerBlocked(3)
@@ -37,21 +37,21 @@ test "a link refuses a node that does not take peers or refuses the token" {
     let l = Link.new(1)
     l.opened(7, true, "a", "secret", 0)
     feed(mut l, welcome(0), 1)?
-    assert l.receive(1_114_112, 0).failure.unwrap_or("").contains("peer")
+    assert l.receive_fast(1_114_112, 0, { _, _, _ => {} }).failure.unwrap_or("").contains("peer")
     let m = Link.new(1)
     m.opened(8, true, "a", "wrong", 0)
     feed(mut m, .Error { code: .Denied, text: "no" }, 1)?
-    assert m.receive(1_114_112, 0).failure.unwrap_or("").contains("refused")
+    assert m.receive_fast(1_114_112, 0, { _, _, _ => {} }).failure.unwrap_or("").contains("refused")
 }
 
 test "a link answers pings, pings when idle and fails after three silent beats" {
     let l = Link.new(1)
     l.opened(7, true, "a", "s", 0)
     feed(mut l, welcome(arteria.wire.FEATURE_PEER), 1)?
-    let _ = l.receive(1_114_112, 0)
+    let _ = l.receive_fast(1_114_112, 0, { _, _, _ => {} })
     let _ = sent(mut l)?
     feed(mut l, .Ping, 0)?
-    let got = l.receive(1_114_112, 0)
+    let got = l.receive_fast(1_114_112, 0, { _, _, _ => {} })
     assert got.frames.is_empty()
     assert sent(mut l)?[0].body == arteria.wire.Body.Pong
     assert l.tick(1000, 5000, 999_000_000).is_none()
@@ -59,6 +59,42 @@ test "a link answers pings, pings when idle and fails after three silent beats" 
     assert l.tick(1000, 5000, 1_000_000_000).is_none()
     assert sent(mut l)?[0].body == arteria.wire.Body.Ping
     assert l.tick(1000, 5000, 3_000_000_000) == .Some("heartbeat timeout")
+}
+
+test "an up link hands a raw peer deliver to the fast callback without decoding it" {
+    let l = Link.new(1)
+    l.opened(7, true, "a", "s", 0)
+    let delivery = arteria.wire.Delivery {
+        tag: 123,
+        subscription: "sub",
+        topic: "evt",
+        partition: 2,
+        offset: 9,
+        attempt: 1,
+        timestamp_ms: 1_000,
+        id: arteria.wire.Id { hi: 1, lo: 2 },
+        key: "k",
+        headers: [],
+        body: std.bytes.of_str("body"),
+    }
+    let raw = std.bytes.Bytes.new()
+    arteria.wire.encode(arteria.wire.Frame { corr: 5, body: .PeerDeliver { consumer: 42, delivery: delivery.clone() } }, mut raw)?
+    feed(mut l, welcome(arteria.wire.FEATURE_PEER), 1)?
+    l.inbox.push_bytes(raw.view_of())
+    feed(mut l, .PeerBlocked(9), 0)?
+    let consumer: u32 = 0
+    let remote_tag: u64 = 0
+    let copied = std.bytes.Bytes.new()
+    let got = l.receive_fast(1_114_112, 10, { frame, cid, tag =>
+        consumer = cid
+        remote_tag = tag
+        copied.push_bytes(frame)
+    })
+    assert got.opened && got.failure.is_none()
+    assert consumer == 42 && remote_tag == 123
+    assert copied.len() == raw.len() && copied.view_of() == raw.view_of()
+    // Non-delivery frames still go through normal decoding in the same batch.
+    assert got.frames.len() == 1 && got.frames[0].body == arteria.wire.Body.PeerBlocked(9)
 }
 
 test "a handshake has a deadline and a reset backs off" {

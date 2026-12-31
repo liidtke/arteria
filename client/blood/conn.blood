@@ -17,8 +17,10 @@ priv const READ_TOKEN: u64 = 1
 
 /// An open connection. Close it with `Conn.close`.
 pub linear struct Conn {
-    priv fd: std.os.Fd,
+    priv fd: i32,
     priv poll: std.sys.Poller,
+    priv tls: Option<tls.io.Stream>,
+    priv tls_mode: bool,
     priv rx: std.bytes.Bytes,
     /// Consumed bytes still at the front of `rx`; compacted before `recv_upto`.
     priv rx_pos: u64,
@@ -31,6 +33,56 @@ pub linear struct Conn {
     priv next_corr: u32,
     priv session: Session,
     priv broken: bool,
+}
+
+priv fn raw_close(fd: i32) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+}
+
+priv fn raw_recv(fd: i32, mut into: std.bytes.Bytes, max: u64) -> Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r = try std.sys.Net.recv_upto(f, mut into, max)
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn raw_send_all(fd: i32, data: [u8]) -> Result<(), std.sys.IoError> needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r: Result<(), std.sys.IoError> = try {
+        std.sys.Net.send(f, data)?
+        .Ok(())
+    } catch { err => .Err(err) }
+    let _ = std.os.into_raw(move f)
+    r
+}
+
+priv fn tls_err_text(err: tls.Error) -> str {
+    std.text.show(err)
+}
+
+priv fn tls_seed() -> Option<[u8; 32]> needs { std.sys.Random } {
+    let raw: Vec<u8> = try { std.sys.Random.bytes(32)? } catch { std.os.Errno { .. } => return .None }
+    defer std.crypto.Wipe.wipe_in_place(mut raw)
+    if raw.len() != 32 { return .None }
+    let seed: [u8; 32] = [0; 32]
+    std.slice.copy_bytes(mut seed, raw.view_of())
+    .Some(seed)
+}
+
+priv fn load_roots(ca_path: str) -> tls.TrustStore needs { std.sys.Fs, std.sys.TlsRoots } fails { Error } {
+    if ca_path.is_empty() {
+        let store: tls.TrustStore = try { tls.TrustStore.system()? } catch {
+            err => fail Error.Io("cannot load system TLS trust store: ${std.text.show(err)}"),
+        }
+        return store
+    }
+    let content: Vec<u8> = try { std.sys.Fs.read(ca_path)? } catch {
+        e => fail Error.Io("cannot read TLS CA file $ca_path: ${std.text.show(e)}"),
+    }
+    let store: tls.TrustStore = try { tls.TrustStore.from_pem(content.view_of())? } catch {
+        err => fail Error.Config("TLS CA file $ca_path: ${std.text.show(err)}"),
+    }
+    store
 }
 
 priv fn timespec(ms: u64) -> Option<std.os.Timespec> {
@@ -73,30 +125,157 @@ priv fn connect_fd(node: Address, cfg: Config) -> std.os.Fd needs { std.sys.Net,
     fail Error.Io("cannot connect to ${Address.text(node)}: $last")
 }
 
-/// Connects to `node`, sends `HELLO` and waits for `WELCOME`.
-pub fn Conn.open(node: Address, cfg: Config) -> Conn
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock }
+priv fn deadline_after(ms: u64) -> u64 needs { std.sys.Clock } {
+    if ms == 0 { return std.u64.MAX }
+    std.u64.saturating_add(std.sys.Clock.now(), std.u64.saturating_mul(ms, 1_000_000))
+}
+
+priv fn deadline_left(deadline: u64) -> Option<u64> needs { std.sys.Clock } {
+    if deadline == std.u64.MAX { return .None }
+    let now = std.sys.Clock.now()
+    if now >= deadline { return .Some(0) }
+    .Some(deadline - now)
+}
+
+priv fn wait_fd(mut poll: std.sys.Poller, fd: i32, interest: std.sys.Interest, deadline: u64) -> Result<bool, std.sys.IoError> needs { std.sys.Poll, std.sys.Clock } {
+    let token = std.sys.Token { raw: READ_TOKEN }
+    let modified: Result<(), std.sys.IoError> = try std.sys.Poll.modify(mut poll, fd, token, interest)
+    match modified {
+        .Err(e) => return .Err(e),
+        .Ok(_) => (),
+    }
+    let events = Vec.with_capacity(1)
+    loop {
+        let wait_ns: Option<u64> = match deadline_left(deadline) {
+            .Some(0) => return .Ok(false),
+            .Some(ns) => .Some(ns),
+            .None => .None,
+        }
+        events.clear()
+        let ready: Result<u64, std.sys.IoError> = try std.sys.Poll.wait(mut poll, mut events, wait_ns)
+        match ready {
+            .Err(e) => return .Err(e),
+            .Ok(n) => if n > 0 { return .Ok(true) },
+        }
+        if poll.was_interrupted() { continue }
+        if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline { return .Ok(false) }
+    }
+    .Ok(false)
+}
+
+priv fn run_tls_handshake(
+    mut poll: std.sys.Poller,
+    fd: i32,
+    node: Address,
+    cfg: Config,
+) -> tls.io.Stream
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
     fails { Error }
 {
-    let fd = connect_fd(node, cfg)?
+    let owned = std.os.from_raw(fd)
+    let nonblocking: Result<(), std.sys.IoError> = try std.sys.Net.set_nonblocking(owned, true)
+    if nonblocking is .Err(e) {
+        std.sys.Net.close_quiet(move owned)
+        fail Error.Io(std.text.show(e))
+    }
+    let host = if cfg.tls_server_name.is_empty() { node.host.clone() } else { cfg.tls_server_name.clone() }
+    let server_name: tls.ServerName = try { tls.ServerName.parse(host)? } catch {
+        _ => {
+            std.sys.Net.close_quiet(move owned)
+            fail Error.Config("invalid TLS server name '$host'")
+        },
+    }
+    let roots: tls.TrustStore = try { load_roots(cfg.tls_ca)? } catch {
+        err => {
+            std.sys.Net.close_quiet(move owned)
+            fail err
+        },
+    }
+    let seed: [u8; 32] = match tls_seed() {
+        .Some(s) => s,
+        .None => {
+            std.sys.Net.close_quiet(move owned)
+            fail Error.Io("no random source for the TLS handshake")
+        },
+    }
+    defer std.mem.volatile_zero(mut seed)
+    let tls_cfg: tls.ClientConfig = tls.ClientConfig { server_name, roots, alpn: [], sig_schemes: [], groups: [] }
+    let initial: tls.io.Handshake = try {
+        tls.io.Handshake.client_manual(move tls_cfg, move owned, seed, std.sys.Clock.wall())?
+    } catch {
+        err => fail Error.Io("TLS handshake failed: ${tls_err_text(err)}"),
+    }
+    std.mem.volatile_zero(mut seed)
+    let deadline = deadline_after(cfg.connect_timeout_ms)
+    loop (hs: tls.io.Handshake = initial) {
+        match deadline_left(deadline) {
+            .Some(0) => {
+                hs.close()
+                fail Error.Io("TLS handshake timed out")
+            },
+            _ => (),
+        }
+        let step: Result<tls.io.Drive, tls.Error> = try { .Ok(hs.advance()?) } catch { err => .Err(err) }
+        let drive: tls.io.Drive = match move step {
+            .Ok(d) => d,
+            .Err(err) => fail Error.Io("TLS handshake failed: ${tls_err_text(err)}"),
+        }
+        match move drive {
+            .Open { stream } => break stream,
+            .Waiting { hs: next } => {
+                let want = if next.wants_write() {
+                    std.sys.Interest.of(.Readable).with(.Writable)
+                } else {
+                    std.sys.Interest.of(.Readable)
+                };
+                let ready: Result<bool, std.sys.IoError> = wait_fd(mut poll, fd, want, deadline)
+                match move ready {
+                    .Err(e) => {
+                        next.close()
+                        fail Error.Io(std.text.show(e))
+                    },
+                    .Ok(false) => {
+                        next.close()
+                        fail Error.Io("TLS handshake timed out")
+                    },
+                    .Ok(true) => continue(next),
+                }
+            },
+        }
+    }
+}
+
+priv fn open_connection(node: Address, cfg: Config) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    fails { Error }
+{
+    let fd_owned = connect_fd(node, cfg)?
+    let raw = std.os.into_raw(move fd_owned)
     let opened: Result<std.sys.Poller, std.sys.IoError> = try std.sys.Poll.open()
     let poll = match opened {
         .Ok(p) => p,
         .Err(e) => {
-            std.sys.Net.close_quiet(move fd)
+            raw_close(raw)
             fail Error.Io(std.text.show(e))
         },
     }
-    let token = std.sys.Token { raw: READ_TOKEN }
-    let registered: Result<(), std.sys.IoError> = try std.sys.Poll.register_fd(mut poll, fd.borrow(), token, std.sys.Interest.of(.Readable))
+    let registered: Result<(), std.sys.IoError> = try {
+        std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: READ_TOKEN }, std.sys.Interest.of(.Readable))?
+        .Ok(())
+    } catch { err => .Err(err) }
     if registered is .Err(e) {
         std.sys.Poll.close(mut poll) ?? ()
-        std.sys.Net.close_quiet(move fd)
+        raw_close(raw)
         fail Error.Io(std.text.show(e))
     }
+    let stream_opt: Option<tls.io.Stream> = if cfg.tls {
+        .Some(run_tls_handshake(mut poll, raw, node, cfg)?)
+    } else { .None }
     let conn = Conn {
-        fd,
+        fd: raw,
         poll,
+        tls: stream_opt,
+        tls_mode: cfg.tls,
         rx: std.bytes.Bytes.with_capacity(READ_CHUNK),
         rx_pos: 0,
         tx: std.bytes.Bytes.with_capacity(READ_CHUNK),
@@ -118,6 +297,14 @@ pub fn Conn.open(node: Address, cfg: Config) -> Conn
     }
 }
 
+/// Connects to `node`, sends `HELLO` and waits for `WELCOME`.
+pub fn Conn.open(node: Address, cfg: Config) -> Conn
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls }
+    fails { Error }
+{
+    open_connection(node, cfg)?
+}
+
 pub fn Conn.session(conn: Conn) -> Session {
     conn.session
 }
@@ -137,8 +324,116 @@ priv fn next_corr(mut conn: Conn) -> u32 {
     conn.next_corr
 }
 
+@derive(Copy, Eq)
+priv enum TlsReadStep {
+    Moved(u64)
+    Blocked
+    Ended
+}
+
+priv fn tls_wants_write(conn: Conn) -> bool {
+    match conn.tls {
+        .Some(s) => s.wants_write(),
+        .None => false,
+    }
+}
+
+priv fn tls_write_chunk(mut conn: Conn, data: [u8]) -> Result<Option<u64>, Error> needs { std.sys.Net, tls.Tls } {
+    let held = std.mem.replace<Option<tls.io.Stream>>(mut conn.tls, .None)
+    let .Some(cur) = held else { return .Err(Error.Io("TLS stream missing")) }
+    let (next, flow) = cur.write(data)
+    let old = std.mem.replace<Option<tls.io.Stream>>(mut conn.tls, .Some(next))
+    match old {
+        .Some(dup) => dup.close(),
+        .None => (),
+    }
+    match move flow {
+        .Moved { n } => .Ok(.Some(n)),
+        .Blocked => .Ok(.None),
+        .Ended => .Err(Error.Io("TLS stream ended while writing")),
+        .Failed { error } => .Err(Error.Io(tls_err_text(error))),
+    }
+}
+
+priv fn tls_flush_stream(mut conn: Conn) -> Result<bool, Error> needs { std.sys.Net, tls.Tls } {
+    let held = std.mem.replace<Option<tls.io.Stream>>(mut conn.tls, .None)
+    let .Some(cur) = held else { return .Err(Error.Io("TLS stream missing")) }
+    let flushed = cur.flush()
+    let old = std.mem.replace<Option<tls.io.Stream>>(mut conn.tls, .Some(cur))
+    match old {
+        .Some(dup) => dup.close(),
+        .None => (),
+    }
+    match move flushed {
+        .Done => .Ok(true),
+        .Pending => .Ok(false),
+        .Failed { error } => .Err(Error.Io(tls_err_text(error))),
+    }
+}
+
+priv fn tls_read_step(mut conn: Conn) -> Result<TlsReadStep, Error> needs { std.sys.Net, tls.Tls } {
+    let held = std.mem.replace<Option<tls.io.Stream>>(mut conn.tls, .None)
+    let .Some(cur) = held else { return .Err(Error.Io("TLS stream missing")) }
+    let (next, flow) = cur.read(mut conn.rx)
+    let old = std.mem.replace<Option<tls.io.Stream>>(mut conn.tls, .Some(next))
+    match old {
+        .Some(dup) => dup.close(),
+        .None => (),
+    }
+    match move flow {
+        .Moved { n } => .Ok(.Moved(n)),
+        .Blocked => .Ok(.Blocked),
+        .Ended => .Ok(.Ended),
+        .Failed { error } => .Err(Error.Io(tls_err_text(error))),
+    }
+}
+
+priv fn wait_conn(mut conn: Conn, interest: std.sys.Interest, deadline: u64) -> Result<bool, Error> needs { std.sys.Poll, std.sys.Clock } {
+    let waited: Result<bool, std.sys.IoError> = wait_fd(mut conn.poll, conn.fd, interest, deadline)
+    match waited {
+        .Ok(b) => .Ok(b),
+        .Err(e) => .Err(Error.Io(std.text.show(e))),
+    }
+}
+
+priv fn tls_write_all_stream(mut conn: Conn, data: [u8], deadline: u64) -> Result<(), Error> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    let at: u64 = 0
+    loop {
+        if deadline != std.u64.MAX && std.sys.Clock.now() >= deadline {
+            break .Err(Error.Io("write timed out"))
+        }
+        if at == data.len() {
+            if !tls_wants_write(conn) { break .Ok(()) }
+            match move tls_flush_stream(mut conn) {
+                .Err(e) => break .Err(e.clone()),
+                .Ok(true) => continue,
+                .Ok(false) => {
+                    match move wait_conn(mut conn, std.sys.Interest.of(.Writable), deadline) {
+                        .Err(e) => break .Err(e.clone()),
+                        .Ok(false) => break .Err(Error.Io("write timed out")),
+                        .Ok(true) => continue,
+                    }
+                },
+            }
+        } else {
+            let chunk = std.num.min(16_384, data.len() - at)
+            match move tls_write_chunk(mut conn, data[at..at + chunk]) {
+                .Err(e) => break .Err(e.clone()),
+                .Ok(.Some(n)) => { at += n; continue },
+                .Ok(.None) => {
+                    match move wait_conn(mut conn, std.sys.Interest.of(.Writable), deadline) {
+                        .Err(e) => break .Err(e.clone()),
+                        .Ok(false) => break .Err(Error.Io("write timed out")),
+                        .Ok(true) => continue,
+                    }
+                },
+            }
+        }
+    }
+}
+
 priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
-    needs { std.sys.Net } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     if conn.broken { fail Error.Io("connection is closed") }
     conn.tx.clear()
@@ -147,7 +442,18 @@ priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
         conn.broken = true
         fail Error.Protocol("cannot encode frame: ${e.text}")
     }
-    let sent: Result<(), std.sys.IoError> = try std.sys.Net.send(conn.fd, conn.tx.view_of())
+    if conn.tls_mode {
+        let sent: Result<(), Error> = tls_write_all_stream(mut conn, conn.tx.view_of(), std.u64.MAX)
+        match sent {
+            .Ok(_) => {},
+            .Err(e) => {
+                conn.broken = true
+                fail e
+            },
+        }
+        return
+    }
+    let sent: Result<(), std.sys.IoError> = raw_send_all(conn.fd, conn.tx.view_of())
     match sent {
         .Ok(_) => {},
         .Err(e) => {
@@ -159,7 +465,7 @@ priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
 
 /// Sends `body` with `corr = 0`: the broker replies only on failure (stored in `take_error`).
 pub fn Conn.send(mut conn: Conn, move body: arteria.wire.Body)
-    needs { std.sys.Net } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     write_frame(mut conn, 0, move body)?
 }
@@ -202,8 +508,12 @@ priv fn wait_readable(mut conn: Conn, timeout_ns: Option<u64>) -> bool
 
 /// Reads one frame, waiting at most `timeout_ns`. Returns `None` on timeout.
 priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wire.Frame>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
+    let deadline: u64 = match timeout_ns {
+        .Some(ns) => std.u64.saturating_add(std.sys.Clock.now(), ns),
+        .None => std.u64.MAX,
+    }
     loop {
         let at = conn.rx_pos
         let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(conn.rx.view_of()[at..], conn.session.max_frame)
@@ -235,8 +545,39 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
                 fail Error.Protocol("bad frame header: ${e.text}")
             },
         }
+        if conn.tls_mode {
+            loop {
+                match move tls_read_step(mut conn) {
+                    .Ok(.Moved(_)) => break,
+                    .Ok(.Ended) => {
+                        conn.broken = true
+                        fail Error.Closed(0, "broker closed the connection")
+                    },
+                    .Ok(.Blocked) => {
+                        let interest = if tls_wants_write(conn) {
+                            std.sys.Interest.of(.Readable).with(.Writable)
+                        } else {
+                            std.sys.Interest.of(.Readable)
+                        };
+                        match move wait_conn(mut conn, interest, deadline) {
+                            .Ok(true) => continue,
+                            .Ok(false) => return .None,
+                            .Err(e) => {
+                                conn.broken = true
+                                fail e.clone()
+                            },
+                        }
+                    },
+                    .Err(e) => {
+                        conn.broken = true
+                        fail e.clone()
+                    },
+                }
+            }
+            continue
+        }
         if !wait_readable(mut conn, timeout_ns)? { return .None }
-        let got: Result<u64, std.sys.IoError> = try std.sys.Net.recv_upto(conn.fd, mut conn.rx, READ_CHUNK)
+        let got: Result<u64, std.sys.IoError> = raw_recv(conn.fd, mut conn.rx, READ_CHUNK)
         match got {
             .Ok(0) => {
                 conn.broken = true
@@ -254,7 +595,7 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
 /// Handles a frame with no matching pending request: answers broker `PING`s, buffers
 /// `DELIVER`s, records `corr = 0` broker errors and fails on `CLOSE`.
 priv fn unsolicited(mut conn: Conn, move frame: arteria.wire.Frame)
-    needs { std.sys.Net } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     let corr = frame.corr
     match move frame.body {
@@ -277,7 +618,7 @@ priv fn unsolicited(mut conn: Conn, move frame: arteria.wire.Frame)
 /// `Error.Broker`). Frames that arrive in between are pumped: `PING`s are answered and
 /// `DELIVER`s buffered for `next_delivery`.
 pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wire.Body
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     let corr = next_corr(mut conn)
     write_frame(mut conn, corr, move body)?
@@ -297,7 +638,7 @@ pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wir
 
 /// Sends `PING` and waits for `PONG`.
 pub fn Conn.ping(mut conn: Conn)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     match conn.request(.Ping)? {
         .Pong => {},
@@ -311,7 +652,7 @@ pub fn Conn.ping(mut conn: Conn)
 /// The next `DELIVER`, buffered or waited for up to `timeout_ms` (`None` waits forever). Returns
 /// `None` on timeout. Heartbeats are answered while waiting.
 pub fn Conn.next_delivery(mut conn: Conn, timeout_ms: Option<u64>) -> Option<arteria.wire.Delivery>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     if !conn.pending.is_empty() {
         return conn.pending.pop_front()
@@ -361,7 +702,7 @@ priv struct BatchSent {
 /// Frames sent before a confirm share one broker batch, like concurrent publishes in other
 /// clients. Deliveries that arrive while waiting are buffered for `next_delivery`.
 pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Message>, batch_size: u64) -> Vec<arteria.wire.Outcome>
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     if messages.is_empty() { return [] }
     let queue = std.VecDeque.with_capacity<arteria.wire.Message>(messages.len())
@@ -434,19 +775,28 @@ pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Messa
 }
 
 /// Sends `CLOSE` when the connection is healthy, then releases the socket and poller.
-pub fn Conn.close(move conn: Conn) needs { std.sys.Net, std.sys.Poll } {
+pub fn Conn.close(move conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     if !conn.broken {
         let closing: Result<(), Error> = try write_frame(mut conn, 0, .Close { code: 0, text: "" })
         if closing.is_err() { conn.broken = true }
     }
-    std.sys.Poll.deregister_fd(mut conn.poll, conn.fd.borrow()) ?? ()
-    std.sys.Poll.close(mut conn.poll) ?? ()
-    let Conn { fd, .. } = move conn
-    std.sys.Net.close_quiet(move fd)
+    let Conn { fd, poll: p, tls, tls_mode, broken, .. } = move conn
+    std.sys.Poll.deregister(mut p, fd) ?? ()
+    std.sys.Poll.close(mut p) ?? ()
+    match tls {
+        .Some(stream) => {
+            if broken {
+                stream.close()
+            } else {
+                let _ = stream.shutdown_write().close()
+            }
+        },
+        .None => if !tls_mode { raw_close(fd) },
+    }
 }
 
 priv fn handshake(mut conn: Conn, cfg: Config)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     write_frame(mut conn, 1, .Hello {
         version: arteria.wire.VERSION,

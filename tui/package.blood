@@ -5,11 +5,12 @@ Package {
     version: "0.1.0"
     ffi: Ffi {}
     deps: [
-        Dep { name: "arteria.cli", source: .Path { path: "../ctl" }, caps: [.Net, .Env, .Stdio] },
+        Dep { name: "arteria.cli", source: .Path { path: "../ctl" }, caps: [.Net, .Fs, .Random, .Env, .Stdio] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
         Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true },
         Dep { name: "ui.tokens", source: .Blood },
     ]
-    caps: [.Net, .Env, .Stdio, .Scheduler]
-    test_caps: [.Net, .Env, .Stdio, .Scheduler]
+    caps: [.Net, .Fs, .Random, .Env, .Stdio, .Scheduler]
+    test_caps: [.Net, .Fs, .Random, .Env, .Stdio, .Scheduler]
 }

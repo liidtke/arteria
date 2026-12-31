@@ -17,7 +17,7 @@ jobs:
       - name: Install Blood
         run: |
           curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install.sh
-          sh /tmp/install.sh --version 0.0.26 --root "$HOME/.blood"
+          sh /tmp/install.sh --version 0.0.28 --root "$HOME/.blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
       - name: Fetch packages
         run: blood pkg fetch

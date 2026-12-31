@@ -11,6 +11,23 @@ priv fn reply_all(mut b: Broker, move publishes: Vec<Pending>) {
     }
 }
 
+/// `settle_async` returns this flush: due descriptor syncs are merged into it so one `sync_all`
+/// flushes them with the topic descriptors; directory syncs stay queued for the auxiliary worker.
+priv fn attach_aux(mut b: Broker, move job: FlushJob) -> FlushJob {
+    let FlushJob { id: job_id, fds: job_fds, aux } = move job
+    let merged: Vec<(u64, Vec<i32>)> = aux
+    let keep: Vec<AuxJob> = []
+    let jobs = std.mem.take(mut b.aux_jobs)
+    for aux_job in move jobs {
+        match move aux_job {
+            .Fds { id, fds } => if fds.is_empty() { keep.push(AuxJob.Fds { id, fds }) } else { merged.push((id, fds)) },
+            .Dirs { id, dirs } => keep.push(AuxJob.Dirs { id, dirs }),
+        }
+    }
+    b.aux_jobs = keep
+    FlushJob { id: job_id, fds: job_fds, aux: merged }
+}
+
 /// Starts a flush of every partition written since the last one, answering `batch` when it is
 /// done. Without anything to flush, answers it now.
 priv fn begin_flush(mut b: Broker, move batch: Vec<Pending>) -> Option<FlushJob> {
@@ -25,6 +42,11 @@ priv fn begin_flush(mut b: Broker, move batch: Vec<Pending>) -> Option<FlushJob>
         reply_all(mut b, move batch)
         return .None
     }
+    let msgs: u64 = loop (i: u64 = 0, acc: u64 = 0) {
+        if i == batch.len() { break acc }
+        continue(i + 1, acc + batch[i].outcomes.len())
+    }
+    b.last_flush_msgs = msgs
     let id = b.next_flush
     b.next_flush += 1
     let fds: Vec<i32> = [x.point.fd for x in parts]
@@ -38,14 +60,15 @@ priv fn begin_flush(mut b: Broker, move batch: Vec<Pending>) -> Option<FlushJob>
 /// is not confirmed before it. Under `"interval"` publishes are answered now and, with
 /// `interval`, a flush starts once `sync_interval_ms` has passed since the last.
 priv fn start_flush(mut b: Broker, now_ms: u64, interval: bool) -> Option<FlushJob> needs { std.sys.Fs } {
-    write_pending(mut b)
     match b.cfg.sync {
         .Off => {
+            write_pending(mut b)
             b.dirty.clear()
             reply_all(mut b, std.mem.take(mut b.pending))
             .None
         },
         .Interval => {
+            write_pending(mut b)
             reply_all(mut b, std.mem.take(mut b.pending))
             if !interval || b.flushing.is_some() || b.dirty.is_empty() { return .None }
             if now_ms - std.num.min(now_ms, b.last_log_sync_ms) < b.cfg.sync_interval_ms { return .None }
@@ -53,7 +76,10 @@ priv fn start_flush(mut b: Broker, now_ms: u64, interval: bool) -> Option<FlushJ
             begin_flush(mut b, [])
         },
         .Group => {
+            // While a flush is running, keep the new records in the tail so the next write is
+            // one contiguous pwrite per partition, and a failed flush cannot waste it.
             if b.flushing.is_some() { return .None }
+            write_pending(mut b)
             begin_flush(mut b, std.mem.take(mut b.pending))
         },
     }
@@ -103,8 +129,12 @@ priv fn refuse_lost(mut b: Broker, mut publishes: Vec<Pending>, lost: [Lost]) {
 /// in the batch are refused all the same, so a resend stores them again (a duplicate, never a
 /// loss). Under `"interval"` a failed topic is flushed again next time.
 priv fn finish_flush(mut b: Broker, move done: FlushDone) needs { std.sys.Fs } {
+    let FlushDone { id: done_id, failures, aux, .. } = move done
+    for a in move aux {
+        b.aux_done(move a)
+    }
     let .Some(f) = std.mem.take(mut b.flushing) else { return }
-    if f.id != done.id {
+    if f.id != done_id {
         b.flushing = .Some(f)
         return
     }
@@ -112,7 +142,7 @@ priv fn finish_flush(mut b: Broker, move done: FlushDone) needs { std.sys.Fs } {
     let lost: Vec<Lost> = []
     for k in 0..parts.len() {
         let part = parts[k]
-        let failure: Option<str> = if k < done.failures.len() { done.failures[k].clone() } else { .Some("no answer from the flusher") }
+        let failure: Option<str> = if k < failures.len() { failures[k].clone() } else { .Some("no answer from the flusher") }
         let .Some(why) = failure else {
             b.topics[part.topic].flushed_to(part.partition, part.point)
             mark_topic_dirty(mut b, part.topic)
@@ -147,11 +177,38 @@ priv fn finish_flush(mut b: Broker, move done: FlushDone) needs { std.sys.Fs } {
 /// Runs `job`: `fdatasync` on its descriptors at once (`arteria.fsio.sync_all`). The flush
 /// thread calls it, and so do the test hooks `settle_now` and `sync_due_now` in place.
 pub fn run_flush(move job: FlushJob) -> FlushDone needs { std.sys.Fs, std.tasks.Tasks } {
-    let failures: Vec<Option<str>> = []
-    for r in arteria.fsio.sync_all(job.fds) {
-        failures.push(if r is .Some(e) { .Some(std.text.show(e)) } else { .None })
+    let FlushJob { id, fds, aux } = move job
+    let flush_len = fds.len()
+    let all: Vec<i32> = fds
+    let aux_ids: Vec<u64> = []
+    let aux_lens: Vec<u64> = []
+    for a in move aux {
+        let (aid, afds) = a
+        aux_ids.push(aid)
+        aux_lens.push(afds.len())
+        for fd in move afds {
+            all.push(fd)
+        }
     }
-    FlushDone { id: job.id, failures }
+    let failures: Vec<Option<str>> = []
+    let aux_done: Vec<AuxDone> = []
+    let current: Vec<Option<str>> = []
+    let at: u64 = 0
+    let ai: u64 = 0
+    for r in arteria.fsio.sync_all(all) {
+        let failure: Option<str> = if r is .Some(e) { .Some(std.text.show(e)) } else { .None }
+        if at < flush_len {
+            failures.push(failure)
+        } else {
+            current.push(failure)
+            if ai < aux_ids.len() && current.len() == aux_lens[ai] {
+                aux_done.push(AuxDone { id: aux_ids[ai], failures: std.mem.take(mut current) })
+                ai += 1
+            }
+        }
+        at += 1
+    }
+    FlushDone { id, failures, aux: aux_done }
 }
 
 /// Runs `job`: component fsyncs at once, or directory syncs in turn. The flush thread calls it,
@@ -733,7 +790,12 @@ priv fn settle_now(mut b: Broker, now_ms: u64) -> Vec<Out> needs { std.sys.Fs, s
 /// with the next settle. Under `sync = "interval"` it starts the interval flush instead.
 pub fn Broker.settle_async(mut b: Broker, now_ms: u64) -> (Vec<Out>, Option<FlushJob>) needs { std.sys.Fs } {
     let job = start_flush(mut b, now_ms, true)
-    (settle_rest(mut b, now_ms), job)
+    let out = settle_rest(mut b, now_ms)
+    let job: Option<FlushJob> = match move job {
+        .Some(j) => .Some(attach_aux(mut b, j)),
+        .None => .None,
+    }
+    (out, job)
 }
 
 /// The flusher finished `done`: applies it and counts its time in `arteria_fsync_seconds`.
@@ -745,6 +807,30 @@ pub fn Broker.flushed(mut b: Broker, move done: FlushDone) needs { std.sys.Fs } 
 /// Whether a flush from `settle_async` is still running.
 pub fn Broker.flushing(b: Broker) -> bool {
     b.flushing.is_some()
+}
+
+/// Messages queued for the next flush.
+priv fn pending_messages(b: Broker) -> u64 {
+    let total: u64 = 0
+    for k in 0..b.pending.len() {
+        total += b.pending[k].outcomes.len()
+    }
+    total
+}
+
+/// Whether the server should wait briefly for a refilling publish window before starting the
+/// next group flush: the previous flush carried a burst and this batch is less than half of it.
+/// Zero when there is nothing pending, so idle loops wait normally.
+pub fn Broker.should_linger_flush(b: Broker) -> bool {
+    if b.cfg.sync != .Group || b.flushing.is_some() || b.last_flush_msgs < 16 { return false }
+    let pending = pending_messages(b)
+    pending > 0 && pending < b.last_flush_msgs / 2
+}
+
+/// Frames the broker queued since the last call (a finished flush's confirms, for example), so
+/// the server can send them before starting the next flush.
+pub fn Broker.take_outs(mut b: Broker) -> Vec<Out> {
+    std.mem.take(mut b.out)
 }
 
 /// Counts one settle of `us` microseconds in `arteria_settle_seconds`; the server times them.

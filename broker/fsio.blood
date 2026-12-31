@@ -72,7 +72,7 @@ priv fn sync_quiet(raw: i32) -> Option<std.sys.IoError> needs { std.sys.Fs } {
 /// files cost about one flush instead of `n`. The results line up with `raws`; `.None` is done.
 pub fn sync_all(raws: [i32]) -> Vec<Option<std.sys.IoError>> needs { std.sys.Fs, std.tasks.Tasks } {
     if raws.len() <= 1 { return [sync_quiet(r) for r in raws] }
-    std.tasks.par_map(raws) { r => sync_quiet(r) }
+    std.tasks.run_workers(raws.len()) { i => sync_quiet(raws[i]) }
 }
 
 /// The file's size in bytes.

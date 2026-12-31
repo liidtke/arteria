@@ -86,6 +86,25 @@ public class ClientTests
     }
 
     [Test]
+    public async Task Concurrent_acks_are_batched_into_multi_tag_frames()
+    {
+        await using var broker = new MiniBroker();
+        await using var client = new ArteriaClient(Options(broker.Port));
+        await client.StartAsync(TimeSpan.FromSeconds(5));
+
+        var tasks = Enumerable.Range(1, 20).Select(i => client.AckAsync((ulong)i)).ToArray();
+        await Task.WhenAll(tasks).WaitAsync(TimeSpan.FromSeconds(5));
+        await broker.WaitAsync(() => broker.Acked.Count == 20, "acks");
+
+        var frames = broker.Received.Select(f => f.Body).OfType<Ack>().ToList();
+        Assert.That(frames.Count, Is.LessThan(20));
+        Assert.That(frames.Any(f => f.Tags.Count > 1), Is.True);
+        Assert.That(
+            frames.SelectMany(f => f.Tags).OrderBy(t => t),
+            Is.EqualTo(Enumerable.Range(1, 20).Select(i => (ulong)i)));
+    }
+
+    [Test]
     public async Task Subscribe_dead_letter_and_failure_use_dead_and_retry_nacks()
     {
         await using var broker = new MiniBroker();

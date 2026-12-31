@@ -251,6 +251,56 @@ priv fn put_body(mut out: std.bytes.Bytes, b: Body) fails { Error } {
     }
 }
 
+/// Appends a `PUBLISH` frame holding only `messages[idx[k]]`, without copying the messages. On
+/// failure `out` is left as it was.
+pub fn encode_publish_indices(corr: u32, messages: [Message], idx: [u64], mut out: std.bytes.Bytes) fails { Error } {
+    let start = out.len()
+    out.push_u32_be(0)
+    out.push_byte(0x20)
+    out.push_u32_be(corr)
+    let done: Result<(), Error> = try {
+        put_count(mut out, idx.len())?
+        for i in idx {
+            put_message(mut out, messages[i])?
+        }
+    }
+    if done is .Err(e) {
+        out.truncate(start)
+        fail e
+    }
+    let len = out.len() - start - 4
+    if len > std.u32.MAX.to_u64() {
+        out.truncate(start)
+        fail too_long("frame")
+    }
+    out.put_u32_be(start, len.to_u32())
+}
+
+/// Appends a `PUBLISH` frame holding all of `messages`, without copying them. On failure `out`
+/// is left as it was.
+pub fn encode_publish(corr: u32, messages: [Message], mut out: std.bytes.Bytes) fails { Error } {
+    let start = out.len()
+    out.push_u32_be(0)
+    out.push_byte(0x20)
+    out.push_u32_be(corr)
+    let done: Result<(), Error> = try {
+        put_count(mut out, messages.len())?
+        for m in messages {
+            put_message(mut out, m)?
+        }
+    }
+    if done is .Err(e) {
+        out.truncate(start)
+        fail e
+    }
+    let len = out.len() - start - 4
+    if len > std.u32.MAX.to_u64() {
+        out.truncate(start)
+        fail too_long("frame")
+    }
+    out.put_u32_be(start, len.to_u32())
+}
+
 /// Appends `f` to `out`. On failure `out` is left as it was.
 pub fn encode(f: Frame, mut out: std.bytes.Bytes) fails { Error } {
     let start = out.len()

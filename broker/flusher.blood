@@ -1,60 +1,44 @@
-/// The flush thread: runs the broker's group fsyncs (`FlushJob`) and auxiliary fsyncs
-/// (`AuxJob`) off the poll loop, so the loop keeps reading and storing publishes while the disk
-/// flushes (RabbitMQ's quorum queues do the same with their shared WAL process). One job at a
-/// time; the answer goes back on `done` and wakes the loop through its `Waker`.
+/// The flush threads: one runs the broker's group fsyncs (`FlushJob`) and another runs
+/// auxiliary fsyncs (`AuxJob`) off the poll loop, so the loop keeps reading and storing
+/// publishes while the disk flushes (RabbitMQ's quorum queues do the same with their shared WAL
+/// process). A separate auxiliary thread keeps a state journal sync from head-of-line blocking
+/// a publish flush. Each answer goes back on `done` and wakes the loop through its `Waker`.
 namespace arteria
 
-/// Work for the flush thread: a group/interval topic flush or an auxiliary sync.
-pub enum WorkerJob {
-    Flush(FlushJob)
-    Aux(AuxJob)
-}
-
-/// The flush thread's answer, matching the job it ran.
+/// The flush threads' answer, matching the job that finished.
 pub enum WorkerDone {
     Flush(FlushDone)
     Aux(AuxDone)
 }
 
-/// The flush thread's queues and the poll waker it signals when a job is done.
+/// The flush threads' queues and the poll waker they signal when a job is done.
 pub struct Flusher {
-    priv jobs: std.sync.Channel<WorkerJob>,
+    priv jobs: std.sync.Channel<FlushJob>,
+    priv aux_jobs: std.sync.Channel<AuxJob>,
     priv done: std.sync.Channel<WorkerDone>,
     priv waker: std.sys.Waker,
 }
 
 /// A flusher that wakes the poll loop through `waker`.
 pub fn Flusher.new(move waker: std.sys.Waker) -> Flusher {
-    Flusher { jobs: std.sync.Channel.new<WorkerJob>(0), done: std.sync.Channel.new<WorkerDone>(0), waker }
+    Flusher { jobs: std.sync.Channel.new<FlushJob>(0), aux_jobs: std.sync.Channel.new<AuxJob>(0), done: std.sync.Channel.new<WorkerDone>(0), waker }
 }
 
 /// Hands `job` to the flush thread, or gives it back once `stop` was called.
 pub fn Flusher.submit_flush(f: Flusher, move job: FlushJob) -> Option<FlushJob> {
-    match f.jobs.try_send(WorkerJob.Flush(move job)) {
+    match f.jobs.try_send(move job) {
         .Ok(_) => .None,
-        .Err(.Full { item }) => match move item {
-            .Flush(back) => .Some(back),
-            .Aux(_) => .None,
-        },
-        .Err(.Closed { item }) => match move item {
-            .Flush(back) => .Some(back),
-            .Aux(_) => .None,
-        },
+        .Err(.Full { item }) => .Some(item),
+        .Err(.Closed { item }) => .Some(item),
     }
 }
 
-/// Hands an auxiliary job to the flush thread, or gives it back once `stop` was called.
+/// Hands an auxiliary job to the auxiliary thread, or gives it back once `stop` was called.
 pub fn Flusher.submit_aux(f: Flusher, move job: AuxJob) -> Option<AuxJob> {
-    match f.jobs.try_send(WorkerJob.Aux(move job)) {
+    match f.aux_jobs.try_send(move job) {
         .Ok(_) => .None,
-        .Err(.Full { item }) => match move item {
-            .Aux(back) => .Some(back),
-            .Flush(_) => .None,
-        },
-        .Err(.Closed { item }) => match move item {
-            .Aux(back) => .Some(back),
-            .Flush(_) => .None,
-        },
+        .Err(.Full { item }) => .Some(item),
+        .Err(.Closed { item }) => .Some(item),
     }
 }
 
@@ -70,38 +54,49 @@ pub fn Flusher.take(f: Flusher) -> Vec<WorkerDone> {
     out
 }
 
-/// No more jobs: the thread finishes the ones queued, then `flush_worker` returns.
+/// No more jobs: the threads finish the ones queued, then their worker loops return.
 pub fn Flusher.stop(f: Flusher) {
     std.sync.Channel.close(f.jobs)
+    std.sync.Channel.close(f.aux_jobs)
 }
 
-/// Releases the queues and the waker, after `flush_worker` returned.
+/// Releases the queues and the waker, after the workers returned.
 pub fn Flusher.release(move f: Flusher) {
-    let Flusher { jobs, done, waker } = move f
-    std.sync.Channel.release<WorkerJob>(move jobs)
+    let Flusher { jobs, aux_jobs, done, waker } = move f
+    std.sync.Channel.release<FlushJob>(move jobs)
+    std.sync.Channel.release<AuxJob>(move aux_jobs)
     std.sync.Channel.release<WorkerDone>(move done)
     waker.release()
 }
 
-/// The flush thread's loop: runs one job at a time, times it, answers and wakes the loop, until
-/// `stop`.
+/// The flush thread's loop: runs one flush at a time, times it, answers and wakes the loop,
+/// until `stop`.
 pub fn flush_worker(f: Flusher) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     loop {
         let job = try { f.jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
         let started = std.sys.Clock.now()
-        let done = match move job {
-            .Flush(j) => WorkerDone.Flush(run_flush(j)),
-            .Aux(j) => WorkerDone.Aux(run_aux(j)),
-        }
+        let done = run_flush(job)
         let ended = std.sys.Clock.now()
         let micros = (ended - std.num.min(ended, started)) / 1000
-        let answer = match move done {
-            .Flush(d) => WorkerDone.Flush(FlushDone { micros, ..d }),
-            .Aux(d) => WorkerDone.Aux(AuxDone { micros, ..d }),
-        }
-        match f.done.try_send(answer) {
+        match f.done.try_send(WorkerDone.Flush(FlushDone { micros, ..done })) {
             .Ok(_) => f.waker.wake(),
-            // `done` is growable (`Channel.new(0)`) and only closes after this worker is joined.
+            // `done` is growable (`Channel.new(0)`) and only closes after the workers are joined.
+            .Err(_) => break,
+        }
+    }
+}
+
+/// The auxiliary thread's loop: runs one auxiliary job at a time beside the publish flushes,
+/// times it, answers and wakes the loop, until `stop`.
+pub fn aux_worker(f: Flusher) needs { std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
+    loop {
+        let job = try { f.aux_jobs.recv()? } catch { std.sync.ChannelClosed {} => break }
+        let started = std.sys.Clock.now()
+        let done = run_aux(job)
+        let ended = std.sys.Clock.now()
+        let micros = (ended - std.num.min(ended, started)) / 1000
+        match f.done.try_send(WorkerDone.Aux(AuxDone { micros, ..done })) {
+            .Ok(_) => f.waker.wake(),
             .Err(_) => break,
         }
     }

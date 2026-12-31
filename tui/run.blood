@@ -7,7 +7,7 @@
 /// line that runs `ctl` commands without leaving the screen.
 namespace arteria.dashboard
 
-priv const TUI_USAGE: str = "usage: arteria tui [--admin ADDR:PORT] [--token TOKEN]"
+priv const TUI_USAGE: str = "usage: arteria tui [--admin ADDR:PORT] [--token TOKEN] [--ca FILE] [--server-name NAME]"
 
 @derive(Eq, Show)
 priv struct TuiError {
@@ -19,18 +19,22 @@ priv struct TuiError {
 priv struct TuiArgs {
     pub admin: str,
     pub token: str,
+    pub ca: str = "",
+    pub server_name: str = "",
 }
 
 priv fn parse_tui_args(args: [str], env_admin: Option<str>, env_token: Option<str>) -> TuiArgs fails { TuiError } {
     let admin: str = (env_admin ?? "127.0.0.1:5681").clone()
     let token: str = (env_token ?? "").clone()
+    let ca: str = ""
+    let server_name: str = ""
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
-        if a == "--admin" || a == "--token" {
+        if a == "--admin" || a == "--token" || a == "--ca" || a == "--server-name" {
             if i + 1 >= args.len() { fail TuiError { text: "$a needs a value\n$TUI_USAGE" } }
             let v = args[i + 1].clone()
-            if a == "--admin" { admin = v } else { token = v }
+            if a == "--admin" { admin = v } else if a == "--token" { token = v } else if a == "--ca" { ca = v } else { server_name = v }
             i += 2
         } else if a == "--help" || a == "-h" {
             fail TuiError { text: TUI_USAGE }
@@ -38,7 +42,7 @@ priv fn parse_tui_args(args: [str], env_admin: Option<str>, env_token: Option<st
             fail TuiError { text: "unknown argument $a\n$TUI_USAGE" }
         }
     }
-    TuiArgs { admin, token }
+    TuiArgs { admin, token, ca, server_name }
 }
 
 // ---- terminal loop ----
@@ -83,7 +87,7 @@ priv fn refresh_worker(
     results: std.sync.Channel<Result<RefreshSnapshot, str>>,
     stop: std.sync.Atomic<bool>,
     waker: terminal.Waker,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, terminal.TermWakeSys } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls, terminal.TermWakeSys } {
     let auth: arteria.cli.AdminAuth = try { auth_ch.recv()? } catch { std.sync.ChannelClosed {} => return }
     loop {
         match fetch_snapshot(auth, stop) {
@@ -101,7 +105,7 @@ priv fn refresh_worker(
     }
 }
 
-priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
     for i in 0..events.len() {
         let ev = events[i]
         let _ = s.rt.route_event(ev)
@@ -122,7 +126,11 @@ priv fn step_events(mut s: TuiSession, events: [terminal.Event]) -> bool needs {
     false
 }
 
-priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+priv fn run_tui(a: TuiArgs) -> u8 needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls, std.sys.Stdio, std.sys.Env, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+    let admin = a.admin.clone()
+    let token = a.token.clone()
+    let ca = a.ca.clone()
+    let server_name = a.server_name.clone()
     let cfg = tui.RunConfig { alt_screen: true, mouse: false, kitty: false, probes: true, title: "arteria admin" }
     let host: terminal.Host = tui.open_host(cfg)
     if !host.is_tty() {
@@ -142,13 +150,13 @@ priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll,
     let caps = terminal.caps_from_env()
     let rt = tui.Runtime.new<u64>(ws.ws_col, ws.ws_row, ui.tokens.Theme.Dark, caps, cfg)
     rt.note_host_size(ws)
-    let app = App { admin: admin.clone(), token: token.clone(), width: rt.cols.to_u64(), height: rt.rows.to_u64() }
+    let app = App { admin: admin.clone(), token: token.clone(), ca: ca.clone(), server_name: server_name.clone(), width: rt.cols.to_u64(), height: rt.rows.to_u64() }
     append_console_text(mut app, "Arteria admin console. Type help, or any ctl command (status, clients, logs, peek, dlq, redrive, purge, replay, snapshot).", .Info)
     let commands = std.sync.Channel.new<u8>(1)
     let results = std.sync.Channel.new<Result<RefreshSnapshot, str>>(0)
     let auth_ch = std.sync.Channel.new<arteria.cli.AdminAuth>(1)
     let stop = std.sync.Atomic.new<bool>(false)
-    let queued = auth_ch.try_send(arteria.cli.AdminAuth { admin: admin.clone(), token: token.clone() })
+    let queued = auth_ch.try_send(arteria.cli.AdminAuth { admin: admin.clone(), token: token.clone(), ca: ca.clone(), server_name: server_name.clone() })
     if queued.is_err() {
         std.sync.Channel.release<u8>(move commands)
         std.sync.Channel.release<Result<RefreshSnapshot, str>>(move results)
@@ -211,10 +219,14 @@ priv fn run_tui(admin: str, token: str) -> u8 needs { std.sys.Net, std.sys.Poll,
 
 /// Runs `arteria tui` with the arguments after `tui`, with the terminal host provided by the
 /// binary's `main`, and returns the exit status.
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls, std.tasks.Tasks, terminal.HostSys, terminal.TermWakeCtlSys, terminal.TermWakeSys, std.os.Libc, std.os.ExitCleanup } {
     let parsed: Result<TuiArgs, TuiError> = try { parse_tui_args(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))? }
     match parsed {
-        .Ok(a) => run_tui(a.admin, a.token),
+        .Ok(a) => {
+            let ca = if a.ca.is_empty() { std.sys.Env.var("ARTERIA_ADMIN_CA") ?? "" } else { a.ca }
+            let server_name = if a.server_name.is_empty() { std.sys.Env.var("ARTERIA_ADMIN_SERVER_NAME") ?? "" } else { a.server_name }
+            run_tui(TuiArgs { admin: a.admin, token: a.token, ca: ca.trim().clone(), server_name: server_name.trim().clone() })
+        },
         .Err(e) => {
             std.sys.Stdio.eprintln("arteria tui: ${e.text}")
             2

@@ -13,11 +13,13 @@ namespace arteria.cluster
 /// The connection id the local broker sees for this node's link to itself.
 pub const SELF_CONN: u64 = 0x7fff_fffe
 
-/// A frame for node `node`, which is this node when `node` is `Router.me`.
-@derive(Eq, Show)
+/// A frame (or pre-encoded frame) for node `node`, which is this node when `node` is
+/// `Router.me`.
 pub struct LinkOut {
     pub node: u64,
-    pub frame: arteria.wire.Frame,
+    pub frame: Option<arteria.wire.Frame>,
+    /// Pre-encoded bytes copied straight into the link outbox (`send_raw`).
+    pub raw: Option<std.bytes.Bytes> = .None,
 }
 
 // ---- placement ----
@@ -75,6 +77,10 @@ priv struct Consumer {
     /// Deliveries the client still holds from nodes whose link closed: they count against its
     /// credit until it finishes them, though their node let them go.
     lost: u32 = 0,
+    /// Number of `wins` entries with `blocked` set.
+    blocked_count: u32 = 0,
+    /// Planned windows may exceed `credit` after it was lowered.
+    needs_cut: bool = false,
 }
 
 /// Where a client's delivery tag came from.
@@ -122,6 +128,9 @@ priv struct ReplyJob {
 @derive(Eq, Show)
 priv enum Call {
     Part { job: u64, idx: Vec<u64> }
+    /// A publish whose every message went to this one node; the confirm goes straight to
+    /// `publish_reply`.
+    Whole { job: u64, len: u64 }
     Lower(u32)
     Reply(u64)
     Merge
@@ -158,6 +167,8 @@ pub struct Router {
     priv next_cid: u32,
     priv tags: Map<u64, TagRef>,
     priv next_tag: u64,
+    /// Fire-and-forget ACK tags waiting for one batched `Ack` per node per turn.
+    priv pending_acks: Vec<Vec<u64>>,
     priv out: Vec<arteria.Out>,
     priv links: Vec<LinkOut>,
     priv closes: Vec<u64>,
@@ -208,6 +219,7 @@ pub fn Router.new(cfg: arteria.Config, now_ms: u64) -> Router {
         next_cid: 1,
         tags: Map.new(),
         next_tag: 1,
+        pending_acks: [Vec.new() for _ in 0..n],
         out: [],
         links: [],
         closes: [],
@@ -350,18 +362,29 @@ priv fn call_key(node: u64, corr: u32) -> u64 {
     (node << 32) | corr.to_u64()
 }
 
-/// Sends `body` to `node` as a request and remembers what it was for. This node's broker is
-/// called directly; only remote nodes get a `LinkOut`.
-priv fn send(mut r: Router, mut b: arteria.Broker, node: u64, move body: arteria.wire.Body, move call: Call) needs { std.sys.Fs } {
+/// The next correlation id on the peer links.
+priv fn alloc_corr(mut r: Router) -> u32 {
     let corr = r.next_corr
     r.next_corr = if r.next_corr == std.u32.MAX { 1 } else { r.next_corr + 1 }
-    r.calls.insert(call_key(node, corr), Sent { call, sent_ms: r.now_ms })
-    let frame = arteria.wire.Frame { corr, body }
+    corr
+}
+
+/// Sends a frame with no reply job to `node`: this node's broker is called directly, remote
+/// nodes get a `LinkOut`.
+priv fn send_frame(mut r: Router, mut b: arteria.Broker, node: u64, move frame: arteria.wire.Frame) needs { std.sys.Fs } {
     if node == r.me {
         r.local_dirty = true
         b.handle(SELF_CONN, r.peer_token, frame, r.now_ms)
     } else {
-        r.links.push(LinkOut { node, frame })
+        r.links.push(LinkOut { node, frame: .Some(frame), raw: .None })
     }
+}
+
+/// Sends `body` to `node` as a request and remembers what it was for. This node's broker is
+/// called directly; only remote nodes get a `LinkOut`.
+priv fn send(mut r: Router, mut b: arteria.Broker, node: u64, move body: arteria.wire.Body, move call: Call) needs { std.sys.Fs } {
+    let corr = alloc_corr(mut r)
+    r.calls.insert(call_key(node, corr), Sent { call, sent_ms: r.now_ms })
+    send_frame(mut r, mut b, node, arteria.wire.Frame { corr, body })
 }
 

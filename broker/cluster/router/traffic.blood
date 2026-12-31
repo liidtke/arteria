@@ -34,31 +34,49 @@ pub fn Router.disconnect(mut r: Router, mut b: arteria.Broker, conn: u64) needs 
     r.replies.retain { _, j => j.conn != conn }
 }
 
-priv fn on_deliver(mut r: Router, node: u64, cid: u32, move d: arteria.wire.Delivery) {
+/// Remaps a delivery from `node` to a new local tag, applying the window/held accounting.
+priv fn accept_deliver(mut r: Router, node: u64, cid: u32, remote_tag: u64) -> Option<(u64, u64)> {
     // A consumer dropped a moment ago: its unsubscribe releases this delivery on the node.
     if consumer_view(r, cid) is .Some(c) && c.wins[node].held >= c.wins[node].window {
         // The node only sends within its window, so it must have let a lease run out.
         expire_oldest(mut r, cid, node)
     }
-    let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
+    let .Some((slot, c)) = consumer_take(mut r, cid) else { return .None }
     let tag = r.next_tag
     r.next_tag += 1
-    r.tags.insert(tag, TagRef { conn: c.conn, node, remote: d.tag, cid, deadline_ms: r.now_ms + c.lease_ms })
+    r.tags.insert(tag, TagRef { conn: c.conn, node, remote: remote_tag, cid, deadline_ms: r.now_ms + c.lease_ms })
     c.wins[node].held += 1
     let conn = c.conn
     consumer_put(mut r, slot, c)
+    .Some((conn, tag))
+}
+
+priv fn on_deliver(mut r: Router, node: u64, cid: u32, move d: arteria.wire.Delivery) {
+    let remote_tag = d.tag
+    let .Some((conn, tag)) = accept_deliver(mut r, node, cid, remote_tag) else { return }
     d.tag = tag
     to_client(mut r, conn, 0, .Deliver(d))
 }
 
-priv fn on_blocked(mut r: Router, mut b: arteria.Broker, node: u64, cid: u32) needs { std.sys.Fs } {
-    let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
-    c.wins[node].blocked = true
-    consumer_put(mut r, slot, c)
-    rebalance(mut r, mut b, cid)
+/// Fast path for an entry link's raw `PEER_DELIVER`: remap only the tag and return
+/// `(client conn, local tag)`; the caller writes the frame bytes to the client outbox.
+pub fn Router.on_peer_deliver_raw(mut r: Router, node: u64, cid: u32, remote_tag: u64, now_ms: u64) -> Option<(u64, u64)> {
+    if node >= r.up.len() { return .None }
+    r.now_ms = now_ms
+    accept_deliver(mut r, node, cid, remote_tag)
 }
 
-priv fn on_reply(mut r: Router, mut b: arteria.Broker, node: u64, call: Call, body: arteria.wire.Body) needs { std.sys.Fs } {
+priv fn on_blocked(mut r: Router, mut b: arteria.Broker, node: u64, cid: u32) needs { std.sys.Fs } {
+    let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
+    if !c.wins[node].blocked {
+        c.wins[node].blocked = true
+        c.blocked_count += 1
+    }
+    rebalance_held(mut r, mut b, cid, mut c)
+    consumer_put(mut r, slot, c)
+}
+
+priv fn on_reply(mut r: Router, mut b: arteria.Broker, node: u64, call: Call, move body: arteria.wire.Body) needs { std.sys.Fs } {
     let failed: Option<(arteria.wire.Code, str)> = match body {
         .Error { code, text } => .Some((code, text.clone())),
         _ => .None,
@@ -68,19 +86,21 @@ priv fn on_reply(mut r: Router, mut b: arteria.Broker, node: u64, call: Call, bo
     let name = node_name(r, node)
     match call {
         .Part { job, idx } => on_part(mut r, job, idx, body),
+        .Whole { job, len } => on_whole_publish(mut r, job, len, move body),
         .Reply(job) => answer_reply(mut r, job, node, code, text),
         .Lower(cid) => {
             if consumer_take(mut r, cid) is .Some((slot, c)) {
                 let target = c.wins[node].target
                 c.wins[node].window = target
                 c.wins[node].lowering = false
+                rebalance_held(mut r, mut b, cid, mut c)
                 consumer_put(mut r, slot, c)
-                rebalance(mut r, mut b, cid)
             }
         },
         .Subscribe(cid) => {
             if code.is_some() {
                 if consumer_take(mut r, cid) is .Some((slot, c)) {
+                    if c.wins[node].blocked && c.blocked_count > 0 { c.blocked_count -= 1 }
                     c.wins[node] = Win {}
                     let sub = c.sub.clone()
                     consumer_put(mut r, slot, c)
@@ -127,7 +147,11 @@ pub fn Router.on_link(mut r: Router, mut b: arteria.Broker, node: u64, move f: a
                 }
                 return
             }
-            if node != r.me && s.call is .Part { .. } { time_forward(mut r, node, now_ms - std.num.min(now_ms, s.sent_ms)) }
+            let timed = match s.call {
+                .Part { .. } | .Whole { .. } => node != r.me,
+                _ => false,
+            }
+            if timed { time_forward(mut r, node, now_ms - std.num.min(now_ms, s.sent_ms)) }
             on_reply(mut r, mut b, node, s.call, body)
         },
     }
@@ -157,26 +181,33 @@ pub fn Router.link_up(mut r: Router, mut b: arteria.Broker, node: u64, declares:
 pub fn Router.link_down(mut r: Router, mut b: arteria.Broker, node: u64, now_ms: u64) needs { std.sys.Fs } {
     r.now_ms = now_ms
     if node >= r.up.len() || node == r.me || !r.up[node] { return }
+    flush_node_acks(mut r, mut b, node)
     r.up[node] = false
     r.changed_ms[node] = now_ms
     let parts = drop_calls(mut r, node)
     mark_lost_tags(mut r, node)
     reset_windows(mut r, mut b, node)
     for p in parts {
-        dispatch(mut r, mut b, p.0, p.1)
+        let (job, idx) = p
+        match idx {
+            .Some(ids) => dispatch(mut r, mut b, job, ids),
+            .None => redispatch(mut r, mut b, job),
+        }
     }
 }
 
 /// Forgets every request waiting on `node`: replies count it as answered (declares) or
-/// unreachable, and the publish parts it held are returned to be sent elsewhere.
-priv fn drop_calls(mut r: Router, node: u64) -> Vec<(u64, Vec<u64>)> {
+/// unreachable, and the publish parts it held are returned to be sent elsewhere. A `Part`
+/// carries its indices; a `Whole` carries `.None` and re-routes all of its messages.
+priv fn drop_calls(mut r: Router, node: u64) -> Vec<(u64, Option<Vec<u64>>)> {
     let name = node_name(r, node)
-    let parts: Vec<(u64, Vec<u64>)> = []
+    let parts: Vec<(u64, Option<Vec<u64>>)> = []
     for k in r.calls.keys_view().to_vec() {
         if k >> 32 != node { continue }
         let .Some(s) = r.calls.remove(k) else { continue }
         match s.call {
-            .Part { job, idx } => parts.push((job, idx)),
+            .Part { job, idx } => parts.push((job, .Some(idx))),
+            .Whole { job, .. } => parts.push((job, .None)),
             .Reply(job) => {
                 let declare = if r.replies.get_view(job) is .Some(j) { j.declare } else { true }
                 if declare {
@@ -215,9 +246,10 @@ priv fn reset_windows(mut r: Router, mut b: arteria.Broker, node: u64) needs { s
     r.consumer_slots.for_each { cid, _ => cids.push(cid) }
     for cid in cids {
         if consumer_take(mut r, cid) is .Some((slot, c)) {
+            if c.wins[node].blocked && c.blocked_count > 0 { c.blocked_count -= 1 }
             c.wins[node] = Win {}
+            rebalance_held(mut r, mut b, cid, mut c)
             consumer_put(mut r, slot, c)
-            rebalance(mut r, mut b, cid)
         }
     }
 }

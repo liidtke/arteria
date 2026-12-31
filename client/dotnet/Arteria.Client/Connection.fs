@@ -2,7 +2,11 @@ namespace Arteria
 
 open System
 open System.Collections.Concurrent
+open System.IO
+open System.Net.Security
 open System.Net.Sockets
+open System.Security.Authentication
+open System.Security.Cryptography.X509Certificates
 open System.Threading
 open System.Threading.Tasks
 open Arteria.Wire
@@ -13,6 +17,12 @@ type ConnectionOptions =
     /// Shown in broker logs.
     name: string
     token: string
+    /// Connect with TLS 1.3 (the broker's `[tls]` listener).
+    tls: bool
+    /// PEM trust anchors for verifying the broker certificate; empty uses the OS trust store.
+    caFile: string
+    /// Certificate server name when it differs from `host`.
+    serverName: string
     connectTimeout: TimeSpan }
 
   static member Default =
@@ -20,7 +30,38 @@ type ConnectionOptions =
       port = 5680
       name = "arteria-client"
       token = ""
+      tls = false
+      caFile = ""
+      serverName = ""
       connectTimeout = TimeSpan.FromSeconds 5.0 }
+
+module private TlsHelpers =
+  let openTlsStream (network: NetworkStream) (options: ConnectionOptions) (cancel: CancellationToken) : Task<Stream> =
+    task {
+      let targetHost = if String.IsNullOrEmpty options.serverName then options.host else options.serverName
+      let sslOptions = SslClientAuthenticationOptions(TargetHost = targetHost, EnabledSslProtocols = SslProtocols.Tls13)
+      if not (String.IsNullOrEmpty options.caFile) then
+        let roots = X509Certificate2Collection()
+        roots.ImportFromPemFile(options.caFile)
+        sslOptions.RemoteCertificateValidationCallback <-
+          fun _ cert _ errors ->
+            if isNull cert || (errors &&& SslPolicyErrors.RemoteCertificateNameMismatch) <> SslPolicyErrors.None then
+              false
+            else
+              use chain = new X509Chain()
+              chain.ChainPolicy.TrustMode <- X509ChainTrustMode.CustomRootTrust
+              chain.ChainPolicy.RevocationMode <- X509RevocationMode.NoCheck
+              chain.ChainPolicy.CustomTrustStore.AddRange(roots)
+              use leaf = new X509Certificate2(cert)
+              chain.Build(leaf)
+      let ssl = new SslStream(network, false)
+      try
+        do! ssl.AuthenticateAsClientAsync(sslOptions, cancel)
+        return ssl :> Stream
+      with _ ->
+        ssl.Dispose()
+        return raise (IOException "TLS handshake with the broker failed")
+    }
 
 /// The broker refused a request, or the connection failed.
 exception BrokerError of code: Code * text: string
@@ -34,7 +75,7 @@ type Session =
 /// One TCP connection to the broker. Requests are matched to replies by `corr`; the broker's
 /// PINGs are answered, and the connection fails after three heartbeats without any frame.
 /// Deliveries and errors the broker sends with `corr` 0 go to `OnDelivery` and `OnError`.
-type Connection private (client: TcpClient, stream: NetworkStream, session: Session) =
+type Connection private (client: TcpClient, stream: Stream, session: Session) =
   let pending = ConcurrentDictionary<uint32, TaskCompletionSource<Body>>()
   let writeLock = new SemaphoreSlim(1, 1)
   let stop = new CancellationTokenSource()
@@ -50,6 +91,7 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
       for KeyValue(corr, tcs) in pending do
         if pending.TryRemove corr |> fst then tcs.TrySetException e |> ignore
 
+      stream.Dispose()
       client.Dispose()
 
   let write (frame: Frame) =
@@ -82,18 +124,23 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
   let readLoop () =
     task {
       let mutable buf = Array.zeroCreate<byte> 65536
+      let mutable start = 0
       let mutable count = 0
       let silence = session.heartbeat * 3.0
 
       try
         while not stop.IsCancellationRequested do
-          match frameLen buf count session.maxFrame with
+          match frameLenAt buf start (count - start) session.maxFrame with
           | Some n ->
-            let frame = decodeAt buf 0 n
-            Buffer.BlockCopy(buf, n, buf, 0, count - n)
-            count <- count - n
+            let frame = decodeAt buf start n
+            start <- start + n
             do! dispatch frame
           | None ->
+            if start > 0 then
+              let live = count - start
+              if live > 0 then Buffer.BlockCopy(buf, start, buf, 0, live)
+              start <- 0
+              count <- live
             if count = buf.Length then Array.Resize(&buf, buf.Length * 2)
             use timeout = CancellationTokenSource.CreateLinkedTokenSource stop.Token
             timeout.CancelAfter silence
@@ -215,7 +262,14 @@ type Connection private (client: TcpClient, stream: NetworkStream, session: Sess
         use timeout = CancellationTokenSource.CreateLinkedTokenSource cancel
         timeout.CancelAfter options.connectTimeout
         do! client.ConnectAsync(options.host, options.port, timeout.Token)
-        let stream = client.GetStream()
+        let! stream =
+          task {
+            if options.tls then
+              let! tlsStream = TlsHelpers.openTlsStream (client.GetStream()) options timeout.Token
+              return tlsStream
+            else
+              return client.GetStream() :> Stream
+          }
         let hello = encode { corr = 1u; body = Hello(Version, 0UL, options.name, options.token) }
         do! stream.WriteAsync(hello, timeout.Token)
 

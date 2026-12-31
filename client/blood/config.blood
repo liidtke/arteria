@@ -64,6 +64,13 @@ pub struct Config {
     pub name: str = "arteria-client"
     /// The plain token from `arteria.toml`'s `[[token]]`.
     pub token: str = ""
+    /// Connect with TLS 1.3 (the broker's `[tls]` listener).
+    pub tls: bool = false
+    /// PEM trust anchors for verifying the broker certificate; empty uses the system trust store.
+    pub tls_ca: str = ""
+    /// Certificate server name when it differs from the node's `host` (for example when dialing
+    /// an IP literal whose certificate names a DNS host).
+    pub tls_server_name: str = ""
     pub connect_timeout_ms: u64 = 5_000
     /// First wait before reconnecting; it doubles up to `reconnect_max_ms`.
     pub reconnect_min_ms: u64 = 200

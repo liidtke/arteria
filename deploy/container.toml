@@ -3,16 +3,32 @@
 # /etc/arteria/arteria.toml. Environment variables override this file:
 #   ARTERIA_LISTEN, ARTERIA_ADMIN_LISTEN, ARTERIA_DATA_DIR, ARTERIA_BACKUP_DIR,
 #   ARTERIA_SYNC, ARTERIA_SYNC_INTERVAL_MS, ARTERIA_LOG_FORMAT, ARTERIA_LOG_LEVEL,
-#   ARTERIA_TOKEN, ARTERIA_TOKEN_NAME, ARTERIA_TOKEN_PUBLISH, ARTERIA_TOKEN_CONSUME,
-#   ARTERIA_TOKEN_DECLARE, ARTERIA_ADMIN_TOKEN, OTEL_* (see README.md).
+#   ARTERIA_TLS_CERT, ARTERIA_TLS_KEY, ARTERIA_TLS_CA, ARTERIA_ADMIN_TLS_CERT,
+#   ARTERIA_ADMIN_TLS_KEY, ARTERIA_TOKEN, ARTERIA_TOKEN_NAME, ARTERIA_TOKEN_PUBLISH,
+#   ARTERIA_TOKEN_CONSUME, ARTERIA_TOKEN_DECLARE, ARTERIA_ADMIN_TOKEN, OTEL_* (see README.md).
 
-# IPv4 address and port to listen on. There is no TLS yet: keep it on localhost or a
-# private network (WireGuard, or an Envoy/stunnel TLS terminator in front; docs/tls.md).
+# IPv4 address and port to listen on. Plaintext by default; set [tls] below (or
+# ARTERIA_TLS_CERT / ARTERIA_TLS_KEY) for native TLS 1.3 on clients and cluster peers, or
+# keep it on localhost / a private network or behind a TLS terminator (docs/tls.md).
 listen = "0.0.0.0:5680"
 
 # Inside the container the admin API listens on all interfaces so a published port reaches it;
-# publish it on 127.0.0.1 only (see Dockerfile).
+# publish it on 127.0.0.1 only (see Dockerfile), or set [admin_tls] and use https:// in ctl/tui.
 admin_listen = "0.0.0.0:5681"
+
+# Native TLS 1.3 (Blood pkg/tls, pre-alpha and unaudited). Set both cert and key to encrypt the
+# client/peer listener and outgoing cluster peer links; ca is the PEM bundle used to verify peer
+# certificates (empty uses the system trust store). Leave empty for plaintext.
+# [tls]
+# cert = "/etc/arteria/tls/server.crt"
+# key = "/etc/arteria/tls/server.key"
+# ca = "/etc/arteria/tls/ca.crt"
+#
+# Native TLS for the admin HTTP listener. When set, use https://HOST:PORT for `arteria ctl` and
+# `arteria tui` (pass --ca FILE when the certificate is not from a system-trusted CA).
+# [admin_tls]
+# cert = "/etc/arteria/tls/server.crt"
+# key = "/etc/arteria/tls/server.key"
 
 # Where topics, subscription state and topology.json live.
 data_dir = "/data"
@@ -58,7 +74,7 @@ level = "info"
 service_name = "arteria"
 environment = ""
 # OTLP/HTTP JSON log export (off when otlp_endpoint is empty). Use a local collector/agent;
-# only http:// with an IP or localhost is accepted here (no TLS in this build). Standard
+# only cleartext http:// with an IP or localhost is accepted here (use a local collector for HTTPS). Standard
 # OTEL_EXPORTER_OTLP_LOGS_ENDPOINT, OTEL_EXPORTER_OTLP_ENDPOINT, OTEL_EXPORTER_OTLP_HEADERS,
 # OTEL_EXPORTER_OTLP_COMPRESSION, OTEL_SERVICE_NAME and OTEL_RESOURCE_ATTRIBUTES override these.
 otlp_endpoint = ""

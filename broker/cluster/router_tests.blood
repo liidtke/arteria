@@ -127,17 +127,50 @@ priv fn lost(s: Sim, a: u64, b: u64) -> bool {
     s.cut.contains(pair(a, b)) || s.silent.contains(pair(a, b))
 }
 
+priv fn decode_raw_frames(raw: std.bytes.Bytes) -> Vec<arteria.wire.Frame> {
+    let out: Vec<arteria.wire.Frame> = []
+    let bytes = raw.view_of()
+    let at: u64 = 0
+    loop {
+        let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(bytes[at..], std.u32.MAX)
+        let n = match measured {
+            .Ok(.Some(n)) => n,
+            _ => 0,
+        }
+        if n == 0 { break }
+        let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(bytes[at..at + n])
+        let .Ok(f) = decoded else { break }
+        out.push(f)
+        at += n
+        continue
+    }
+    out
+}
+
 /// Moves frames between routers and brokers until nothing moves.
 priv fn pump(mut s: Sim) needs { std.sys.Fs, std.tasks.Tasks } {
     let n = s.brokers.len()
     for _ in 0..200 {
+        for i in 0..n {
+            s.routers[i].flush_acks(mut s.brokers[i], s.now)
+        }
         let moved = false
         for i in 0..n {
-            for lo in s.routers[i].take_links() {
+            for lo in move s.routers[i].take_links() {
                 moved = true
-                if DEBUG { let _ = dbg("link $i -> ${lo.node}: ${std.text.show(lo.frame)}") }
-                if lo.node != i && !lost(s, i, lo.node) {
-                    s.brokers[lo.node].handle(link_conn(i), PEER_TOKEN, lo.frame, s.now)
+                let node = lo.node
+                if node != i && !lost(s, i, node) {
+                    match move lo.raw {
+                        .Some(raw) => {
+                            for f in decode_raw_frames(raw) {
+                                s.brokers[node].handle(link_conn(i), PEER_TOKEN, f, s.now)
+                            }
+                        },
+                        .None => match lo.frame {
+                            .Some(f) => s.brokers[node].handle(link_conn(i), PEER_TOKEN, f, s.now),
+                            .None => {},
+                        },
+                    }
                 }
             }
         }

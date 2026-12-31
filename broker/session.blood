@@ -108,6 +108,16 @@ pub fn Session.send(mut s: Session, f: arteria.wire.Frame) {
     if sent.is_err() { s.phase = .Closing }
 }
 
+/// Appends a `DELIVER` frame by rewriting a raw `PEER_DELIVER` frame: the delivery bytes from
+/// offset 21 on are copied unchanged, with the old tag header replaced by `tag`.
+pub fn Session.push_peer_deliver_raw(mut s: Session, tag: u64, raw: [u8]) {
+    s.outbox.push_u32_be((raw.len() - 8).to_u32())
+    s.outbox.push_byte(0x32)
+    s.outbox.push_u32_be(0)
+    s.outbox.push_u64_be(tag)
+    s.outbox.push_bytes(raw[21..])
+}
+
 priv fn reply(mut s: Session, corr: u32, move body: arteria.wire.Body) {
     s.send(arteria.wire.Frame { corr, body })
 }

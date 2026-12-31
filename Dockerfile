@@ -7,7 +7,7 @@
 #
 # The runtime config is deploy/container.toml (no tokens baked in). Override it with a file
 # mounted at /etc/arteria/arteria.toml or with ARTERIA_* environment variables; see README.md.
-ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_VERSION=0.0.28
 ARG VERSION=0.1.0
 
 FROM registry.opensuse.org/opensuse/tumbleweed:latest AS build

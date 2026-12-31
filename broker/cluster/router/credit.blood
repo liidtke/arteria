@@ -6,16 +6,36 @@ priv fn consumer_key(conn: u64, sub: str) -> str {
     "$conn\n$sub"
 }
 
+/// Sends all buffered fire-and-forget ACK tags for `node` in one `Ack` frame.
+priv fn flush_node_acks(mut r: Router, mut b: arteria.Broker, node: u64) needs { std.sys.Fs } {
+    if node >= r.pending_acks.len() || r.pending_acks[node].is_empty() { return }
+    let tags = std.mem.take(mut r.pending_acks[node])
+    send_frame(mut r, mut b, node, arteria.wire.Frame { corr: 0, body: .Ack(tags) })
+}
+
+/// Flushes every node's buffered fire-and-forget ACKs; called once per server turn.
+pub fn Router.flush_acks(mut r: Router, mut b: arteria.Broker, now_ms: u64) needs { std.sys.Fs } {
+    r.now_ms = now_ms
+    for node in 0..r.pending_acks.len() {
+        flush_node_acks(mut r, mut b, node)
+    }
+}
+
 /// Sends `PEER_CREDIT` raising node `node`'s window by `add`.
 priv fn grant(mut r: Router, mut b: arteria.Broker, cid: u32, mut c: Consumer, node: u64, add: u32) needs { std.sys.Fs } {
+    flush_node_acks(mut r, mut b, node)
     c.wins[node].window += add
-    c.wins[node].blocked = false
+    if c.wins[node].blocked {
+        c.wins[node].blocked = false
+        if c.blocked_count > 0 { c.blocked_count -= 1 }
+    }
     c.wins[node].granted_ms = r.now_ms
     send(mut r, mut b, node, .PeerCredit { consumer: cid, credit: c.wins[node].window }, .Plain)
 }
 
 /// Sends `PEER_CREDIT` lowering node `node`'s window to `target`; it counts once the node says `OK`.
 priv fn lower(mut r: Router, mut b: arteria.Broker, cid: u32, mut c: Consumer, node: u64, target: u32) needs { std.sys.Fs } {
+    flush_node_acks(mut r, mut b, node)
     c.wins[node].lowering = true
     c.wins[node].target = target
     send(mut r, mut b, node, .PeerCredit { consumer: cid, credit: target }, .Lower(cid))
@@ -32,6 +52,7 @@ priv fn idle(r: Router, w: Win) -> bool {
 
 /// Whether some node of `c` has messages waiting and no window left for them.
 priv fn has_blocked(r: Router, c: Consumer) -> bool {
+    if c.blocked_count == 0 { return false }
     for i in 0..c.wins.len() {
         let w = c.wins[i]
         if w.blocked && usable(r, w, i) { return true }
@@ -47,15 +68,22 @@ priv fn has_blocked(r: Router, c: Consumer) -> bool {
 ///    it back.
 priv fn rebalance(mut r: Router, mut b: arteria.Broker, cid: u32) needs { std.sys.Fs } {
     let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
-    cut_to_credit(mut r, mut b, cid, mut c)
-    grant_free(mut r, mut b, cid, mut c)
-    if has_blocked(r, c) {
-        for i in 0..c.wins.len() {
-            let w = c.wins[i]
-            if idle(r, w) { lower(mut r, mut b, cid, mut c, i, w.held) }
+    rebalance_held(mut r, mut b, cid, mut c)
+    consumer_put(mut r, slot, c)
+}
+
+/// `rebalance` with the consumer already taken out of its slot.
+priv fn rebalance_held(mut r: Router, mut b: arteria.Broker, cid: u32, mut c: Consumer) needs { std.sys.Fs } {
+    if c.needs_cut { cut_to_credit(mut r, mut b, cid, mut c) }
+    if c.blocked_count > 0 {
+        grant_free(mut r, mut b, cid, mut c)
+        if has_blocked(r, c) {
+            for i in 0..c.wins.len() {
+                let w = c.wins[i]
+                if idle(r, w) { lower(mut r, mut b, cid, mut c, i, w.held) }
+            }
         }
     }
-    consumer_put(mut r, slot, c)
 }
 
 /// Step 1 of `rebalance`: lowers windows until the planned ones fit the client's credit.
@@ -66,19 +94,25 @@ priv fn cut_to_credit(mut r: Router, mut b: arteria.Broker, cid: u32, mut c: Con
         continue(i + 1, acc + (if w.lowering { w.target } else { w.window }).to_u64())
     }
     let over = planned - std.num.min(planned, c.credit.to_u64())
+    if over == 0 {
+        c.needs_cut = false
+        return
+    }
+    let left = over
     for i in 0..c.wins.len() {
-        if over == 0 { break }
+        if left == 0 { break }
         let w = c.wins[i]
         if w.lowering || w.window == 0 { continue }
-        let cut = std.num.min(w.window.to_u64(), over)
+        let cut = std.num.min(w.window.to_u64(), left)
         lower(mut r, mut b, cid, mut c, i, (w.window.to_u64() - cut).to_u32())
-        over -= cut
+        left -= cut
     }
+    c.needs_cut = left > 0
 }
 
-/// Step 2 of `rebalance`: credit no node may use goes to blocked nodes. Each gets at most a fair
-/// share at once, so the first to ask does not take everything; one that still has more asks
-/// again once it used its share.
+/// Step 2 of `rebalance`: credit no node may use goes to blocked nodes. A node whose window is
+/// still 0 gets a fair share; one that already has a window doubles it (up to the free share),
+/// so a single busy owner ramps up in fewer round trips without starving concurrent peers.
 priv fn grant_free(mut r: Router, mut b: arteria.Broker, cid: u32, mut c: Consumer) needs { std.sys.Fs } {
     let n = c.wins.len()
     let used = loop (i: u64 = 0, acc: u64 = c.lost.to_u64()) {
@@ -86,27 +120,36 @@ priv fn grant_free(mut r: Router, mut b: arteria.Broker, cid: u32, mut c: Consum
         continue(i + 1, acc + reserved(c.wins[i]).to_u64())
     }
     let free = c.credit.to_u64() - std.num.min(c.credit.to_u64(), used)
-    let wants: Vec<u64> = []
-    for i in 0..n {
-        if c.wins[i].blocked && usable(r, c.wins[i], i) { wants.push(i) }
+    if free == 0 { return }
+    let wants = loop (i: u64 = 0, acc: u64 = 0) {
+        if i == n { break acc }
+        continue(i + 1, acc + (if c.wins[i].blocked && usable(r, c.wins[i], i) { 1 } else { 0 }))
     }
+    if wants == 0 { return }
     let live = loop (i: u64 = 0, acc: u64 = 0) {
         if i == n { break acc }
         continue(i + 1, acc + (if c.wins[i].subscribed && r.up[i] { 1 } else { 0 }))
     }
     let fair = std.num.max(1, c.credit.to_u64() / std.num.max(1, live))
-    for i in wants {
-        if free == 0 { break }
-        let g = std.num.min(fair, free)
+    let left = free
+    let remaining = wants
+    for i in 0..n {
+        if left == 0 || remaining == 0 { break }
+        let w = c.wins[i]
+        if !w.blocked || !usable(r, w, i) { continue }
+        let share = std.num.max(1, left / remaining)
+        let ask = if w.window == 0 { fair } else { std.num.max(fair, w.window.to_u64()) }
+        let g = std.num.min(std.num.min(ask, share), left)
         grant(mut r, mut b, cid, mut c, i, g.to_u32())
-        free -= g
+        left -= g
+        remaining -= 1
     }
 }
 
 /// After the client finished a delivery from `node`: if another node waits with no window at
 /// all, `node` gives one back, so a few busy nodes cannot keep a small credit forever.
-priv fn rotate(mut r: Router, mut b: arteria.Broker, cid: u32, node: u64) needs { std.sys.Fs } {
-    let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
+priv fn rotate_held(mut r: Router, mut b: arteria.Broker, cid: u32, mut c: Consumer, node: u64) needs { std.sys.Fs } {
+    if c.blocked_count == 0 { return }
     let w = c.wins[node]
     let waiting = loop (i: u64 = 0) {
         if i == c.wins.len() { break false }
@@ -115,11 +158,17 @@ priv fn rotate(mut r: Router, mut b: arteria.Broker, cid: u32, node: u64) needs 
         continue(i + 1)
     }
     if waiting && w.window > 0 && !w.lowering { lower(mut r, mut b, cid, mut c, node, w.window - 1) }
+}
+
+priv fn rotate(mut r: Router, mut b: arteria.Broker, cid: u32, node: u64) needs { std.sys.Fs } {
+    let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
+    rotate_held(mut r, mut b, cid, mut c, node)
     consumer_put(mut r, slot, c)
 }
 
 priv fn subscribe_on(mut r: Router, mut b: arteria.Broker, cid: u32, node: u64) needs { std.sys.Fs } {
     let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
+    if c.wins[node].blocked && c.blocked_count > 0 { c.blocked_count -= 1 }
     c.wins[node] = Win { subscribed: true }
     let sub = c.sub.clone()
     consumer_put(mut r, slot, c)
@@ -131,7 +180,10 @@ priv fn drop_consumer(mut r: Router, mut b: arteria.Broker, cid: u32) needs { st
     let .Some(c) = consumer_remove(mut r, cid) else { return }
     let _ = r.by_name.remove(consumer_key(c.conn, c.sub))
     for n in 0..c.wins.len() {
-        if c.wins[n].subscribed && r.up[n] { send(mut r, mut b, n, .PeerUnsubscribe(cid), .Plain) }
+        if c.wins[n].subscribed && r.up[n] {
+            flush_node_acks(mut r, mut b, n)
+            send(mut r, mut b, n, .PeerUnsubscribe(cid), .Plain)
+        }
     }
     r.tags.retain { _, tr => tr.cid != cid }
 }
@@ -158,8 +210,9 @@ priv fn on_subscribe(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32,
 priv fn set_credit(mut r: Router, mut b: arteria.Broker, cid: u32, credit: u32) needs { std.sys.Fs } {
     let .Some((slot, c)) = consumer_take(mut r, cid) else { return }
     c.credit = credit
+    c.needs_cut = true
+    rebalance_held(mut r, mut b, cid, mut c)
     consumer_put(mut r, slot, c)
-    rebalance(mut r, mut b, cid)
 }
 
 priv fn on_credit(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, sub: str, asked: u32) needs { std.sys.Fs } {
@@ -186,7 +239,44 @@ priv fn release_held(mut r: Router, tr: TagRef) {
     consumer_put(mut r, slot, c)
 }
 
+/// Releases one acked tag's credit, rotates/lowers windows and rebalances, taking the consumer
+/// out of its slot once. With no blocked nodes and no pending cut, this only decrements `held`.
+priv fn ack_credit(mut r: Router, mut b: arteria.Broker, tr: TagRef) needs { std.sys.Fs } {
+    let .Some((slot, c)) = consumer_take(mut r, tr.cid) else { return }
+    if tr.lost {
+        if c.lost > 0 { c.lost -= 1 }
+    } else {
+        if c.wins[tr.node].held > 0 { c.wins[tr.node].held -= 1 }
+        if c.blocked_count > 0 { rotate_held(mut r, mut b, tr.cid, mut c, tr.node) }
+    }
+    if c.blocked_count > 0 || c.needs_cut { rebalance_held(mut r, mut b, tr.cid, mut c) }
+    consumer_put(mut r, slot, c)
+}
+
 priv fn on_ack(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tags: [u64]) needs { std.sys.Fs } {
+    if corr == 0 {
+        // Fire-and-forget client ACK: buffer the remote tags per node; the owner emits nothing
+        // for corr 0, so no ReplyJob or peer call entry is needed.
+        let unknown: u64 = 0
+        for t in tags {
+            let .Some(tr) = tag_on(r, conn, t) else {
+                unknown += 1
+                continue
+            }
+            let _ = r.tags.remove(t)
+            if tr.lost {
+                unknown += 1
+                ack_credit(mut r, mut b, tr)
+                continue
+            }
+            r.pending_acks[tr.node].push(tr.remote)
+            ack_credit(mut r, mut b, tr)
+        }
+        if unknown > 0 {
+            deny_client(mut r, conn, 0, .UnknownTag, "$unknown tags are not in flight on this connection")
+        }
+        return
+    }
     let groups: Vec<Vec<u64>> = [Vec.new() for _ in 0..r.up.len()]
     let touched: Vec<TagRef> = []
     let unknown: u64 = 0
@@ -199,8 +289,7 @@ priv fn on_ack(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tags:
         let _ = r.tags.remove(t)
         if tr.lost {
             unknown += 1
-            release_held(mut r, tr)
-            rebalance(mut r, mut b, tr.cid)
+            ack_credit(mut r, mut b, tr)
             continue
         }
         if groups[tr.node].is_empty() { nodes_acked += 1 }
@@ -222,18 +311,14 @@ priv fn on_ack(mut r: Router, mut b: arteria.Broker, conn: u64, corr: u32, tags:
     let node: u64 = 0
     while !groups.is_empty() {
         let g = groups.try_pop() ?? break
-        if !g.is_empty() { send(mut r, mut b, node, .Ack(g), .Reply(job)) }
+        if !g.is_empty() {
+            flush_node_acks(mut r, mut b, node)
+            send(mut r, mut b, node, .Ack(g), .Reply(job))
+        }
         node += 1
     }
-    // Credit moves once per consumer, after every tag of the ack is accounted for.
-    let moved: Set<u32> = []
     for tr in touched {
-        release_held(mut r, tr)
-        rotate(mut r, mut b, tr.cid, tr.node)
-        let _ = moved.insert(tr.cid)
-    }
-    for cid in moved.items_view() {
-        rebalance(mut r, mut b, cid)
+        ack_credit(mut r, mut b, tr)
     }
 }
 

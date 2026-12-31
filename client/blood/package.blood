@@ -5,7 +5,9 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "arteria.wire", caps: [] },
+        Dep { name: "tls", source: .Blood, caps: [.Fs] },
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] },
     ]
-    caps: [.Net, .Clock, .Random]
-    test_caps: [.Net, .Clock, .Random, .Env, .Scheduler]
+    caps: [.Net, .Clock, .Fs, .Random]
+    test_caps: [.Net, .Clock, .Fs, .Random, .Env, .Scheduler]
 }

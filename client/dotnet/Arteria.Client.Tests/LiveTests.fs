@@ -7,6 +7,9 @@ open NUnit.Framework
 open Arteria
 open Arteria.Wire
 
+let private env name =
+  Environment.GetEnvironmentVariable name |> Option.ofObj |> Option.defaultValue ""
+
 let private options token =
   match Environment.GetEnvironmentVariable "ARTERIA_TEST" with
   | null
@@ -15,12 +18,16 @@ let private options token =
     ConnectionOptions.Default
   | target ->
     let i = target.LastIndexOf ':'
+    let caFile = env "ARTERIA_TEST_TLS_CA"
 
     { ConnectionOptions.Default with
         host = target[.. i - 1]
         port = int target[i + 1 ..]
         name = "dotnet-live-test"
-        token = token }
+        token = token
+        tls = not (String.IsNullOrEmpty caFile)
+        caFile = caFile
+        serverName = env "ARTERIA_TEST_TLS_SERVER_NAME" }
 
 let private token () =
   match Environment.GetEnvironmentVariable "ARTERIA_TEST_TOKEN" with

@@ -85,6 +85,29 @@ test "requests after WELCOME go to the broker, in order, up to max_inflight mess
     assert rest.len() == 1 && rest[0].corr == 6
 }
 
+test "a raw peer deliver is rewritten into a deliver with the local tag" {
+    let raw = std.bytes.Bytes.new()
+    let delivery = arteria.wire.Delivery {
+        tag: 77,
+        subscription: "sub",
+        topic: "evt",
+        partition: 1,
+        offset: 5,
+        attempt: 2,
+        timestamp_ms: 9,
+        id: arteria.wire.Id { hi: 3, lo: 4 },
+        key: "k",
+        headers: [arteria.wire.Header { key: "h", value: "v" }],
+        body: std.bytes.of_str("hello"),
+    }
+    arteria.wire.encode(arteria.wire.Frame { corr: 0, body: .PeerDeliver { consumer: 8, delivery: delivery.clone() } }, mut raw)?
+    let s = Session.new(1, 0)
+    s.push_peer_deliver_raw(999, raw.view_of())
+    let got = drain(mut s)?
+    assert got.len() == 1 && got[0].corr == 0
+    assert got[0].body is .Deliver(d) && d.tag == 999 && d.subscription == "sub" && d.offset == 5 && d.body == std.bytes.of_str("hello")
+}
+
 test "no configured tokens refuses everyone" {
     let s = Session.new(1, 0)
     push(mut s, 1, hello(""))?

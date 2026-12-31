@@ -597,7 +597,7 @@ pub fn Log.read_one(log: Log, offset: u64) -> Option<Record> needs { std.sys.Fs 
     if s.next == s.base { return .None }
     let pos = mark_for(s, offset)
     let end = if si + 1 == log.segments.len() && log.has_pending() { log.pending_pos } else { s.size }
-    let read_size: u64 = 1024
+    let read_size: u64 = 4096
     let buf = std.bytes.Bytes.with_capacity(read_size)
     let file_at = pos
     let at: u64 = 0

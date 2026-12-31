@@ -73,7 +73,7 @@ priv fn console_help() -> str {
     "commands:\n  status                      topics and queues with lag and rates\n  topics | subscriptions      raw JSON\n  clients                     connected sessions\n  logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID]\n  peek TOPIC [--partition N] [--from N] [--count N]\n  dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION\n  replay SUBSCRIPTION --from-ms TS | --earliest\n  snapshot                    copy data_dir to backup_dir\n  clear | refresh | quit\noptions: --admin ADDR:PORT and --token TOKEN are already set for this session"
 }
 
-priv fn execute_console(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn execute_console(mut u: App) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
     let input: str = u.console_input.trim()
     u.console_input = ""
     u.console_hist_pos = 0
@@ -109,6 +109,8 @@ priv fn execute_console(mut u: App) needs { std.sys.Net, std.sys.Poll, std.sys.C
     let words = split_words(input)
     let result: Result<arteria.cli.CtlReport, arteria.cli.CliError> = try {
         let args = arteria.cli.parse_ctl(words, .Some(u.admin.clone()), .Some(u.token.clone()))?
+        args.ca = u.ca.clone()
+        args.server_name = u.server_name.clone()
         arteria.cli.run_ctl(args)?
     }
     match result {

@@ -327,17 +327,23 @@ let encode (frame: Frame) : byte[] =
 
 // ---- decoding ----
 
-/// The length of the first frame in `buf[0..count)`, including its length field, or None when it
-/// has not all arrived. Raises TooLarge past `maxFrame` as soon as the length is known.
-let frameLen (buf: byte[]) (count: int) (maxFrame: uint32) : int option =
-  if count < 4 then
+/// The length of the first frame in `buf[offset..offset+length)`, including its length field, or
+/// None when it has not all arrived. Raises TooLarge past `maxFrame` as soon as the length is
+/// known.
+let frameLenAt (buf: byte[]) (offset: int) (length: int) (maxFrame: uint32) : int option =
+  if length < 4 then
     None
   else
-    let len = BinaryPrimitives.ReadUInt32BigEndian(ReadOnlySpan(buf, 0, 4))
+    let len = BinaryPrimitives.ReadUInt32BigEndian(ReadOnlySpan(buf, offset, 4))
     if len < 5u then raise (WireError(Code.Protocol, $"frame length {len} is below 5"))
     if len > maxFrame then raise (WireError(Code.TooLarge, $"frame length {len} is over {maxFrame}"))
     let total = int len + 4
-    if count < total then None else Some total
+    if length < total then None else Some total
+
+/// The length of the first frame in `buf[0..count)`, including its length field, or None when it
+/// has not all arrived. Raises TooLarge past `maxFrame` as soon as the length is known.
+let frameLen (buf: byte[]) (count: int) (maxFrame: uint32) : int option =
+  frameLenAt buf 0 count maxFrame
 
 type private Reader(buf: byte[], start: int, finish: int) =
   let mutable at = start

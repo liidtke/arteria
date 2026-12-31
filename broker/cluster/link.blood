@@ -59,6 +59,12 @@ pub fn Link.new(node: u64) -> Link {
     Link { node, inbox: std.bytes.Bytes.with_capacity(4096), outbox: std.bytes.Bytes.with_capacity(4096) }
 }
 
+/// An empty placeholder left in the server's link slab while the real link is moved out for
+/// one receive turn. No buffers are allocated.
+pub fn Link.placeholder(node: u64) -> Link {
+    Link { node, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() }
+}
+
 /// Whether the link's outbox is over the high-water mark and reads are paused.
 pub fn Link.outbox_paused(l: Link) -> bool {
     l.paused
@@ -83,6 +89,11 @@ pub fn Link.send(mut l: Link, f: arteria.wire.Frame) {
     // Router frames are built from bounded values; a failure is a bug, so the link closes.
     let queued: Result<(), arteria.wire.Error> = try arteria.wire.encode(f, mut l.outbox)
     if queued is .Err(e) { l.broken = .Some("cannot encode a frame: ${e.text}") }
+}
+
+/// Appends pre-encoded frame bytes to the outbox.
+pub fn Link.send_raw(mut l: Link, move raw: std.bytes.Bytes) {
+    l.outbox.push_bytes(raw.view_of())
 }
 
 /// The socket `fd` is connecting (`connected` false) or connected: on connect, sends `HELLO`
@@ -120,9 +131,11 @@ pub fn Link.reset(mut l: Link, now_ns: u64) {
     l.backoff_ms = std.num.min(l.backoff_ms * 2, LINK_BACKOFF_MAX_MS)
 }
 
-/// Decodes the inbox: answers `PING`, takes `PONG`, turns `WELCOME` into `opened` and hands
-/// every other frame on. A refused handshake or a bad frame sets `failure`.
-pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
+/// Like `receive`, but on an `.Up` link hands raw `PEER_DELIVER` frames (kind `0x43`) to
+/// `raw_deliver` without decoding the delivery. The callback gets the whole frame bytes and the
+/// `consumer` and `remote_tag` fields already parsed, so the caller can rewrite the 8-byte tag
+/// and copy the rest straight into a client's outbox.
+pub fn Link.receive_fast(mut l: Link, max_frame: u32, now_ns: u64, raw_deliver: ([u8], u32, u64) -> ()) -> LinkInput {
     let input = LinkInput { frames: [] }
     l.heard_ns = now_ns
     l.pinged_ns = 0
@@ -137,6 +150,14 @@ pub fn Link.receive(mut l: Link, max_frame: u32, now_ns: u64) -> LinkInput {
                 input.failure = .Some(e.text.clone())
                 break
             },
+        }
+        if l.phase == .Up && n >= 21 && l.inbox.view_of()[at + 4] == 0x43 {
+            let raw = l.inbox.view_of()[at..at + n]
+            let consumer = std.bytes.load_u32_be(raw, 9)
+            let remote_tag = std.bytes.load_u64_be(raw, 13)
+            raw_deliver(raw, consumer, remote_tag)
+            at += n
+            continue
         }
         let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(l.inbox.view_of()[at..at + n])
         at += n

@@ -21,13 +21,15 @@
 namespace arteria.cli
 
 /// What `arteria ctl help` prints.
-pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT[,ADDR:PORT...]] [--token TOKEN] status | topics | subscriptions | clients | cluster | logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID] | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | replay SUBSCRIPTION --from-ms TS | --earliest | snapshot"
+pub const CTL_USAGE: str = "usage: arteria ctl [--admin ADDR:PORT[,ADDR:PORT...]] [--token TOKEN] [--ca FILE] [--server-name NAME] status | topics | subscriptions | clients | cluster | logs [--count N] [--level LEVEL] [--grep TEXT] [--event EVENT] [--trace TRACE_ID] | peek TOPIC [--partition N] [--from N] [--count N] | dlq SUBSCRIPTION [--count N] | redrive SUBSCRIPTION [--offset N] | purge SUBSCRIPTION | replay SUBSCRIPTION --from-ms TS | --earliest | snapshot"
 
 /// A parsed `ctl` command line.
 @derive(Eq, Show)
 pub struct CtlArgs {
     pub admin: str,
     pub token: str,
+    pub ca: str = "",
+    pub server_name: str = "",
     pub command: str,
     pub positional: Vec<str> = [],
     pub options: Vec<(str, str)> = [],
@@ -48,7 +50,7 @@ pub fn parse_ctl(args: [str], env_admin: Option<str>, env_token: Option<str>) ->
         } else if a.starts_with("--") {
             if i + 1 >= args.len() { fail cli_err("$a needs a value") }
             let v = args[i + 1].clone()
-            if a == "--admin" { out.admin = v } else if a == "--token" { out.token = v } else { out.options.push((a[2..].clone(), v)) }
+            if a == "--admin" { out.admin = v } else if a == "--token" { out.token = v } else if a == "--ca" { out.ca = v } else if a == "--server-name" { out.server_name = v } else { out.options.push((a[2..].clone(), v)) }
             i += 2
         } else {
             if out.command.is_empty() { out.command = a } else { out.positional.push(a) }
@@ -145,7 +147,7 @@ priv fn ctl_request(a: CtlArgs) -> (str, str) fails { CliError } {
 }
 
 priv fn auth_of(a: CtlArgs) -> AdminAuth {
-    AdminAuth { admin: a.admin.clone(), token: a.token.clone() }
+    AdminAuth { admin: a.admin.clone(), token: a.token.clone(), ca: a.ca.clone(), server_name: a.server_name.clone() }
 }
 
 /// The `status` table.
@@ -193,14 +195,14 @@ pub struct CtlReport {
 }
 
 /// Runs one `ctl` command on every admin address in `a`.
-pub fn run_ctl(a: CtlArgs) -> CtlReport needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
+pub fn run_ctl(a: CtlArgs) -> CtlReport needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { CliError } {
     let admins = a.admins()
     if admins.len() <= 1 { return CtlReport { out: run_one(a)? } }
     let (method, target) = ctl_request(a)?
     let answers: Vec<NodeAnswer> = []
     let failed: Vec<str> = []
     for admin in admins {
-        let auth = AdminAuth { admin: admin.clone(), token: a.token.clone() }
+        let auth = AdminAuth { admin: admin.clone(), token: a.token.clone(), ca: a.ca.clone(), server_name: a.server_name.clone() }
         let got: Result<NodeAnswer, CliError> = try ask_node(auth, a.command, method, target)
         match move got {
             .Ok(n) => answers.push(n),
@@ -221,7 +223,7 @@ priv struct NodeAnswer {
     pub topics: str = "",
 }
 
-priv fn ask_node(auth: AdminAuth, command: str, method: str, target: str) -> NodeAnswer needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
+priv fn ask_node(auth: AdminAuth, command: str, method: str, target: str) -> NodeAnswer needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { CliError } {
     let (cs, cb) = admin_exchange(auth, "GET", "/api/cluster")?
     let id = if cs == 200 { (try std.json.decode<ClusterInfo>(cb)).ok() ?? ClusterInfo {} } else { ClusterInfo {} }
     let node = if id.node.is_empty() { auth.admin.clone() } else { id.node.clone() }
@@ -305,7 +307,7 @@ priv fn merge_answers(a: CtlArgs, answers: [NodeAnswer]) -> str fails { CliError
 }
 
 /// Runs one `ctl` command on one admin server and returns what to print.
-priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { CliError } {
+priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } fails { CliError } {
     let (method, target) = ctl_request(a)?
     let body = admin_ok(auth_of(a), method, target)?
     if a.command == "status" {
@@ -330,9 +332,15 @@ priv fn run_one(a: CtlArgs) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Cl
 }
 
 /// Runs `arteria ctl` with the arguments after `ctl` and returns the exit status.
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs, std.sys.TlsRoots, tls.Tls } {
     let done: Result<CtlReport, CliError> = try {
         let a = parse_ctl(args, std.sys.Env.var("ARTERIA_ADMIN"), std.sys.Env.var("ARTERIA_ADMIN_TOKEN"))?
+        if a.ca.is_empty() {
+            if std.sys.Env.var("ARTERIA_ADMIN_CA") is .Some(v) { a.ca = v.trim() }
+        }
+        if a.server_name.is_empty() {
+            if std.sys.Env.var("ARTERIA_ADMIN_SERVER_NAME") is .Some(v) { a.server_name = v.trim() }
+        }
         if a.command == "help" { fail CliError { text: CTL_USAGE } }
         run_ctl(a)?
     }

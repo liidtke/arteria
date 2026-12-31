@@ -130,7 +130,7 @@ priv fn take_live(mut c: Client) -> Conn fails { Error } {
 }
 
 /// Closes the current connection if there is one and forgets it.
-priv fn drop_conn(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
+priv fn drop_conn(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let old = take_conn(mut c)
     match move old {
         .Some(conn) => conn.close(),
@@ -139,7 +139,7 @@ priv fn drop_conn(mut c: Client) needs { std.sys.Net, std.sys.Poll } {
 }
 
 /// Stores `live` as the current connection, closing any previous one.
-priv fn put_conn(mut c: Client, move live: Conn) needs { std.sys.Net, std.sys.Poll } {
+priv fn put_conn(mut c: Client, move live: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let old = std.mem.replace<Option<Conn>>(mut c.conn, .Some(move live))
     match move old {
         .Some(conn) => conn.close(),
@@ -148,7 +148,7 @@ priv fn put_conn(mut c: Client, move live: Conn) needs { std.sys.Net, std.sys.Po
 }
 
 priv fn replay(mut conn: Conn, declares: [Declaration], consumers: [Consumer])
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
     for d in declares {
         let reply = conn.request(body_of(d))?
@@ -162,7 +162,7 @@ priv fn replay(mut conn: Conn, declares: [Declaration], consumers: [Consumer])
 
 /// Dials the next reachable node and replays declarations and consumers. On failure sets the
 /// reconnect deadline and returns the last error.
-priv fn open_once(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+priv fn open_once(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let nodes = c.cfg.addresses()
     let n = nodes.len()
@@ -209,7 +209,7 @@ priv fn open_once(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll,
 }
 
 /// Connects now unless already connected. During the reconnect backoff it fails at once.
-priv fn ensure_fast(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+priv fn ensure_fast(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     if c.conn.is_some() { return }
     let now = std.sys.Clock.now()
@@ -223,7 +223,7 @@ priv fn ensure_fast(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Pol
 /// Sends one request on the current connection, taking it out of `c` so the borrow checker sees
 /// a plain local. Fatal errors close the connection and schedule a reconnect.
 priv fn request_on(mut c: Client, move body: arteria.wire.Body) -> arteria.wire.Body
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     ensure_fast(mut c)?
     let live = take_live(mut c)?
@@ -246,7 +246,7 @@ priv fn request_on(mut c: Client, move body: arteria.wire.Body) -> arteria.wire.
 }
 
 /// Sends one corr-0 frame on the current connection, taking it out of `c` like `request_on`.
-priv fn send_on(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+priv fn send_on(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     ensure_fast(mut c)?
     let live = take_live(mut c)?
@@ -274,14 +274,14 @@ priv fn consumer_index(c: Client, subscription: str) -> Option<u64> {
 
 /// Declares topic `name` (`0` partitions takes the broker default) and sends it now. The
 /// declaration is remembered and replayed on reconnect.
-pub fn Client.declare_topic(mut c: Client, name: str, partitions: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.declare_topic(mut c: Client, name: str, partitions: u16) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     c.declare_topic_with(name, partitions, 0, 0, 0)?
 }
 
 /// Declares topic `name` with its limits (`0` takes the broker default): `max_bytes` per
 /// partition, `max_age_ms` hard expiry and `min_age_ms` retention floor for replay.
-pub fn Client.declare_topic_with(mut c: Client, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.declare_topic_with(mut c: Client, name: str, partitions: u16, max_bytes: u64, max_age_ms: u64, min_age_ms: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let d = Declaration.Topic {
         name: name.clone(),
@@ -300,7 +300,7 @@ pub fn Client.declare_subscription_with(
     topics: [str],
     mode: arteria.wire.Mode,
     retry: arteria.wire.Retry,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let sorted: Vec<str> = []
     for t in topics { sorted.push(t.clone()) }
@@ -319,12 +319,12 @@ pub fn Client.declare_subscription_with(
 }
 
 /// Declares a `shared` subscription with the broker's default retry policy.
-pub fn Client.declare_subscription(mut c: Client, name: str, topics: [str]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.declare_subscription(mut c: Client, name: str, topics: [str]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     c.declare_subscription_with(name, topics, .Shared, arteria.wire.Retry {})?
 }
 
-priv fn declare(mut c: Client, d: Declaration) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+priv fn declare(mut c: Client, d: Declaration) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     ensure_fast(mut c)?
     let existed = c.declares.contains(d)
@@ -355,7 +355,7 @@ priv fn declare(mut c: Client, d: Declaration) needs { std.sys.Net, std.sys.Dns,
 /// outcomes in the same order. A non-zero `code` refuses that message only; callers that need
 /// an all-or-error call use `publish` or inspect the outcomes.
 pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Message>) -> Vec<arteria.wire.Outcome>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     if messages.is_empty() { return [] }
     ensure_fast(mut c)?
@@ -382,7 +382,7 @@ pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Messa
 /// Publishes one message and returns its outcome once the broker stored it; a refused message
 /// fails with `Error.Broker`.
 pub fn Client.publish(mut c: Client, move message: arteria.wire.Message) -> arteria.wire.Outcome
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let topic = message.topic.clone()
     let outcomes = c.publish_batch([message])?
@@ -403,7 +403,7 @@ pub fn Client.send(
     key: str,
     move headers: Vec<arteria.wire.Header>,
 ) -> arteria.wire.Outcome
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls }
     fails { Error }
 {
     let id = match (try std.Uuid.v7()) {
@@ -420,7 +420,7 @@ pub fn Client.send(
 }
 
 /// Subscribes to `subscription` with `credit` unacked deliveries; remembered for reconnects.
-pub fn Client.subscribe(mut c: Client, subscription: str, credit: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.subscribe(mut c: Client, subscription: str, credit: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     ensure_fast(mut c)?
     let before = consumer_index(c, subscription)
@@ -466,7 +466,7 @@ priv fn restore_consumer(mut c: Client, subscription: str, before: Option<u64>, 
 }
 
 /// Replaces the credit window of a subscribed consumer.
-pub fn Client.credit(mut c: Client, subscription: str, credit: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.credit(mut c: Client, subscription: str, credit: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let idx = consumer_index(c, subscription) ?? fail Error.Config("not consuming $subscription")
     let old = c.consumers[idx].credit
@@ -490,7 +490,7 @@ pub fn Client.credit(mut c: Client, subscription: str, credit: u32) needs { std.
 }
 
 /// Stops consuming `subscription`; its queued deliveries become available to other consumers.
-pub fn Client.unsubscribe(mut c: Client, subscription: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.unsubscribe(mut c: Client, subscription: str) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let idx = consumer_index(c, subscription) ?? return
     let _ = c.consumers.try_remove(idx)
@@ -509,7 +509,7 @@ pub fn Client.unsubscribe(mut c: Client, subscription: str) needs { std.sys.Net,
 /// Waits for the next delivery, reconnecting with exponential backoff when the connection is lost.
 /// Returns `None` when `timeout_ms` passes (`None` waits forever).
 pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<arteria.wire.Delivery>
-    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let deadline: Option<u64> = match timeout_ms {
         .Some(ms) => .Some(std.sys.Clock.now() + ms * 1_000_000),
@@ -581,19 +581,19 @@ pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<ar
     }
 }
 
-pub fn Client.ack(mut c: Client, tag: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.ack(mut c: Client, tag: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     send_on(mut c, .Ack([tag]))?
 }
 
-pub fn Client.ack_many(mut c: Client, move tags: Vec<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.ack_many(mut c: Client, move tags: Vec<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     send_on(mut c, .Ack(move tags))?
 }
 
 /// Nacks `tag`: `dead = true` dead-letters it, otherwise retries after `delay_ms` (0 uses the
 /// subscription's backoff).
-pub fn Client.nack(mut c: Client, tag: u64, dead: bool, reason: str, delay_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.nack(mut c: Client, tag: u64, dead: bool, reason: str, delay_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let action: arteria.wire.Action = if dead { .Dead } else { .Retry }
     send_on(mut c, .Nack {
@@ -604,12 +604,12 @@ pub fn Client.nack(mut c: Client, tag: u64, dead: bool, reason: str, delay_ms: u
     })?
 }
 
-pub fn Client.extend(mut c: Client, tag: u64, lease_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.extend(mut c: Client, tag: u64, lease_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     send_on(mut c, .Extend { tag, lease_ms })?
 }
 
-pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } fails { Error }
+pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let reply = request_on(mut c, .Ping)?
     if reply != .Pong { fail Error.Protocol("expected PONG") }
@@ -617,7 +617,7 @@ pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll
 
 /// The oldest broker `corr = 0` error on the current connection, such as a refused `ACK`.
 pub fn Client.take_error(mut c: Client) -> Option<arteria.wire.Error>
-    needs { std.sys.Net, std.sys.Poll }
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls }
 {
     let held = std.mem.replace<Option<Conn>>(mut c.conn, .None)
     match move held {
@@ -632,7 +632,7 @@ pub fn Client.take_error(mut c: Client) -> Option<arteria.wire.Error>
 }
 
 /// Sends `CLOSE` if connected and releases the connection.
-pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll } {
+pub fn Client.close(move c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     drop_conn(mut c)
     let Client { conn, .. } = move c
     match move conn {
