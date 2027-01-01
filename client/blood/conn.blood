@@ -30,6 +30,8 @@ pub linear struct Conn {
     /// Reusable buffer for encoding one outgoing frame.
     priv tx: std.bytes.Bytes,
     priv pending: std.VecDeque<arteria.wire.Delivery>,
+    /// Cap on buffered unsolicited `DELIVER` frames; exceeding it marks the connection broken.
+    priv max_pending: u64,
     /// `ERROR` frames the broker sent with `corr = 0` (for example a refused `ACK`).
     priv errors: std.VecDeque<arteria.wire.Error>,
     priv next_corr: u32,
@@ -312,6 +314,7 @@ priv fn open_connection(node: Address, cfg: Config) -> Conn
         rx_pos: 0,
         tx: std.bytes.Bytes.with_capacity(READ_CHUNK),
         pending: std.VecDeque.new<arteria.wire.Delivery>(),
+        max_pending: cfg.max_pending_deliveries,
         errors: std.VecDeque.new<arteria.wire.Error>(),
         next_corr: 0,
         session: Session {},
@@ -517,16 +520,20 @@ priv fn send_tx(mut conn: Conn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
     }
 }
 
-priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
-{
-    if conn.broken { fail Error.Io("connection is closed") }
-    conn.tx.clear()
+priv fn append_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body) fails { Error } {
     let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode(arteria.wire.Frame { corr, body }, mut conn.tx)
     if encoded is .Err(e) {
         conn.broken = true
         fail Error.Protocol("cannot encode frame: ${e.text}")
     }
+}
+
+priv fn write_frame(mut conn: Conn, corr: u32, move body: arteria.wire.Body)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    if conn.broken { fail Error.Io("connection is closed") }
+    conn.tx.clear()
+    append_frame(mut conn, corr, move body)?
     send_tx(mut conn)?
 }
 
@@ -537,6 +544,21 @@ priv fn write_publish_frame(mut conn: Conn, corr: u32, messages: [arteria.wire.M
     if conn.broken { fail Error.Io("connection is closed") }
     conn.tx.clear()
     let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode_publish(corr, messages, mut conn.tx)
+    if encoded is .Err(e) {
+        conn.broken = true
+        fail Error.Protocol("cannot encode PUBLISH frame: ${e.text}")
+    }
+    send_tx(mut conn)?
+}
+
+/// Writes a `PUBLISH` frame containing only `messages[idx[k]]`, encoding straight from the
+/// caller's borrowed slice so the message bodies are never cloned.
+priv fn write_publish_indices_frame(mut conn: Conn, corr: u32, messages: [arteria.wire.Message], idx: [u64])
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    if conn.broken { fail Error.Io("connection is closed") }
+    conn.tx.clear()
+    let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode_publish_indices(corr, messages, idx, mut conn.tx)
     if encoded is .Err(e) {
         conn.broken = true
         fail Error.Protocol("cannot encode PUBLISH frame: ${e.text}")
@@ -569,6 +591,114 @@ priv fn wait_readable(mut conn: Conn, timeout_ns: Option<u64>) -> bool
     }
 }
 
+/// Decodes one already-buffered frame if `rx` holds a complete one.
+priv fn next_buffered_frame(mut conn: Conn) -> Option<arteria.wire.Frame>
+    needs { std.sys.Clock } fails { Error }
+{
+    let at = conn.rx_pos
+    let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(conn.rx.view_of()[at..], conn.session.max_frame)
+    match measured {
+        .Ok(.Some(n)) => {
+            let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(conn.rx.view_of()[at..at + n])
+            let frame = match decoded {
+                .Ok(f) => f,
+                .Err(e) => {
+                    conn.broken = true
+                    fail Error.Protocol("cannot decode frame: ${e.text}")
+                },
+            }
+            conn.rx_pos = at + n
+            if conn.rx_pos == conn.rx.len() {
+                conn.rx.clear()
+                conn.rx_pos = 0
+            }
+            conn.last_rx_ns = std.sys.Clock.now()
+            conn.ping_sent_ns = 0
+            .Some(frame)
+        },
+        .Ok(.None) => {
+            if conn.rx_pos > 0 {
+                conn.rx.consume(conn.rx_pos)
+                conn.rx_pos = 0
+            }
+            .None
+        },
+        .Err(e) => {
+            conn.broken = true
+            fail Error.Protocol("bad frame header: ${e.text}")
+        },
+    }
+}
+
+priv enum ReadyRead {
+    Frame(arteria.wire.Frame)
+    Progress
+    Empty
+}
+
+/// Reads and parses any bytes already available without waiting for the socket. A partial frame
+/// leaves its bytes buffered and reports `.Progress`; `.Empty` means the socket had no data.
+priv fn read_ready_frame(mut conn: Conn) -> ReadyRead
+    needs { std.sys.Net, std.sys.Clock, tls.Tls } fails { Error }
+{
+    let progressed = false
+    loop {
+        match next_buffered_frame(mut conn)? {
+            .Some(frame) => return .Frame(frame),
+            .None => {},
+        }
+        if conn.tls_mode {
+            match move tls_read_step(mut conn) {
+                .Ok(.Moved(n)) => {
+                    progressed = true
+                    if n > 0 { conn.last_rx_ns = std.sys.Clock.now() }
+                    continue
+                },
+                .Ok(.Blocked) => return if progressed { .Progress } else { .Empty },
+                .Ok(.Ended) => {
+                    conn.broken = true
+                    fail Error.Closed(0, "broker closed the connection")
+                },
+                .Err(e) => {
+                    conn.broken = true
+                    fail e.clone()
+                },
+            }
+        }
+        let got: Result<u64, std.sys.IoError> = raw_recv(conn.fd, mut conn.rx, READ_CHUNK)
+        match move got {
+            .Ok(0) => {
+                conn.broken = true
+                fail Error.Closed(0, "broker closed the connection")
+            },
+            .Ok(n) => {
+                progressed = true
+                if n > 0 { conn.last_rx_ns = std.sys.Clock.now() }
+                continue
+            },
+            .Err(e) => if e.kind == .WouldBlock {
+                return if progressed { .Progress } else { .Empty }
+            } else {
+                conn.broken = true
+                fail Error.Io(std.text.show(e))
+            },
+        }
+    }
+}
+
+/// Drains every already-buffered or ready frame without blocking, answering pings and buffering
+/// deliveries through `unsolicited`.
+priv fn poll_ready_frames(mut conn: Conn)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    loop {
+        match read_ready_frame(mut conn)? {
+            .Frame(frame) => unsolicited(mut conn, move frame)?,
+            .Progress | .Empty => return,
+        }
+    }
+}
+
 /// Reads one frame, waiting at most `timeout_ns`. Returns `None` on timeout.
 priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wire.Frame>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
@@ -578,42 +708,17 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
         .None => std.u64.MAX,
     }
     loop {
-        let at = conn.rx_pos
-        let measured: Result<Option<u64>, arteria.wire.Error> = try arteria.wire.frame_len(conn.rx.view_of()[at..], conn.session.max_frame)
-        match measured {
-            .Ok(.Some(n)) => {
-                let decoded: Result<arteria.wire.Frame, arteria.wire.Error> = try arteria.wire.decode(conn.rx.view_of()[at..at + n])
-                let frame = match decoded {
-                    .Ok(f) => f,
-                    .Err(e) => {
-                        conn.broken = true
-                        fail Error.Protocol("cannot decode frame: ${e.text}")
-                    },
-                }
-                conn.rx_pos = at + n
-                if conn.rx_pos == conn.rx.len() {
-                    conn.rx.clear()
-                    conn.rx_pos = 0
-                }
-                conn.last_rx_ns = std.sys.Clock.now()
-                conn.ping_sent_ns = 0
-                return .Some(frame)
-            },
-            .Ok(.None) => {
-                if conn.rx_pos > 0 {
-                    conn.rx.consume(conn.rx_pos)
-                    conn.rx_pos = 0
-                }
-            },
-            .Err(e) => {
-                conn.broken = true
-                fail Error.Protocol("bad frame header: ${e.text}")
-            },
+        match next_buffered_frame(mut conn)? {
+            .Some(frame) => return .Some(frame),
+            .None => {},
         }
         if conn.tls_mode {
             loop {
                 match move tls_read_step(mut conn) {
-                    .Ok(.Moved(_)) => break,
+                    .Ok(.Moved(n)) => {
+                        if n > 0 { conn.last_rx_ns = std.sys.Clock.now() }
+                        break
+                    },
                     .Ok(.Ended) => {
                         conn.broken = true
                         fail Error.Closed(0, "broker closed the connection")
@@ -648,7 +753,10 @@ priv fn read_frame(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.wi
                 conn.broken = true
                 fail Error.Closed(0, "broker closed the connection")
             },
-            .Ok(_) => continue,
+            .Ok(n) => {
+                if n > 0 { conn.last_rx_ns = std.sys.Clock.now() }
+                continue
+            },
             .Err(e) => if e.kind == .WouldBlock {
                 continue
             } else {
@@ -685,8 +793,14 @@ priv fn read_watched(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.
         let silence_at = if window > 0 {
             let at = std.u64.saturating_add(conn.last_rx_ns, window)
             if now >= at {
-                conn.broken = true
-                fail Error.Io("broker silent for ${window / 1_000_000} ms")
+                match read_ready_frame(mut conn)? {
+                    .Frame(frame) => return .Some(frame),
+                    .Progress => continue,
+                    .Empty => {
+                        conn.broken = true
+                        fail Error.Io("broker silent for ${window / 1_000_000} ms")
+                    },
+                }
             }
             at
         } else { std.u64.MAX }
@@ -717,6 +831,18 @@ priv fn read_watched(mut conn: Conn, timeout_ns: Option<u64>) -> Option<arteria.
     }
 }
 
+/// Buffers one unsolicited `DELIVER`, failing closed at the configured cap. Nothing is ACKed or
+/// dropped locally: the buffered deliveries stay unacknowledged, so closing the connection makes
+/// the broker redeliver them.
+priv fn push_pending(mut conn: Conn, move d: arteria.wire.Delivery) fails { Error } {
+    if conn.pending.len() >= conn.max_pending {
+        let cap = conn.max_pending
+        conn.broken = true
+        fail Error.Protocol("pending delivery buffer exceeded cap of $cap; reconnect to redeliver")
+    }
+    conn.pending.push_back(move d)
+}
+
 /// Handles a frame with no matching pending request: answers broker `PING`s, buffers
 /// `DELIVER`s, records `corr = 0` broker errors and fails on `CLOSE`.
 priv fn unsolicited(mut conn: Conn, move frame: arteria.wire.Frame)
@@ -726,7 +852,7 @@ priv fn unsolicited(mut conn: Conn, move frame: arteria.wire.Frame)
     match move frame.body {
         .Ping => write_frame(mut conn, corr, .Pong)?,
         .Pong => {},
-        .Deliver(d) => conn.pending.push_back(d),
+        .Deliver(d) => push_pending(mut conn, move d)?,
         .Error { code, text } => push_error(mut conn, arteria.wire.Error { code, text }),
         .Close { code, text } => {
             conn.broken = true
@@ -739,14 +865,9 @@ priv fn unsolicited(mut conn: Conn, move frame: arteria.wire.Frame)
     }
 }
 
-/// Sends `body` with a fresh `corr` and returns the matching reply (`ERROR` becomes
-/// `Error.Broker`). Frames that arrive in between are pumped: `PING`s are answered and
-/// `DELIVER`s buffered for `next_delivery`.
-pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wire.Body
+priv fn await_reply(mut conn: Conn, corr: u32) -> arteria.wire.Body
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
-    let corr = next_corr(mut conn)
-    write_frame(mut conn, corr, move body)?
     loop {
         let next = read_watched(mut conn, .None)?
         let .Some(frame) = next else { continue }
@@ -758,6 +879,77 @@ pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wir
         }
         unsolicited(mut conn, move frame)?
         continue
+    }
+}
+
+/// Sends `body` with a fresh `corr` and returns the matching reply (`ERROR` becomes
+/// `Error.Broker`). Frames that arrive in between are pumped: `PING`s are answered and
+/// `DELIVER`s buffered for `next_delivery`.
+pub fn Conn.request(mut conn: Conn, move body: arteria.wire.Body) -> arteria.wire.Body
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    let corr = next_corr(mut conn)
+    write_frame(mut conn, corr, move body)?
+    await_reply(mut conn, corr)?
+}
+
+/// Writes every request in `bodies` with its own fresh `corr` before reading any reply, then
+/// waits for all replies and returns them in request order (`ERROR` becomes `Error.Broker`).
+/// Frames that arrive between replies are pumped like `Conn.request`.
+pub fn Conn.request_pipeline(mut conn: Conn, move bodies: Vec<arteria.wire.Body>) -> Vec<arteria.wire.Body>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    if conn.broken { fail Error.Io("connection is closed") }
+    let corrs: Vec<u32> = Vec.with_capacity(bodies.len())
+    conn.tx.clear()
+    for body in move bodies {
+        let corr = next_corr(mut conn)
+        append_frame(mut conn, corr, move body)?
+        corrs.push(corr)
+    }
+    if corrs.is_empty() { return [] }
+    send_tx(mut conn)?
+    let replies: Vec<arteria.wire.Body> = Vec.filled(corrs.len(), .Ok)
+    let received: Vec<bool> = Vec.filled(corrs.len(), false)
+    let got: u64 = 0
+    let first_error: Option<Error> = .None
+    while got < corrs.len() {
+        let next = read_watched(mut conn, .None)?
+        let .Some(frame) = next else { continue }
+        let corr = frame.corr
+        let slot: Option<u64> = .None
+        for i in 0..corrs.len() {
+            if corrs[i] == corr {
+                slot = .Some(i)
+                break
+            }
+        }
+        let .Some(i) = slot else {
+            unsolicited(mut conn, move frame)?
+            continue
+        }
+        if received[i] {
+            conn.broken = true
+            fail Error.Protocol("duplicate reply for corr $corr")
+        }
+        match move frame.body {
+            .Error { code, text } => {
+                if first_error.is_none() {
+                    first_error = .Some(Error.Broker(code, text))
+                }
+                received[i] = true
+                got += 1
+            },
+            reply => {
+                replies[i] = reply
+                received[i] = true
+                got += 1
+            },
+        }
+    }
+    match first_error {
+        .Some(e) => fail e,
+        .None => replies,
     }
 }
 
@@ -834,55 +1026,54 @@ priv fn message_bytes(m: arteria.wire.Message) -> u64 {
     n
 }
 
-/// Publishes `messages` as `PUBLISH` frames of at most `batch_size` messages and `max_frame`
-/// encoded bytes, keeping up to the broker's `max_inflight` messages unconfirmed locally and
-/// collecting `CONFIRM`s in order. A single message that cannot fit in `max_frame` is refused
-/// before anything is sent. Deliveries that arrive while waiting are buffered for
+/// Publishes borrowed `messages` as `PUBLISH` frames of at most `batch_size` messages and
+/// `max_frame` encoded bytes, keeping up to the broker's `max_inflight` messages unconfirmed
+/// locally and collecting `CONFIRM`s in order. A single message that cannot fit in `max_frame`
+/// is refused before anything is sent. Deliveries that arrive while waiting are buffered for
 /// `next_delivery`.
-pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Message>, batch_size: u64) -> Vec<arteria.wire.Outcome>
+pub fn Conn.publish_window_ref(mut conn: Conn, messages: [arteria.wire.Message], batch_size: u64) -> Vec<arteria.wire.Outcome>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
-    if messages.is_empty() { return [] }
+    let total = messages.len()
+    if total == 0 { return [] }
     let max_frame = conn.session.max_frame.to_u64()
-    for m in messages {
-        let need = PUBLISH_FRAME_OVERHEAD + message_bytes(m)
+    for i in 0..total {
+        let need = PUBLISH_FRAME_OVERHEAD + message_bytes(messages[i])
         if need > max_frame {
             fail Error.Protocol("message needs $need bytes, over max_frame $max_frame")
         }
     }
-    let queue = std.VecDeque.with_capacity<arteria.wire.Message>(messages.len())
-    for m in move messages { queue.push_back(m) }
     let chunk = std.num.max(1, batch_size)
     let window = if conn.session.max_inflight == 0 { 1 } else { conn.session.max_inflight.to_u64() }
     let pending = std.VecDeque.new<BatchSent>()
     let outcomes: Vec<arteria.wire.Outcome> = []
     let inflight: u64 = 0
+    let sent_index: u64 = 0
     loop {
-        if queue.is_empty() && pending.is_empty() { break }
-        while !queue.is_empty() && inflight < window {
+        if sent_index >= total && pending.is_empty() { break }
+        while sent_index < total && inflight < window {
             let room = window - inflight
             let limit = std.num.min(chunk, room)
-            let batch: Vec<arteria.wire.Message> = Vec.with_capacity(limit)
+            let batch_idx: Vec<u64> = Vec.with_capacity(limit)
             let bytes: u64 = 0
-            while batch.len() < limit && !queue.is_empty() {
-                let .Some(m) = queue.pop_front() else { break }
-                let n = message_bytes(m)
-                if !batch.is_empty() && PUBLISH_FRAME_OVERHEAD + bytes + n > max_frame {
-                    queue.push_front(m)
+            while batch_idx.len() < limit && sent_index < total {
+                let n = message_bytes(messages[sent_index])
+                if !batch_idx.is_empty() && PUBLISH_FRAME_OVERHEAD + bytes + n > max_frame {
                     break
                 }
-                batch.push(move m)
+                batch_idx.push(sent_index)
                 bytes += n
+                sent_index += 1
             }
-            let count = batch.len()
+            let count = batch_idx.len()
             if count == 0 { break }
             let corr = next_corr(mut conn)
-            write_publish_frame(mut conn, corr, batch.view_of())?
+            write_publish_indices_frame(mut conn, corr, messages, batch_idx.view_of())?
             pending.push_back(BatchSent { corr, count })
             inflight += count
         }
         if pending.is_empty() {
-            if queue.is_empty() { break }
+            if sent_index >= total { break }
             continue
         }
         let next = read_watched(mut conn, .None)?
@@ -906,7 +1097,7 @@ pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Messa
                 inflight -= done.count
                 for o in list { outcomes.push(o) }
             },
-            .Deliver(d) => conn.pending.push_back(d),
+            .Deliver(d) => push_pending(mut conn, move d)?,
             .Ping => write_frame(mut conn, corr, .Pong)?,
             .Pong => {},
             .Error { code, text } => {
@@ -929,6 +1120,13 @@ pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Messa
         continue
     }
     outcomes
+}
+
+/// Owning compatibility wrapper around [[Conn.publish_window_ref]].
+pub fn Conn.publish_window(mut conn: Conn, move messages: Vec<arteria.wire.Message>, batch_size: u64) -> Vec<arteria.wire.Outcome>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
+{
+    conn.publish_window_ref(messages.view_of(), batch_size)?
 }
 
 /// Sends `CLOSE` when the connection is healthy, then releases the socket and poller.

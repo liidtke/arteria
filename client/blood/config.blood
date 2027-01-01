@@ -81,6 +81,10 @@ pub struct Config {
     pub reconnect_max_ms: u64 = 10_000
     /// Most messages in one `PUBLISH` frame when `publish_batch` splits a larger batch.
     pub max_batch: u64 = 256
+    /// Most unacknowledged `DELIVER` frames buffered while another request waits for its reply.
+    /// Exceeding the cap marks the connection broken and fails with `Error.Protocol`; buffered
+    /// deliveries are never ACKed or dropped locally, so the broker redelivers them after reconnect.
+    pub max_pending_deliveries: u64 = 4_096
 }
 
 /// A client for `127.0.0.1:5680`.

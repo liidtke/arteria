@@ -167,6 +167,7 @@ public sealed class ArteriaSubscription : ArteriaEndpoint
     public override async ValueTask<IListener> BuildListenerAsync(IWolverineRuntime runtime, IReceiver receiver)
     {
         var listener = new ArteriaListener(this, _transport, runtime, receiver);
+        _transport.TrackListener(listener);
         await listener.StartAsync().ConfigureAwait(false);
         return listener;
     }
@@ -179,8 +180,10 @@ public sealed class ArteriaTransport : TransportBase<ArteriaEndpoint>, IAsyncDis
 {
     private readonly ConcurrentDictionary<string, ArteriaTopic> _topics = new();
     private readonly ConcurrentDictionary<string, ArteriaSubscription> _subscriptions = new();
+    private readonly ConcurrentDictionary<ArteriaListener, byte> _listeners = new();
     private readonly object _clientLock = new();
     private ArteriaClient? _client;
+    private int _disposed;
 
     public ArteriaTransport() : base("arteria", "Arteria", Array.Empty<string>()) { }
 
@@ -217,11 +220,31 @@ public sealed class ArteriaTransport : TransportBase<ArteriaEndpoint>, IAsyncDis
             : Topic(name);
     }
 
+    internal void TrackListener(ArteriaListener listener) => _listeners.TryAdd(listener, 0);
+
+    internal void UntrackListener(ArteriaListener listener) => _listeners.TryRemove(listener, out _);
+
     public async ValueTask DisposeAsync()
     {
-        if (_client is not null)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
         {
-            await _client.DisposeAsync().ConfigureAwait(false);
+            return;
+        }
+        // Drain every listener before disposing the shared client/store they settle through.
+        foreach (var listener in _listeners.Keys)
+        {
+            try
+            {
+                await listener.StopAsync().ConfigureAwait(false);
+            }
+            catch
+            {
+            }
+        }
+        var client = _client;
+        if (client is not null)
+        {
+            await client.DisposeAsync().ConfigureAwait(false);
         }
         if (Settings is IAsyncDisposable disposable)
         {
@@ -242,6 +265,12 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
     private readonly ArteriaTransport _transport;
     private readonly IReceiver _receiver;
     private readonly ArteriaMapper _mapper;
+    private readonly object _lifecycleLock = new();
+    private int _inFlight;
+    private bool _accepting = true;
+    private TaskCompletionSource? _drained;
+    private Task? _stopTask;
+    private bool _settlementsBlocked;
 
     public ArteriaListener(ArteriaSubscription endpoint, ArteriaTransport transport, IWolverineRuntime runtime, IReceiver receiver)
     {
@@ -259,10 +288,34 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
         var client = _transport.Client;
         var topics = _endpoint.Topics.ToList();
         var settings = _endpoint.ResolvedSettings;
-        foreach (var topic in topics)
+
+        // Declare topics concurrently so 300-table startup does not pay 300 serial RTTs.
+        var concurrency = Math.Max(1, _transport.Settings.DeclarationConcurrency);
+        if (topics.Count <= 1 || concurrency == 1)
         {
-            await client.DeclareTopicAsync(topic, _transport.Settings.Partitions).ConfigureAwait(false);
+            foreach (var topic in topics)
+            {
+                await client.DeclareTopicAsync(topic, _transport.Settings.Partitions).ConfigureAwait(false);
+            }
         }
+        else
+        {
+            using var gate = new SemaphoreSlim(Math.Min(concurrency, topics.Count), Math.Min(concurrency, topics.Count));
+            var declarations = topics.Select(async topic =>
+            {
+                await gate.WaitAsync().ConfigureAwait(false);
+                try
+                {
+                    await client.DeclareTopicAsync(topic, _transport.Settings.Partitions).ConfigureAwait(false);
+                }
+                finally
+                {
+                    gate.Release();
+                }
+            });
+            await Task.WhenAll(declarations).ConfigureAwait(false);
+        }
+
         await client.DeclareSubscriptionAsync(
             _endpoint.SubscriptionName,
             topics,
@@ -271,14 +324,67 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
         await client.ConsumeWithConnectionAsync(
             _endpoint.SubscriptionName,
             settings.Credit,
-            (connection, delivery) => _ = Task.Run(() => ProcessDeliveryAsync(connection, delivery))).ConfigureAwait(false);
+            (connection, delivery) => DispatchTracked(connection, delivery)).ConfigureAwait(false);
     }
 
-    private static async Task SettleBestEffortAsync(Func<Task> settle)
+    private void DispatchTracked(Connection connection, Delivery delivery)
+    {
+        Task task;
+        lock (_lifecycleLock)
+        {
+            if (!_accepting)
+            {
+                return;
+            }
+            _inFlight++;
+            task = Task.Run(() => ProcessDeliveryAsync(connection, delivery));
+        }
+        _ = CompleteTrackedAsync(task);
+    }
+
+    private async Task CompleteTrackedAsync(Task task)
     {
         try
         {
-            await settle().ConfigureAwait(false);
+            await task.ConfigureAwait(false);
+        }
+        catch
+        {
+        }
+        TaskCompletionSource? drained = null;
+        lock (_lifecycleLock)
+        {
+            _inFlight--;
+            if (_inFlight == 0 && _drained is not null)
+            {
+                drained = _drained;
+                _drained = null;
+            }
+        }
+        drained?.TrySetResult();
+    }
+
+    private async Task BestEffortSettleAsync(Func<Task> settle)
+    {
+        Task started;
+        lock (_lifecycleLock)
+        {
+            if (_settlementsBlocked)
+            {
+                return;
+            }
+            try
+            {
+                started = settle();
+            }
+            catch
+            {
+                return;
+            }
+        }
+        try
+        {
+            await started.ConfigureAwait(false);
         }
         catch
         {
@@ -307,20 +413,20 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
         }
         catch (DeliveryAckException)
         {
-            await SettleBestEffortAsync(() => client.AckOnAsync(connection, tag)).ConfigureAwait(false);
+            await BestEffortSettleAsync(() => client.AckOnAsync(connection, tag)).ConfigureAwait(false);
         }
         catch (DeliveryRetryException e)
         {
-            await SettleBestEffortAsync(() => client.NackOnAsync(connection, tag, false, e.Message)).ConfigureAwait(false);
+            await BestEffortSettleAsync(() => client.NackOnAsync(connection, tag, false, e.Message)).ConfigureAwait(false);
         }
         catch (DeliveryDeadLetterException e)
         {
-            await SettleBestEffortAsync(() => client.NackOnAsync(connection, tag, true, e.Message)).ConfigureAwait(false);
+            await BestEffortSettleAsync(() => client.NackOnAsync(connection, tag, true, e.Message)).ConfigureAwait(false);
         }
         catch (Exception e)
         {
             options.Client.Log?.Invoke($"receive failed: {e.Message}");
-            await SettleBestEffortAsync(() =>
+            await BestEffortSettleAsync(() =>
                 client.NackOnAsync(connection, tag, false, $"{e.GetType().Name}: {e.Message}")).ConfigureAwait(false);
         }
     }
@@ -348,32 +454,136 @@ public sealed class ArteriaListener : IListener, ISupportDeadLetterQueue
     public ValueTask CompleteAsync(Envelope envelope)
     {
         return envelope is ArteriaEnvelope { Connection: not null } e
-            ? new ValueTask(_transport.Client.AckOnAsync(e.Connection, e.Tag))
+            ? new ValueTask(BestEffortSettleAsync(() => _transport.Client.AckOnAsync(e.Connection, e.Tag)))
             : ValueTask.CompletedTask;
     }
 
     public ValueTask DeferAsync(Envelope envelope)
     {
         return envelope is ArteriaEnvelope { Connection: not null } e
-            ? new ValueTask(_transport.Client.NackOnAsync(e.Connection, e.Tag, false, "deferred"))
+            ? new ValueTask(BestEffortSettleAsync(() =>
+                _transport.Client.NackOnAsync(e.Connection, e.Tag, false, "deferred")))
             : ValueTask.CompletedTask;
     }
 
-    public ValueTask StopAsync() =>
-        new ValueTask(_transport.Client.StopConsumingAsync(_endpoint.SubscriptionName));
+    public Task StopAsync() => StopAsync(CancellationToken.None);
 
-    public ValueTask DisposeAsync() => StopAsync();
+    public Task StopAsync(CancellationToken cancellationToken)
+    {
+        lock (_lifecycleLock)
+        {
+            return _stopTask ??= StopCoreAsync(cancellationToken);
+        }
+    }
+
+    private async Task StopCoreAsync(CancellationToken cancellationToken)
+    {
+        var settings = _transport.Settings;
+        var timeout = settings.ShutdownTimeout;
+        try
+        {
+            try
+            {
+                var stop = _transport.Client.StopConsumingAsync(_endpoint.SubscriptionName);
+                if (timeout == Timeout.InfiniteTimeSpan)
+                {
+                    await stop.WaitAsync(cancellationToken).ConfigureAwait(false);
+                }
+                else
+                {
+                    await stop.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                }
+            }
+            catch (TimeoutException)
+            {
+                settings.Client.Log?.Invoke($"timed out stopping subscription '{_endpoint.SubscriptionName}'");
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (Exception e)
+            {
+                settings.Client.Log?.Invoke(
+                    $"error stopping subscription '{_endpoint.SubscriptionName}': {e.Message}");
+            }
+            finally
+            {
+                lock (_lifecycleLock)
+                {
+                    _accepting = false;
+                }
+            }
+
+            while (true)
+            {
+                Task? wait = null;
+                lock (_lifecycleLock)
+                {
+                    if (_inFlight == 0)
+                    {
+                        break;
+                    }
+                    _drained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    wait = _drained.Task;
+                }
+                try
+                {
+                    if (timeout == Timeout.InfiniteTimeSpan)
+                    {
+                        await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        await wait.WaitAsync(timeout, cancellationToken).ConfigureAwait(false);
+                    }
+                }
+                catch (TimeoutException)
+                {
+                    settings.Client.Log?.Invoke(
+                        $"timed out draining {_inFlight} in-flight deliveries for '{_endpoint.SubscriptionName}'");
+                    break;
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+            }
+        }
+        finally
+        {
+            lock (_lifecycleLock)
+            {
+                _accepting = false;
+                _settlementsBlocked = true;
+            }
+        }
+    }
+
+    ValueTask IListener.StopAsync() => new(StopAsync());
+
+    public ValueTask DisposeAsync()
+    {
+        _transport.UntrackListener(this);
+        return new ValueTask(StopAsync());
+    }
 
     public bool NativeDeadLetterQueueEnabled => true;
 
     public Task MoveToErrorsAsync(Envelope envelope, Exception ex)
     {
+        if (envelope is not ArteriaEnvelope { Connection: not null } e)
+        {
+            return Task.CompletedTask;
+        }
+        if (ex is DeliveryAckException)
+        {
+            return BestEffortSettleAsync(() => _transport.Client.AckOnAsync(e.Connection, e.Tag));
+        }
         var dead = ex is DeadLetterException
             || ex is DeliveryDeadLetterException
-            || !_transport.Settings.RetryInBroker;
-        return envelope is ArteriaEnvelope { Connection: not null } e
-            ? _transport.Client.NackOnAsync(e.Connection, e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
-            : Task.CompletedTask;
+            || (ex is not DeliveryRetryException && !_transport.Settings.RetryInBroker);
+        return BestEffortSettleAsync(() =>
+            _transport.Client.NackOnAsync(e.Connection, e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}"));
     }
 }
 
@@ -382,6 +592,7 @@ public sealed class ArteriaRoutingConvention : IMessageRoutingConvention
     private readonly ArteriaTransport _transport;
     private readonly HashSet<Type> _handled = new();
     private readonly Dictionary<Type, string> _typeSubscriptions = new();
+    private readonly Dictionary<string, string> _topicSubscriptions = new(StringComparer.Ordinal);
 
     public ArteriaRoutingConvention(ArteriaTransport transport)
     {
@@ -396,6 +607,15 @@ public sealed class ArteriaRoutingConvention : IMessageRoutingConvention
                         $"message type {type.FullName} is assigned to subscriptions '{other}' and '{name}'; a message type may belong to only one subscription");
                 }
                 _typeSubscriptions[type] = name;
+            }
+            foreach (var topic in settings.Topics)
+            {
+                if (_topicSubscriptions.TryGetValue(topic, out var other) && other != name)
+                {
+                    throw new InvalidOperationException(
+                        $"topic '{topic}' is assigned to subscriptions '{other}' and '{name}'; a topic may belong to only one subscription");
+                }
+                _topicSubscriptions[topic] = name;
             }
         }
     }
@@ -430,21 +650,30 @@ public sealed class ArteriaRoutingConvention : IMessageRoutingConvention
         }
         foreach (var (name, settings) in _transport.Settings.NamedSubscriptions)
         {
-            if (name != defaultName && settings.MessageTypes.Count == 0)
+            if (name != defaultName && settings.MessageTypes.Count == 0 && settings.Topics.Count == 0)
             {
                 throw new InvalidOperationException(
-                    $"subscription '{name}' has no MessageTypes; add at least one or remove it");
+                    $"subscription '{name}' has no MessageTypes or Topics; add at least one or remove it");
             }
         }
         foreach (var type in external)
         {
-            var name = _typeSubscriptions.TryGetValue(type, out var assigned) ? assigned : defaultName;
-            var topic = _transport.Settings.TryGetTypeTopic(type, out var mapped)
-                ? mapped
-                : Naming.TopicFor(type);
-            var sub = _transport.Subscription(name);
-            sub.Topics.Add(topic);
-            sub.IsListener = true;
+            var mapped = _transport.Settings.GetTypeTopics(type);
+            if (mapped.Count == 0)
+            {
+                mapped = new[] { Naming.TopicFor(type) };
+            }
+            foreach (var topic in mapped)
+            {
+                var name = _topicSubscriptions.TryGetValue(topic, out var assignedTopic)
+                    ? assignedTopic
+                    : _typeSubscriptions.TryGetValue(type, out var assignedType)
+                        ? assignedType
+                        : defaultName;
+                var sub = _transport.Subscription(name);
+                sub.Topics.Add(topic);
+                sub.IsListener = true;
+            }
         }
     }
 
@@ -454,23 +683,30 @@ public sealed class ArteriaRoutingConvention : IMessageRoutingConvention
         {
             return Enumerable.Empty<Endpoint>();
         }
-        var name = _transport.Settings.TryGetTypeTopic(messageType, out var mapped)
-            ? mapped
-            : Naming.TopicFor(messageType);
-        var topic = _transport.Topic(name);
-        lock (topic)
+        var mapped = _transport.Settings.GetTypeTopics(messageType);
+        if (mapped.Count == 0)
         {
-            if (!topic.Subscriptions.Any(s => s.Matches(messageType)))
-            {
-                var sub = Subscription.ForType(messageType);
-                var prop = typeof(Subscription).GetProperty(
-                    "IsFromConvention",
-                    System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
-                prop?.SetValue(sub, true);
-                topic.Subscriptions.Add(sub);
-            }
+            mapped = new[] { Naming.TopicFor(messageType) };
         }
-        return new[] { runtime.Endpoints.GetOrBuildSendingAgent(topic.Uri).Endpoint };
+        var endpoints = new List<Endpoint>(mapped.Count);
+        foreach (var name in mapped)
+        {
+            var topic = _transport.Topic(name);
+            lock (topic)
+            {
+                if (!topic.Subscriptions.Any(s => s.Matches(messageType)))
+                {
+                    var sub = Subscription.ForType(messageType);
+                    var prop = typeof(Subscription).GetProperty(
+                        "IsFromConvention",
+                        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic);
+                    prop?.SetValue(sub, true);
+                    topic.Subscriptions.Add(sub);
+                }
+            }
+            endpoints.Add(runtime.Endpoints.GetOrBuildSendingAgent(topic.Uri).Endpoint);
+        }
+        return endpoints;
     }
 }
 

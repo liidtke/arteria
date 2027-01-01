@@ -52,7 +52,8 @@ module Nodes =
 exception DeadLetter of reason: string
 
 type private PendingPublish =
-  { message: Message
+  { connection: Connection
+    message: Message
     reply: TaskCompletionSource<Outcome> }
 
 type private Consumer =
@@ -74,6 +75,8 @@ type private AckItem =
 type ArteriaClient(options: ClientOptions) =
   let stop = new CancellationTokenSource()
   let declares = List<Body>()
+  let declared = HashSet<Body>()
+  let declaring = Dictionary<Body, Task>()
   let consumers = ConcurrentDictionary<string, Consumer>()
   let queue = Channel.CreateUnbounded<PendingPublish>(UnboundedChannelOptions(SingleReader = true))
   let ackQueue = Channel.CreateUnbounded<AckItem>(UnboundedChannelOptions(SingleReader = true))
@@ -90,6 +93,10 @@ type ArteriaClient(options: ClientOptions) =
     match current with
     | Some c when c.IsOpen -> c
     | _ -> raise (BrokerError(Code.Protocol, "not connected to the broker"))
+
+  let connectionClosed (c: Connection) =
+    if c.Closed.IsCompletedSuccessfully then c.Closed.Result
+    else BrokerError(Code.Protocol, "connection closed")
 
   let route (c: Connection) (d: Delivery) =
     match consumers.TryGetValue d.subscription with
@@ -110,21 +117,74 @@ type ArteriaClient(options: ClientOptions) =
       ()
     }
 
+  let isDeclarationRefusal code =
+    code = Code.Conflict
+    || code = Code.Denied
+    || code = Code.UnknownTopic
+    || code = Code.Invalid
+
+  let observeFault (t: Task) =
+    if t.IsCompleted then
+      let _ = t.Exception
+      ()
+    else
+      t.ContinueWith(
+        (fun (t: Task) ->
+          let _ = t.Exception
+          ()),
+        TaskContinuationOptions.OnlyOnFaulted
+      )
+      |> ignore
+
   let setUp (c: Connection) =
     task {
       c.OnDelivery <- route c
       c.OnError <- fun code text -> log $"broker error {code}: {text}"
 
-      let replay = lock declares (fun () -> List.ofSeq declares)
+      let replay =
+        lock declares (fun () ->
+          declared.Clear()
+          List.ofSeq declares)
 
-      for d in replay do
-        let! _ = c.Request d
-        ()
+      let replies = ResizeArray<Task<Body>>()
+      let mutable next = 0
+      let mutable ready = false
 
-      for consumer in consumers.Values do
-        do! attach c consumer
+      try
+        // Write all declaration frames in order before awaiting any reply, then await the
+        // replies in order. A reconnect with 300 topics costs one RTT, not 300.
+        for d in replay do
+          let! reply = c.SendRequest d
+          replies.Add reply
 
-      current <- Some c
+        while next < replies.Count do
+          try
+            let! _ = replies[next]
+
+            lock declares (fun () ->
+              if declares.Contains replay[next] then
+                declared.Add replay[next] |> ignore)
+          with
+          | BrokerError(code, _) as e when isDeclarationRefusal code ->
+            lock declares (fun () ->
+              declares.Remove replay[next] |> ignore
+              declared.Remove replay[next] |> ignore)
+
+            raise e
+
+          next <- next + 1
+
+        for consumer in consumers.Values do
+          do! attach c consumer
+
+        current <- Some c
+        ready <- true
+      finally
+        for i in next .. replies.Count - 1 do
+          observeFault replies[i]
+
+        if not ready then
+          lock declares (fun () -> declared.Clear())
     }
 
   let nodes = Nodes.ofOptions options |> Array.ofList
@@ -169,7 +229,16 @@ type ArteriaClient(options: ClientOptions) =
           current <- None
           at <- at + 1
 
-          if DateTime.UtcNow - connectedAt >= healthyAfter then
+          let loadShed =
+            match why with
+            | BrokerError(code, _) when code = Code.Busy || code = Code.ShuttingDown -> true
+            | _ -> false
+
+          if loadShed then
+            // Load-shedding is not a healthy close: keep the failure/delay state so a
+            // single busy node cannot be hammered in a tight reconnect loop.
+            failed <- failed + 1
+          elif DateTime.UtcNow - connectedAt >= healthyAfter then
             delay <- options.reconnectMin
             failed <- 0
           else
@@ -252,33 +321,45 @@ type ArteriaClient(options: ClientOptions) =
           let mutable sent: PendingPublish list = [ first ]
 
           try
-            let c = connected ()
-            let maxFrame = int64 c.Session.maxFrame
-            let firstBytes = publishOverhead + messageBytes first.message
+            // Bind the wire write to the same connection whose publish-window permit this
+            // item acquired. A queued publish from a failed connection must not leak onto
+            // the next connection generation.
+            let c = first.connection
 
-            if firstBytes > maxFrame then
-              first.reply.TrySetException(
-                BrokerError(Code.TooLarge, $"message needs {firstBytes} bytes, over max_frame {maxFrame}")
-              )
-              |> ignore
+            if not c.IsOpen then
+              failAll [ first ] (connectionClosed c)
             else
-              let batch = List<PendingPublish>([ first ])
-              let mutable totalBytes = firstBytes
-              let mutable more = Unchecked.defaultof<PendingPublish>
-              let mutable adding = true
+              let maxFrame = int64 c.Session.maxFrame
+              let firstBytes = publishOverhead + messageBytes first.message
 
-              while adding && batch.Count < options.maxBatch && queue.Reader.TryRead(&more) do
-                let extra = messageBytes more.message
-                if totalBytes + extra > maxFrame then
-                  carry <- Some more
-                  adding <- false
-                else
-                  batch.Add more
-                  totalBytes <- totalBytes + extra
+              if firstBytes > maxFrame then
+                first.reply.TrySetException(
+                  BrokerError(Code.TooLarge, $"message needs {firstBytes} bytes, over max_frame {maxFrame}")
+                )
+                |> ignore
+              else
+                let batch = List<PendingPublish>([ first ])
+                let mutable totalBytes = firstBytes
+                let mutable more = Unchecked.defaultof<PendingPublish>
+                let mutable adding = true
 
-              sent <- List.ofSeq batch
-              let! reply = c.SendRequest(Publish(sent |> List.map _.message))
-              awaitConfirm sent reply |> ignore
+                while adding && batch.Count < options.maxBatch && queue.Reader.TryRead(&more) do
+                  if not (obj.ReferenceEquals(more.connection, c)) then
+                    carry <- Some more
+                    adding <- false
+                  else
+                    let extra = messageBytes more.message
+
+                    if totalBytes + extra > maxFrame then
+                      carry <- Some more
+                      adding <- false
+                    else
+                      batch.Add more
+                      totalBytes <- totalBytes + extra
+
+                sent <- List.ofSeq batch
+                let! reply = c.SendRequest(Publish(sent |> List.map _.message))
+                awaitConfirm sent reply |> ignore
           with e ->
             failAll sent e
       with :? OperationCanceledException ->
@@ -356,20 +437,54 @@ type ArteriaClient(options: ClientOptions) =
 
   member private _.Declare(body: Body) =
     task {
-      lock declares (fun () -> if not (declares.Contains body) then declares.Add body)
+      let mutable owned: TaskCompletionSource option = None
+      let mutable connection: Connection option = None
 
-      try
-        let! _ = (connected ()).Request body
-        ()
-      with
-      | BrokerError(code, text) when
-        code = Code.Conflict
-        || code = Code.Denied
-        || code = Code.UnknownTopic
-        || code = Code.Invalid
-        ->
-        lock declares (fun () -> declares.Remove body |> ignore)
-        raise (BrokerError(code, text))
+      let wait =
+        lock declares (fun () ->
+          match current with
+          | Some c when c.IsOpen && declared.Contains body -> Task.CompletedTask
+          | _ ->
+            if not (declares.Contains body) then
+              declares.Add body
+
+            match declaring.TryGetValue body with
+            | true, existing -> existing
+            | _ ->
+              let c = connected ()
+              let tcs = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+              owned <- Some tcs
+              connection <- Some c
+              declaring[body] <- tcs.Task
+              tcs.Task)
+
+      match owned with
+      | None -> do! wait
+      | Some tcs ->
+        let c = connection.Value
+
+        try
+          try
+            let! _ = c.Request body
+
+            lock declares (fun () ->
+              if declares.Contains body then
+                declared.Add body |> ignore)
+
+            tcs.TrySetResult() |> ignore
+          with
+          | BrokerError(code, _) as e when isDeclarationRefusal code ->
+            lock declares (fun () ->
+              declares.Remove body |> ignore
+              declared.Remove body |> ignore)
+
+            tcs.TrySetException e |> ignore
+            raise e
+          | e ->
+            tcs.TrySetException e |> ignore
+            raise e
+        finally
+          lock declares (fun () -> declaring.Remove body |> ignore)
     }
 
   /// Creates topic `name` if missing; `0` takes the broker default.
@@ -402,11 +517,10 @@ type ArteriaClient(options: ClientOptions) =
   member _.PublishAsync(message: Message) : Task<Outcome> =
     task {
       let c = connected ()
-      let w = c.PublishWindow
       use linked = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, c.StopToken)
 
       try
-        do! w.WaitAsync(linked.Token)
+        do! c.AcquirePublishPermit(linked.Token)
       with
       | :? OperationCanceledException
       | :? ObjectDisposedException ->
@@ -415,15 +529,12 @@ type ArteriaClient(options: ClientOptions) =
       try
         let reply = TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously)
 
-        if not (queue.Writer.TryWrite { message = message; reply = reply }) then
+        if not (queue.Writer.TryWrite { connection = c; message = message; reply = reply }) then
           raise (BrokerError(Code.ShuttingDown, "client is stopping"))
 
         return! reply.Task
       finally
-        try
-          w.Release() |> ignore
-        with :? ObjectDisposedException ->
-          ()
+        c.ReleasePublishPermit()
     }
 
   member this.PublishAsync(topic: string, body: byte[], ?key: string, ?headers: Header list, ?id: Id) : Task<Outcome> =
@@ -449,17 +560,33 @@ type ArteriaClient(options: ClientOptions) =
         let mutable offset = 0
         while offset < all.Length do
           let c = connected ()
-          let chunkSize = max 1 (min maxBatch (int c.Session.maxInflight))
-          let chunk = all |> List.skip offset |> List.truncate chunkSize
-          let w = c.PublishWindow
+          let maxFrame = int64 c.Session.maxFrame
+          let chunkLimit = max 1 (min maxBatch (int c.Session.maxInflight))
+          let chunk = ResizeArray<Message>()
+          let mutable bytes = publishOverhead
+          let mutable adding = true
+
+          while adding && chunk.Count < chunkLimit && offset + chunk.Count < all.Length do
+            let next = all[offset + chunk.Count]
+            let size = messageBytes next
+
+            if bytes + size > maxFrame then
+              if chunk.Count = 0 then
+                raise (BrokerError(Code.TooLarge, $"message needs {bytes + size} bytes, over max_frame {maxFrame}"))
+              adding <- false
+            else
+              chunk.Add next
+              bytes <- bytes + size
+
+          let chunkList = List.ofSeq chunk
           let mutable permits = 0
 
           try
             let linked = CancellationTokenSource.CreateLinkedTokenSource(stop.Token, c.StopToken)
             try
               try
-                for _ in chunk do
-                  do! w.WaitAsync(linked.Token)
+                for _ in chunkList do
+                  do! c.AcquirePublishPermit(linked.Token)
                   permits <- permits + 1
               with
               | :? OperationCanceledException
@@ -468,21 +595,18 @@ type ArteriaClient(options: ClientOptions) =
             finally
               linked.Dispose()
 
-            let! reply = c.Request(Publish chunk)
+            let! reply = c.Request(Publish chunkList)
 
             match reply with
-            | Confirm outcomes when outcomes.Length = chunk.Length ->
+            | Confirm outcomes when outcomes.Length = chunkList.Length ->
               for o in outcomes do
                 results.Add o
             | other -> raise (BrokerError(Code.Protocol, $"expected CONFIRM, got {other}"))
           finally
             for _ in 1 .. permits do
-              try
-                w.Release() |> ignore
-              with :? ObjectDisposedException ->
-                ()
+              c.ReleasePublishPermit()
 
-          offset <- offset + chunk.Length
+          offset <- offset + chunkList.Length
 
         return List.ofSeq results
     }

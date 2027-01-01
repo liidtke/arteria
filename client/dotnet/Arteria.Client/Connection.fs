@@ -25,7 +25,12 @@ type ConnectionOptions =
     serverName: string
     connectTimeout: TimeSpan
     /// How long one socket write may block before the connection fails.
-    writeTimeout: TimeSpan }
+    writeTimeout: TimeSpan
+    /// How often to send a client PING when the broker disabled heartbeats (WELCOME heartbeat 0).
+    /// Zero disables the client watchdog.
+    clientHeartbeatInterval: TimeSpan
+    /// How long to wait for PONG before failing the connection. Zero uses the interval.
+    clientHeartbeatTimeout: TimeSpan }
 
   static member Default =
     { host = "127.0.0.1"
@@ -36,7 +41,9 @@ type ConnectionOptions =
       caFile = ""
       serverName = ""
       connectTimeout = TimeSpan.FromSeconds 5.0
-      writeTimeout = TimeSpan.FromSeconds 10.0 }
+      writeTimeout = TimeSpan.FromSeconds 10.0
+      clientHeartbeatInterval = TimeSpan.FromSeconds 30.0
+      clientHeartbeatTimeout = TimeSpan.FromSeconds 10.0 }
 
 module private TlsHelpers =
   let openTlsStream (network: NetworkStream) (options: ConnectionOptions) (cancel: CancellationToken) : Task<Stream> =
@@ -78,55 +85,148 @@ type Session =
 /// One TCP connection to the broker. Requests are matched to replies by `corr`; the broker's
 /// PINGs are answered, and the connection fails after three heartbeats without any frame.
 /// Deliveries and errors the broker sends with `corr` 0 go to `OnDelivery` and `OnError`.
-type Connection private (client: TcpClient, stream: Stream, session: Session, writeTimeout: TimeSpan, initial: byte[]) =
+type Connection private (client: TcpClient, stream: Stream, session: Session, writeTimeout: TimeSpan, pingInterval: TimeSpan, pingTimeout: TimeSpan, initial: byte[]) =
   let pending = ConcurrentDictionary<uint32, TaskCompletionSource<Body>>()
   let writeLock = new SemaphoreSlim(1, 1)
+  let pingTimeout =
+    if pingTimeout > TimeSpan.Zero then pingTimeout
+    elif pingInterval > TimeSpan.Zero then pingInterval
+    else TimeSpan.FromSeconds 10.0
   let windowSize = max 1 (int session.maxInflight)
   let publishWindow = new SemaphoreSlim(windowSize, windowSize)
   let stop = new CancellationTokenSource()
+  let stopToken = stop.Token
   let closed = TaskCompletionSource<exn>(TaskCreationOptions.RunContinuationsAsynchronously)
+  let handleLock = obj()
+  let mutable disposeRequested = false
+  let mutable writeLockDisposed = false
+  let mutable publishWindowDisposed = false
+  let mutable writeUsers = 0
+  let mutable windowUsers = 0
   let mutable nextCorr = 0u
   let mutable onDelivery: Delivery -> unit = ignore
   let mutable onError: Code -> string -> unit = fun _ _ -> ()
 
+  let disposeSemaphoresIfIdle () =
+    let mutable disposeWrite = false
+    let mutable disposeWindow = false
+
+    lock handleLock (fun () ->
+      if disposeRequested then
+        if not writeLockDisposed && writeUsers = 0 then
+          writeLockDisposed <- true
+          disposeWrite <- true
+
+        if not publishWindowDisposed && windowUsers = 0 then
+          publishWindowDisposed <- true
+          disposeWindow <- true)
+
+    // SemaphoreSlim.Dispose while WaitAsync waiters are pending can leave them incomplete;
+    // only dispose once every waiter/user has left.
+    if disposeWrite then
+      try writeLock.Dispose() with _ -> ()
+
+    if disposeWindow then
+      try publishWindow.Dispose() with _ -> ()
+
+  let disposeHandles () =
+    let first =
+      lock handleLock (fun () ->
+        if disposeRequested then
+          false
+        else
+          disposeRequested <- true
+          true)
+
+    if first then
+      try stop.Dispose() with _ -> ()
+      disposeSemaphoresIfIdle ()
+
+  let exitWindow () =
+    lock handleLock (fun () -> windowUsers <- windowUsers - 1)
+    disposeSemaphoresIfIdle ()
+
   let fail (e: exn) =
     if closed.TrySetResult e then
-      stop.Cancel()
+      try stop.Cancel() with _ -> ()
 
       for KeyValue(corr, tcs) in pending do
         if pending.TryRemove corr |> fst then tcs.TrySetException e |> ignore
 
-      stream.Dispose()
-      client.Dispose()
+      try stream.Dispose() with _ -> ()
+      try client.Dispose() with _ -> ()
+      disposeHandles ()
+
+  let closedError () =
+    if closed.Task.IsCompletedSuccessfully then closed.Task.Result
+    else BrokerError(Code.Protocol, "connection closed")
+
+  let createTimeout (maximum: TimeSpan) =
+    try
+      let timeout = CancellationTokenSource.CreateLinkedTokenSource stopToken
+      if maximum > TimeSpan.Zero then timeout.CancelAfter maximum
+      timeout
+    with :? ObjectDisposedException ->
+      raise (closedError ())
 
   let write (frame: Frame) =
     task {
-      let bytes = encode frame
-      use timeout = CancellationTokenSource.CreateLinkedTokenSource stop.Token
+      if closed.Task.IsCompleted then raise closed.Task.Result
 
-      if writeTimeout > TimeSpan.Zero then
-        timeout.CancelAfter writeTimeout
+      let entered =
+        lock handleLock (fun () ->
+          if disposeRequested then
+            false
+          else
+            writeUsers <- writeUsers + 1
+            true)
+
+      if not entered then raise (closedError ())
 
       try
-        try
-          do! writeLock.WaitAsync(timeout.Token)
+        let bytes = encode frame
+        use timeout = createTimeout writeTimeout
 
+        try
           try
-            do! stream.WriteAsync(bytes, 0, bytes.Length, timeout.Token)
-          finally
-            writeLock.Release() |> ignore
-        with
-        | :? OperationCanceledException when not stop.IsCancellationRequested ->
-          raise (BrokerError(Code.Protocol, "write timed out"))
-      with e ->
-        fail e
-        raise e
+            do! writeLock.WaitAsync(timeout.Token)
+
+            try
+              do! stream.WriteAsync(bytes, 0, bytes.Length, timeout.Token)
+            finally
+              try writeLock.Release() |> ignore with :? ObjectDisposedException -> ()
+          with
+          | :? OperationCanceledException when not stopToken.IsCancellationRequested ->
+            raise (BrokerError(Code.Protocol, "write timed out"))
+          | :? ObjectDisposedException ->
+            raise (closedError ())
+        with e ->
+          fail e
+          if stopToken.IsCancellationRequested && not (e :? BrokerError) then
+            raise (closedError ())
+          else
+            raise e
+      finally
+        lock handleLock (fun () -> writeUsers <- writeUsers - 1)
+        disposeSemaphoresIfIdle ()
     }
+
+  let sendPong (corr: uint32) =
+    task {
+      try
+        do! write { corr = corr; body = Pong }
+      with _ ->
+        // `write` already fails the connection; observe the error so the read loop continues
+        // and no background task exception goes unobserved.
+        ()
+    }
+    |> ignore
 
   let dispatch (frame: Frame) =
     task {
       match frame.body with
-      | Ping -> do! write { corr = frame.corr; body = Pong }
+      // Answer PONG off the read loop: a blocked write must not stall incoming frames.
+      | Ping -> sendPong frame.corr
       | Deliver d -> onDelivery d
       | Close(code, text) when frame.corr = 0u ->
         fail (BrokerError(LanguagePrimitives.EnumOfValue<uint16, Code> code, $"broker closed the connection: {text}"))
@@ -149,7 +249,7 @@ type Connection private (client: TcpClient, stream: Stream, session: Session, wr
       let silence = if session.heartbeat > TimeSpan.Zero then session.heartbeat * 3.0 else TimeSpan.Zero
 
       try
-        while not stop.IsCancellationRequested do
+        while not stopToken.IsCancellationRequested do
           match frameLenAt buf start (count - start) session.maxFrame with
           | Some n ->
             let frame = decodeAt buf start n
@@ -162,27 +262,88 @@ type Connection private (client: TcpClient, stream: Stream, session: Session, wr
               start <- 0
               count <- live
             if count = buf.Length then Array.Resize(&buf, buf.Length * 2)
-            use timeout = CancellationTokenSource.CreateLinkedTokenSource stop.Token
-            if silence > TimeSpan.Zero then timeout.CancelAfter silence
+            use timeout = createTimeout silence
             let! got = stream.ReadAsync(buf.AsMemory(count), timeout.Token)
             if got = 0 then raise (BrokerError(Code.Protocol, "broker closed the connection"))
             count <- count + got
       with
-      | :? OperationCanceledException when not stop.IsCancellationRequested ->
+      | :? OperationCanceledException when not stopToken.IsCancellationRequested ->
         fail (BrokerError(Code.Protocol, "no frame from the broker in three heartbeats"))
       | e -> fail e
     }
 
-  member private _.Start() =
+  member private this.PingWatchdog() : Task =
+    task {
+      let mutable running = true
+
+      while running && not stopToken.IsCancellationRequested do
+        try
+          do! Task.Delay(pingInterval, stopToken)
+
+          let pingTask =
+            task {
+              match! this.Request Ping with
+              | Pong -> ()
+              | other -> return raise (BrokerError(Code.Protocol, $"expected PONG, got {other}"))
+            }
+
+          pingTask.ContinueWith(
+            (fun (t: Task) ->
+              let _ = t.Exception
+              ()),
+            TaskContinuationOptions.OnlyOnFaulted
+          )
+          |> ignore
+
+          try
+            do! pingTask.WaitAsync(pingTimeout, stopToken)
+          with :? TimeoutException ->
+            fail (BrokerError(Code.Protocol, $"no PONG from the broker in {pingTimeout}"))
+            running <- false
+        with
+        | :? OperationCanceledException when stopToken.IsCancellationRequested -> running <- false
+        | e ->
+          fail e
+          running <- false
+    }
+
+  member private this.Start() =
     Task.Run(fun () -> readLoop () :> Task) |> ignore
+
+    if session.heartbeat <= TimeSpan.Zero && pingInterval > TimeSpan.Zero then
+      Task.Run(fun () -> this.PingWatchdog()) |> ignore
 
   member _.Session = session
 
-  /// The in-flight publish window for this connection.
-  member internal _.PublishWindow = publishWindow
+  /// Waits for one in-flight publish window permit on this connection.
+  member internal _.AcquirePublishPermit(token: CancellationToken) : Task =
+    task {
+      let entered =
+        lock handleLock (fun () ->
+          if disposeRequested then
+            false
+          else
+            windowUsers <- windowUsers + 1
+            true)
+
+      if not entered then raise (closedError ())
+
+      try
+        do! publishWindow.WaitAsync(token)
+      with e ->
+        exitWindow ()
+        raise e
+    }
+
+  /// Releases a publish window permit acquired with `AcquirePublishPermit`.
+  member internal _.ReleasePublishPermit() : unit =
+    try
+      try publishWindow.Release() |> ignore with :? ObjectDisposedException -> ()
+    finally
+      exitWindow ()
 
   /// Cancelled when this connection fails or closes.
-  member internal _.StopToken = stop.Token
+  member internal _.StopToken = stopToken
 
   /// Called on the read loop for every DELIVER; keep it short.
   member _.OnDelivery
@@ -323,7 +484,17 @@ type Connection private (client: TcpClient, stream: Stream, session: Session, wr
 
           let trailing = Array.zeroCreate<byte> (count - consumed)
           if trailing.Length > 0 then Buffer.BlockCopy(buf, consumed, trailing, 0, trailing.Length)
-          let c = new Connection(client, stream, session, options.writeTimeout, trailing)
+          let c =
+            new Connection(
+              client,
+              stream,
+              session,
+              options.writeTimeout,
+              options.clientHeartbeatInterval,
+              options.clientHeartbeatTimeout,
+              trailing
+            )
+
           c.Start()
           return c
         | Error(code, text) -> return raise (BrokerError(code, text))

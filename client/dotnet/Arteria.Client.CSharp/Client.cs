@@ -13,12 +13,14 @@ namespace Arteria;
 public sealed class ArteriaClient : IAsyncDisposable
 {
     private sealed record Consumer(string Subscription, uint Credit, System.Action<Connection, Delivery> OnDelivery);
-    private sealed record PendingPublish(Message Message, TaskCompletionSource<Outcome> Reply);
+    private sealed record PendingPublish(Connection Connection, Message Message, TaskCompletionSource<Outcome> Reply);
     private sealed record AckItem(Connection Connection, ulong Tag, TaskCompletionSource Sent);
 
     private readonly ClientOptions _options;
     private readonly Action<string> _log;
     private readonly List<Body> _declares = new();
+    private readonly HashSet<Body> _declared = new();
+    private readonly Dictionary<Body, Task> _declaring = new();
     private readonly object _declareLock = new();
     private readonly ConcurrentDictionary<string, Consumer> _consumers = new();
     private static readonly TimeSpan AckLinger = TimeSpan.FromMilliseconds(1);
@@ -65,6 +67,23 @@ public sealed class ArteriaClient : IAsyncDisposable
         _ = await connection.RequestAsync(new Subscribe(consumer.Subscription, consumer.Credit)).ConfigureAwait(false);
     }
 
+    private static bool IsDeclarationRefusal(Code code) =>
+        code is Code.Conflict or Code.Denied or Code.UnknownTopic or Code.Invalid;
+
+    private static void ObserveFault(Task task)
+    {
+        if (task.IsCompleted)
+        {
+            _ = task.Exception;
+            return;
+        }
+        _ = task.ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
     private async Task SetUpAsync(Connection connection)
     {
         connection.OnDelivery = delivery => Route(connection, delivery);
@@ -72,17 +91,64 @@ public sealed class ArteriaClient : IAsyncDisposable
         List<Body> replay;
         lock (_declareLock)
         {
+            _declared.Clear();
             replay = new List<Body>(_declares);
         }
-        foreach (var declaration in replay)
+        var replies = new List<Task<Body>>(replay.Count);
+        var next = 0;
+        var ready = false;
+        try
         {
-            _ = await connection.RequestAsync(declaration).ConfigureAwait(false);
+            // Send every declaration frame in order without waiting for its reply, then await
+            // the replies in order. On 300+ topics this turns 300 RTTs into one round trip.
+            foreach (var declaration in replay)
+            {
+                replies.Add(await connection.SendRequestAsync(declaration).ConfigureAwait(false));
+            }
+            for (; next < replies.Count; next++)
+            {
+                try
+                {
+                    _ = await replies[next].ConfigureAwait(false);
+                }
+                catch (BrokerException e) when (IsDeclarationRefusal(e.Code))
+                {
+                    lock (_declareLock)
+                    {
+                        _declares.Remove(replay[next]);
+                        _declared.Remove(replay[next]);
+                    }
+                    throw;
+                }
+                lock (_declareLock)
+                {
+                    if (_declares.Contains(replay[next]))
+                    {
+                        _declared.Add(replay[next]);
+                    }
+                }
+            }
+            foreach (var consumer in _consumers.Values)
+            {
+                await AttachAsync(connection, consumer).ConfigureAwait(false);
+            }
+            _current = connection;
+            ready = true;
         }
-        foreach (var consumer in _consumers.Values)
+        finally
         {
-            await AttachAsync(connection, consumer).ConfigureAwait(false);
+            for (var i = next; i < replies.Count; i++)
+            {
+                ObserveFault(replies[i]);
+            }
+            if (!ready)
+            {
+                lock (_declareLock)
+                {
+                    _declared.Clear();
+                }
+            }
         }
-        _current = connection;
     }
 
     private async Task ConnectLoopAsync()
@@ -126,7 +192,15 @@ public sealed class ArteriaClient : IAsyncDisposable
                 var why = await connection.Closed.ConfigureAwait(false);
                 _current = null;
                 at++;
-                if (DateTime.UtcNow - connectedAt >= healthyAfter)
+                var loadShed = why is BrokerException broker
+                    && broker.Code is Code.Busy or Code.ShuttingDown;
+                if (loadShed)
+                {
+                    // Load-shedding is not a healthy close: keep the failure/delay state so a
+                    // single busy node cannot be hammered in a tight reconnect loop.
+                    failed++;
+                }
+                else if (DateTime.UtcNow - connectedAt >= healthyAfter)
                 {
                     delay = _options.ReconnectMin;
                     failed = 0;
@@ -178,6 +252,11 @@ public sealed class ArteriaClient : IAsyncDisposable
             pending.Reply.TrySetException(error);
         }
     }
+
+    private static Exception ConnectionClosed(Connection connection) =>
+        connection.Closed.IsCompletedSuccessfully
+            ? connection.Closed.Result
+            : new BrokerException(Code.Protocol, "connection closed");
 
     private static async Task AwaitConfirmAsync(IReadOnlyList<PendingPublish> batch, Task<Body> reply)
     {
@@ -245,7 +324,15 @@ public sealed class ArteriaClient : IAsyncDisposable
                 var sent = new List<PendingPublish> { first };
                 try
                 {
-                    var c = Connected();
+                    // Bind the wire write to the same connection whose publish-window permit this
+                    // item acquired. A queued publish from a failed connection must not leak onto
+                    // the next connection generation.
+                    var c = first.Connection;
+                    if (!c.IsOpen)
+                    {
+                        FailAll(sent, ConnectionClosed(c));
+                        continue;
+                    }
                     var maxFrame = (long)c.Session.MaxFrame;
                     var firstBytes = PublishOverhead + MessageBytes(first.Message);
                     if (firstBytes > maxFrame)
@@ -259,6 +346,11 @@ public sealed class ArteriaClient : IAsyncDisposable
                     var totalBytes = firstBytes;
                     while (batch.Count < _options.MaxBatch && _queue.Reader.TryRead(out var more))
                     {
+                        if (!ReferenceEquals(more.Connection, c))
+                        {
+                            carry = more;
+                            break;
+                        }
                         var extra = MessageBytes(more.Message);
                         if (totalBytes + extra > maxFrame)
                         {
@@ -385,24 +477,69 @@ public sealed class ArteriaClient : IAsyncDisposable
 
     private async Task DeclareAsync(Body body)
     {
+        TaskCompletionSource? owned = null;
+        Task wait;
+        Connection? connection = null;
         lock (_declareLock)
         {
+            if (_current is { IsOpen: true } && _declared.Contains(body))
+            {
+                return;
+            }
             if (!_declares.Contains(body))
             {
                 _declares.Add(body);
             }
+            if (_declaring.TryGetValue(body, out var existing))
+            {
+                wait = existing;
+            }
+            else
+            {
+                connection = Connected();
+                owned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                _declaring[body] = owned.Task;
+                wait = owned.Task;
+            }
+        }
+        if (owned is null)
+        {
+            await wait.ConfigureAwait(false);
+            return;
         }
         try
         {
-            _ = await Connected().RequestAsync(body).ConfigureAwait(false);
+            _ = await connection!.RequestAsync(body).ConfigureAwait(false);
+            lock (_declareLock)
+            {
+                if (_declares.Contains(body))
+                {
+                    _declared.Add(body);
+                }
+            }
+            owned.TrySetResult();
         }
-        catch (BrokerException e) when (e.Code is Code.Conflict or Code.Denied or Code.UnknownTopic or Code.Invalid)
+        catch (BrokerException e) when (IsDeclarationRefusal(e.Code))
         {
             lock (_declareLock)
             {
                 _declares.Remove(body);
+                _declared.Remove(body);
             }
+            owned.TrySetException(e);
             throw;
+        }
+        catch (Exception e)
+        {
+            owned.TrySetException(e);
+            throw;
+        }
+        finally
+        {
+            lock (_declareLock)
+            {
+                _declaring.Remove(body);
+            }
         }
     }
 
@@ -428,11 +565,10 @@ public sealed class ArteriaClient : IAsyncDisposable
     public async Task<Outcome> PublishAsync(Message message)
     {
         var connection = Connected();
-        var window = connection.PublishWindow;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token, connection.StopToken);
         try
         {
-            await window.WaitAsync(linked.Token).ConfigureAwait(false);
+            await connection.AcquirePublishPermitAsync(linked.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
@@ -445,7 +581,7 @@ public sealed class ArteriaClient : IAsyncDisposable
         try
         {
             var reply = new TaskCompletionSource<Outcome>(TaskCreationOptions.RunContinuationsAsynchronously);
-            if (!_queue.Writer.TryWrite(new PendingPublish(message, reply)))
+            if (!_queue.Writer.TryWrite(new PendingPublish(connection, message, reply)))
             {
                 throw new BrokerException(Code.ShuttingDown, "client is stopping");
             }
@@ -453,7 +589,7 @@ public sealed class ArteriaClient : IAsyncDisposable
         }
         finally
         {
-            try { window.Release(); } catch (ObjectDisposedException) { }
+            connection.ReleasePublishPermit();
         }
     }
 
@@ -478,9 +614,27 @@ public sealed class ArteriaClient : IAsyncDisposable
         while (offset < all.Count)
         {
             var c = Connected();
-            var chunkSize = Math.Max(1, Math.Min(maxBatch, checked((int)c.Session.MaxInflight)));
-            var chunk = all.Skip(offset).Take(chunkSize).ToList();
-            var window = c.PublishWindow;
+            var maxFrame = (long)c.Session.MaxFrame;
+            var chunkLimit = Math.Max(1, Math.Min(maxBatch, checked((int)c.Session.MaxInflight)));
+            var chunk = new List<Message>(chunkLimit);
+            var bytes = PublishOverhead;
+            while (chunk.Count < chunkLimit && offset + chunk.Count < all.Count)
+            {
+                var next = all[offset + chunk.Count];
+                var size = MessageBytes(next);
+                if (bytes + size > maxFrame)
+                {
+                    if (chunk.Count == 0)
+                    {
+                        throw new BrokerException(
+                            Code.TooLarge,
+                            $"message needs {bytes + size} bytes, over max_frame {maxFrame}");
+                    }
+                    break;
+                }
+                chunk.Add(next);
+                bytes += size;
+            }
             var permits = 0;
             try
             {
@@ -490,7 +644,7 @@ public sealed class ArteriaClient : IAsyncDisposable
                     {
                         for (var i = 0; i < chunk.Count; i++)
                         {
-                            await window.WaitAsync(linked.Token).ConfigureAwait(false);
+                            await c.AcquirePublishPermitAsync(linked.Token).ConfigureAwait(false);
                             permits++;
                         }
                     }
@@ -517,7 +671,7 @@ public sealed class ArteriaClient : IAsyncDisposable
             {
                 for (var i = 0; i < permits; i++)
                 {
-                    try { window.Release(); } catch (ObjectDisposedException) { }
+                    c.ReleasePublishPermit();
                 }
             }
             offset += chunk.Count;

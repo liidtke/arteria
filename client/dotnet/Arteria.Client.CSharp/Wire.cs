@@ -188,7 +188,32 @@ public sealed record Ping : Body;
 public sealed record Pong : Body;
 public sealed record Close(ushort Code, string Text) : Body;
 public sealed record DeclareTopic(string Name, ushort Partitions, ulong MaxBytes, ulong MaxAgeMs, ulong MinAgeMs) : Body;
-public sealed record DeclareSubscription(string Name, IReadOnlyList<string> Topics, Mode Mode, Retry Retry) : Body;
+public sealed record DeclareSubscription(string Name, IReadOnlyList<string> Topics, Mode Mode, Retry Retry) : Body
+{
+    public bool Equals(DeclareSubscription? other) =>
+        other is not null
+        && Name == other.Name
+        && Mode == other.Mode
+        && Retry == other.Retry
+        && (ReferenceEquals(Topics, other.Topics)
+            || (Topics is not null && other.Topics is not null && Topics.SequenceEqual(other.Topics)));
+
+    public override int GetHashCode()
+    {
+        var hash = new HashCode();
+        hash.Add(Name);
+        hash.Add(Mode);
+        hash.Add(Retry);
+        if (Topics is not null)
+        {
+            foreach (var topic in Topics)
+            {
+                hash.Add(topic);
+            }
+        }
+        return hash.ToHashCode();
+    }
+}
 public sealed record Publish(IReadOnlyList<Message> Messages) : Body;
 public sealed record Confirm(IReadOnlyList<Outcome> Outcomes) : Body;
 public sealed record Subscribe(string Subscription, uint Credit) : Body;

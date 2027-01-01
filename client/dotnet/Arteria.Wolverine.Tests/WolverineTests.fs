@@ -5,6 +5,7 @@ module Arteria.Wolverine.Tests.WolverineTests
 
 open System
 open System.Collections.Concurrent
+open System.Collections.Generic
 open System.IO
 open System.Net
 open System.Net.Sockets
@@ -24,6 +25,29 @@ type TransformMessage = { id: int }
 
 type TransformHandler() =
   member _.Handle(_m: TransformMessage) = ()
+
+type SharedMappedMessage = { kind: string; id: int }
+
+type SharedMappedSink() =
+  member val Received = ConcurrentQueue<SharedMappedMessage>() with get
+
+type SharedMappedHandler(sink: SharedMappedSink) =
+  member _.Handle(m: SharedMappedMessage) = sink.Received.Enqueue m
+
+type BlockingMappedSink() =
+  member val Entered = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) with get
+  member val Release = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) with get
+
+type BlockingMappedHandler(sink: BlockingMappedSink) =
+  member _.Handle(_m: SharedMappedMessage) =
+    task {
+      sink.Entered.TrySetResult() |> ignore
+      do! sink.Release.Task
+    }
+
+type private FakeSettlement =
+  | SettledAck of uint64 list
+  | SettledNack of uint64 * Arteria.Wire.Action * string
 
 let private readTestFrame (stream: NetworkStream) (inbox: ResizeArray<byte>) (maxFrame: uint32) =
   task {
@@ -53,6 +77,123 @@ let private writeTestFrame (stream: NetworkStream) (frame: Frame) =
   task {
     let bytes = encode frame
     do! stream.WriteAsync(bytes, 0, bytes.Length)
+  }
+
+let private startSettlementServer
+  (subscription: string)
+  (topic: string)
+  (body: byte[])
+  (tag: uint64)
+  (report: FakeSettlement -> unit)
+  =
+  task {
+    let listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readTestFrame stream inbox MaxPreauthFrame
+          do!
+            writeTestFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+          let mutable delivered = false
+          let mutable running = true
+
+          while running do
+            let! f = readTestFrame stream inbox 1_048_576u
+            let corr = f.corr
+
+            match f.body with
+            | DeclareTopic _
+            | DeclareSubscription _
+            | Unsubscribe _
+            | Credit _
+            | Extend _ -> do! writeTestFrame stream { corr = corr; body = Ok }
+            | Subscribe _ ->
+              do! writeTestFrame stream { corr = corr; body = Ok }
+
+              if not delivered then
+                delivered <- true
+
+                do!
+                  writeTestFrame
+                    stream
+                    { corr = 0u
+                      body =
+                        Deliver
+                          { tag = tag
+                            subscription = subscription
+                            topic = topic
+                            partition = 0us
+                            offset = 0UL
+                            attempt = 1us
+                            timestampMs = 1UL
+                            id = Id.New()
+                            key = ""
+                            headers = []
+                            body = body } }
+            | Ack tags -> report (SettledAck (List.ofSeq tags))
+            | Nack(t, action, _, reason) -> report (SettledNack(t, action, reason))
+            | Ping -> do! writeTestFrame stream { corr = corr; body = Pong }
+            | Close _ ->
+              do! writeTestFrame stream { corr = corr; body = Close(0us, "") }
+              running <- false
+            | _ -> ()
+        finally
+          listener.Stop()
+      }
+
+    return port, server
+  }
+
+let private runTransformControl (thrown: exn) =
+  task {
+    let subscription = $"control-{Guid.NewGuid():N}"
+    let result = TaskCompletionSource<FakeSettlement>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let! port, server =
+      startSettlementServer
+        subscription
+        (Naming.topicForType typeof<TransformMessage>)
+        (Encoding.UTF8.GetBytes "{}")
+        5UL
+        (fun s -> result.TrySetResult s |> ignore)
+
+    let builder =
+      Host
+        .CreateDefaultBuilder()
+        .UseWolverine(fun opts ->
+          opts.ServiceName <- "control-consumer"
+          opts.Discovery.DisableConventionalDiscovery() |> ignore
+          opts.Discovery.IncludeType<TransformHandler>() |> ignore
+
+          opts.UseArteria(fun a ->
+            a.SubscriptionName <- subscription
+            a.Client <-
+              { ClientOptions.Default with
+                  connection =
+                    { ConnectionOptions.Default with
+                        host = "127.0.0.1"
+                        port = port
+                        name = "control-test"
+                        token = "test" } }
+            a.TransformDelivery <- Func<Delivery, Task<Delivery>>(fun _ -> raise thrown))
+          |> ignore)
+
+    let h = builder.Build()
+    do! h.StartAsync()
+    let! settled = result.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    do! h.StopAsync()
+    h.Dispose()
+    try do! server.WaitAsync(TimeSpan.FromSeconds 5.0) with _ -> ()
+    return settled
   }
 
 type LogCreated = { logId: int; run: string }
@@ -395,4 +536,262 @@ let ``live: a handler failure goes back to the broker and the retry succeeds`` (
     for x in [ publisher; h ] do
       do! x.StopAsync()
       x.Dispose()
+  }
+
+
+[<Test>]
+let ``F# listener ACKs a delivery whose transform throws DeliveryAckException`` () =
+  task {
+    let! settled = runTransformControl (DeliveryAckException())
+    match settled with
+    | SettledAck tags -> Assert.That(tags, Does.Contain 5UL)
+    | SettledNack(tag, action, reason) -> Assert.Fail $"expected ack for {tag}, got {action}: {reason}"
+  }
+
+[<Test>]
+let ``F# listener retries a delivery whose transform throws DeliveryRetryException`` () =
+  task {
+    let! settled = runTransformControl (DeliveryRetryException "retry-me")
+    match settled with
+    | SettledNack(5UL, Arteria.Wire.Action.Retry, reason) -> Assert.That(reason, Is.EqualTo "retry-me")
+    | other -> Assert.Fail $"unexpected settlement {other}"
+  }
+
+[<Test>]
+let ``F# listener dead-letters a delivery whose transform throws DeliveryDeadLetterException`` () =
+  task {
+    let! settled = runTransformControl (DeliveryDeadLetterException "dead-me")
+    match settled with
+    | SettledNack(5UL, Arteria.Wire.Action.Dead, reason) -> Assert.That(reason, Is.EqualTo "dead-me")
+    | other -> Assert.Fail $"unexpected settlement {other}"
+  }
+
+[<Test>]
+let ``F# MapTypeToTopic keeps multiple topics for a shared message type and dispatches both`` () =
+  task {
+    let subscription = $"mapped-{Guid.NewGuid():N}"
+    let sink = SharedMappedSink()
+    let declared = TaskCompletionSource<string list>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let acked = TaskCompletionSource<HashSet<uint64>>(TaskCreationOptions.RunContinuationsAsynchronously)
+    let seenAcks = HashSet<uint64>()
+
+    let listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readTestFrame stream inbox MaxPreauthFrame
+          do!
+            writeTestFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+          let mutable delivered = false
+          let mutable running = true
+
+          while running do
+            let! f = readTestFrame stream inbox 1_048_576u
+            let corr = f.corr
+
+            match f.body with
+            | DeclareSubscription(name, topics, _, _) when name = subscription ->
+              declared.TrySetResult(List.ofSeq topics) |> ignore
+              do! writeTestFrame stream { corr = corr; body = Ok }
+            | DeclareTopic _
+            | DeclareSubscription _
+            | Unsubscribe _
+            | Credit _
+            | Extend _ -> do! writeTestFrame stream { corr = corr; body = Ok }
+            | Subscribe _ ->
+              do! writeTestFrame stream { corr = corr; body = Ok }
+
+              if not delivered then
+                delivered <- true
+
+                for tag, topic, payload in [ 11UL, "mapped.a", """{"kind":"a","id":1}"""; 12UL, "mapped.b", """{"kind":"b","id":2}""" ] do
+                  do!
+                    writeTestFrame
+                      stream
+                      { corr = 0u
+                        body =
+                          Deliver
+                            { tag = tag
+                              subscription = subscription
+                              topic = topic
+                              partition = 0us
+                              offset = 0UL
+                              attempt = 1us
+                              timestampMs = 1UL
+                              id = Id.New()
+                              key = ""
+                              headers = []
+                              body = Encoding.UTF8.GetBytes payload } }
+            | Ack tags ->
+              for tag in tags do
+                seenAcks.Add tag |> ignore
+
+              if seenAcks.Count = 2 then acked.TrySetResult(HashSet<uint64>(seenAcks)) |> ignore
+            | Ping -> do! writeTestFrame stream { corr = corr; body = Pong }
+            | Close _ ->
+              do! writeTestFrame stream { corr = corr; body = Close(0us, "") }
+              running <- false
+            | _ -> ()
+        finally
+          listener.Stop()
+      }
+
+    let builder =
+      Host
+        .CreateDefaultBuilder()
+        .UseWolverine(fun opts ->
+          opts.ServiceName <- "mapped-consumer"
+          opts.Discovery.DisableConventionalDiscovery() |> ignore
+          opts.Discovery.IncludeType<SharedMappedHandler>() |> ignore
+          opts.Services.AddSingleton(sink) |> ignore
+
+          opts.UseArteria(fun a ->
+            a.SubscriptionName <- subscription
+            a.MapTypeToTopic<SharedMappedMessage>("mapped.a")
+            a.MapTypeToTopic(typeof<SharedMappedMessage>, "mapped.b")
+            a.MapTopicToType<SharedMappedMessage>("mapped.a")
+            a.MapTopicToType("mapped.b", typeof<SharedMappedMessage>)
+            a.Client <-
+              { ClientOptions.Default with
+                  connection =
+                    { ConnectionOptions.Default with
+                        host = "127.0.0.1"
+                        port = port
+                        name = "mapped-test"
+                        token = "test" } })
+          |> ignore)
+
+    let h = builder.Build()
+    do! h.StartAsync()
+    let! topics = declared.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(topics, Is.EquivalentTo([ "mapped.a"; "mapped.b" ]))
+    let! tags = acked.Task.WaitAsync(TimeSpan.FromSeconds 10.0)
+    Assert.That(tags, Does.Contain 11UL)
+    Assert.That(tags, Does.Contain 12UL)
+    let received = List.ofSeq sink.Received
+    Assert.That(received |> List.map (fun m -> m.kind) |> List.sort, Is.EqualTo<string list>([ "a"; "b" ]))
+    do! h.StopAsync()
+    h.Dispose()
+    try do! server.WaitAsync(TimeSpan.FromSeconds 5.0) with _ -> ()
+  }
+
+[<Test>]
+let ``F# listener StopAsync drains an in-flight handler and ACKs before returning`` () =
+  task {
+    let subscription = $"drain-{Guid.NewGuid():N}"
+    let sink = BlockingMappedSink()
+    let acked = TaskCompletionSource<uint64>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+    let listener = new TcpListener(IPAddress.Loopback, 0)
+    listener.Start()
+    let port = (listener.LocalEndpoint :?> IPEndPoint).Port
+
+    let server =
+      task {
+        try
+          let! tcp = listener.AcceptTcpClientAsync()
+          use tcp = tcp
+          let stream = tcp.GetStream()
+          let inbox = ResizeArray<byte>()
+          let! hello = readTestFrame stream inbox MaxPreauthFrame
+          do!
+            writeTestFrame
+              stream
+              { corr = hello.corr
+                body = Welcome(Version, 0UL, 1_048_576u, 8u, 10_000u) }
+          let mutable delivered = false
+          let mutable running = true
+
+          while running do
+            let! f = readTestFrame stream inbox 1_048_576u
+            let corr = f.corr
+
+            match f.body with
+            | DeclareTopic _
+            | DeclareSubscription _
+            | Unsubscribe _
+            | Credit _
+            | Extend _ -> do! writeTestFrame stream { corr = corr; body = Ok }
+            | Subscribe _ ->
+              do! writeTestFrame stream { corr = corr; body = Ok }
+
+              if not delivered then
+                delivered <- true
+
+                do!
+                  writeTestFrame
+                    stream
+                    { corr = 0u
+                      body =
+                        Deliver
+                          { tag = 7UL
+                            subscription = subscription
+                            topic = "drain.topic"
+                            partition = 0us
+                            offset = 0UL
+                            attempt = 1us
+                            timestampMs = 1UL
+                            id = Id.New()
+                            key = ""
+                            headers = []
+                            body = Encoding.UTF8.GetBytes """{"kind":"slow","id":7}""" } }
+            | Ack tags ->
+              for tag in tags do
+                acked.TrySetResult tag |> ignore
+            | Ping -> do! writeTestFrame stream { corr = corr; body = Pong }
+            | Close _ ->
+              do! writeTestFrame stream { corr = corr; body = Close(0us, "") }
+              running <- false
+            | _ -> ()
+        finally
+          listener.Stop()
+      }
+
+    let builder =
+      Host
+        .CreateDefaultBuilder()
+        .UseWolverine(fun opts ->
+          opts.ServiceName <- "drain-consumer"
+          opts.Discovery.DisableConventionalDiscovery() |> ignore
+          opts.Discovery.IncludeType<BlockingMappedHandler>() |> ignore
+          opts.Services.AddSingleton(sink) |> ignore
+
+          opts.UseArteria(fun a ->
+            a.SubscriptionName <- subscription
+            a.ShutdownTimeout <- TimeSpan.FromSeconds 10.0
+            a.MapTypeToTopic<SharedMappedMessage>("drain.topic")
+            a.MapTopicToType<SharedMappedMessage>("drain.topic")
+            a.Client <-
+              { ClientOptions.Default with
+                  connection =
+                    { ConnectionOptions.Default with
+                        host = "127.0.0.1"
+                        port = port
+                        name = "drain-test"
+                        token = "test" } })
+          |> ignore)
+
+    let h = builder.Build()
+    do! h.StartAsync()
+    do! sink.Entered.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    let stopping = h.StopAsync()
+    do! Task.Delay 200
+    Assert.That(stopping.IsCompleted, Is.False, "StopAsync returned before in-flight handler drained")
+    Assert.That(acked.Task.IsCompleted, Is.False)
+    sink.Release.TrySetResult() |> ignore
+    do! stopping.WaitAsync(TimeSpan.FromSeconds 5.0)
+    let! tag = acked.Task.WaitAsync(TimeSpan.FromSeconds 5.0)
+    Assert.That(tag, Is.EqualTo 7UL)
+    h.Dispose()
+    try do! server.WaitAsync(TimeSpan.FromSeconds 5.0) with _ -> ()
   }

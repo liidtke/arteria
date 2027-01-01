@@ -31,8 +31,16 @@ public sealed class MiniBroker : IAsyncDisposable
     public uint MaxFrame { get; set; } = 1_048_576u;
     public uint MaxInflight { get; set; } = 8u;
     public uint HeartbeatMs { get; set; } = 10_000u;
+    private volatile bool _suppressPong;
+    public bool SuppressPong { get => _suppressPong; set => _suppressPong = value; }
     public Frame? TrailingAfterWelcome { get; set; }
     public bool RefuseFirstDeclareTopic { get; set; }
+    public string? RefuseDeclareTopicName { get; set; }
+    /// <summary>
+    /// When greater than zero, hold DeclareTopic replies on each connection until that many
+    /// DeclareTopic frames have arrived, then send Ok for each in arrival order.
+    /// </summary>
+    public int HoldDeclareRepliesUntil { get; set; }
     private int _declareRefused;
 
     public int ConnectionCount
@@ -93,6 +101,7 @@ public sealed class MiniBroker : IAsyncDisposable
             var stream = tcp.GetStream();
             var inbox = new List<byte>();
             var chunk = new byte[65536];
+            var heldDeclares = new List<Frame>();
             while (!_stop.IsCancellationRequested)
             {
                 while (true)
@@ -118,7 +127,7 @@ public sealed class MiniBroker : IAsyncDisposable
                         return;
                     }
                     _stream = stream;
-                    await DispatchAsync(stream, frame).ConfigureAwait(false);
+                    await DispatchAsync(stream, frame, heldDeclares).ConfigureAwait(false);
                 }
                 var got = await stream.ReadAsync(chunk, _stop.Token).ConfigureAwait(false);
                 if (got == 0)
@@ -139,7 +148,7 @@ public sealed class MiniBroker : IAsyncDisposable
         }
     }
 
-    private async Task DispatchAsync(NetworkStream stream, Frame frame)
+    private async Task DispatchAsync(NetworkStream stream, Frame frame, List<Frame> heldDeclares)
     {
         lock (Received)
         {
@@ -164,6 +173,21 @@ public sealed class MiniBroker : IAsyncDisposable
             case DeclareTopic topic when RefuseFirstDeclareTopic && Volatile.Read(ref _declareRefused) == 0:
                 Interlocked.Exchange(ref _declareRefused, 1);
                 await SendAsync(stream, new Frame(frame.Corr, new Error(Code.Conflict, "exists"))).ConfigureAwait(false);
+                break;
+            case DeclareTopic topic when RefuseDeclareTopicName is not null && topic.Name == RefuseDeclareTopicName:
+                await SendAsync(stream, new Frame(frame.Corr, new Error(Code.Conflict, "refused"))).ConfigureAwait(false);
+                break;
+            case DeclareTopic when HoldDeclareRepliesUntil > 0:
+                heldDeclares.Add(frame);
+                if (heldDeclares.Count >= HoldDeclareRepliesUntil)
+                {
+                    var held = heldDeclares.ToList();
+                    heldDeclares.Clear();
+                    foreach (var declaration in held)
+                    {
+                        await SendAsync(stream, new Frame(declaration.Corr, new Ok())).ConfigureAwait(false);
+                    }
+                }
                 break;
             case DeclareTopic or DeclareSubscription or Subscribe or Unsubscribe or Extend:
                 await SendAsync(stream, new Frame(frame.Corr, new Ok())).ConfigureAwait(false);
@@ -218,7 +242,10 @@ public sealed class MiniBroker : IAsyncDisposable
                 }
                 break;
             case Ping:
-                await SendAsync(stream, new Frame(frame.Corr, new Pong())).ConfigureAwait(false);
+                if (!SuppressPong)
+                {
+                    await SendAsync(stream, new Frame(frame.Corr, new Pong())).ConfigureAwait(false);
+                }
                 break;
             case Close:
                 await SendAsync(stream, new Frame(frame.Corr, new Close(0, ""))).ConfigureAwait(false);
@@ -252,6 +279,16 @@ public sealed class MiniBroker : IAsyncDisposable
             tcp = _clients[connection];
         }
         tcp.Dispose();
+    }
+
+    public async Task SendCloseAsync(int connection, Code code, string text)
+    {
+        NetworkStream stream;
+        lock (_streams)
+        {
+            stream = _streams[connection];
+        }
+        await SendAsync(stream, new Frame(0, new Close((ushort)code, text))).ConfigureAwait(false);
     }
 
     private async Task SendAsync(NetworkStream stream, Frame frame) =>

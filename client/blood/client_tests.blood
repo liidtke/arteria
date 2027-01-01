@@ -117,6 +117,18 @@ priv fn peer_read(peer: std.os.Fd, mut inbox: std.bytes.Bytes) -> Option<arteria
     }
 }
 
+priv fn pause_ms(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.nanos(ms * 1_000_000))
+}
+
+/// True when a settlement was refused locally as stale/not outstanding on this generation.
+priv fn refused_stale(ran: Result<(), Error>) -> bool {
+    match ran {
+        .Err(Error.Closed(_, text)) => text.contains("stale") || text.contains("outstanding"),
+        _ => false,
+    }
+}
+
 priv fn peer_eof(peer: std.os.Fd, mut inbox: std.bytes.Bytes) needs { std.sys.Net } {
     loop {
         let got: Option<u64> = try { .Some(std.sys.Net.recv_upto(peer, mut inbox, 4096)?) } catch { std.sys.IoError { .. } => .None }
@@ -131,6 +143,157 @@ priv fn welcome(version: u16, corr: u32) -> arteria.wire.Frame {
         corr,
         body: .Welcome { version, features: 0, max_frame: 1_114_112, max_inflight: 256, heartbeat_ms: 10_000 },
     }
+}
+
+priv fn delivery_frame(tag: u64, body: str) -> arteria.wire.Frame {
+    arteria.wire.Frame {
+        corr: 0,
+        body: .Deliver(arteria.wire.Delivery {
+            tag,
+            subscription: "s",
+            topic: "T",
+            id: arteria.wire.Id { hi: tag, lo: 1 },
+            key: "k",
+            body: std.bytes.of_str(body),
+        }),
+    }
+}
+
+/// Serves `PUBLISH` confirms and sends deliveries tag 1 and 2 after each `SUBSCRIBE`.
+priv fn fake_subscribe_delivery_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    loop {
+        let next = peer_read(peer, mut inbox)
+        let .Some(f) = next else { break }
+        let corr = f.corr
+        match move f.body {
+            .Hello { .. } => peer_send(peer, welcome_with(corr, 1_114_112, 256, 10_000)),
+            .Publish(messages) => {
+                let outcomes: Vec<arteria.wire.Outcome> = []
+                for k in 0..messages.len() {
+                    outcomes.push(arteria.wire.Outcome { code: 0, partition: 0, offset: k })
+                }
+                peer_send(peer, arteria.wire.Frame { corr, body: .Confirm(outcomes) })
+            },
+            .Subscribe { .. } => {
+                peer_send(peer, arteria.wire.Frame { corr, body: .Ok })
+                peer_send(peer, delivery_frame(1, "one"))
+                peer_send(peer, delivery_frame(2, "two"))
+            },
+            .Ping => peer_send(peer, arteria.wire.Frame { corr, body: .Pong }),
+            .Close { .. } => break,
+            _ => if corr != 0 { peer_send(peer, arteria.wire.Frame { corr, body: .Ok }) },
+        }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Refuses the first connection at `HELLO` with `ERROR(code)`, then serves the next normally.
+priv fn fake_code_then_ok_broker(move listener: std.os.Fd, code: arteria.wire.Code) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        let corr = hello.corr
+        peer_send(peer, arteria.wire.Frame { corr, body: .Error { code, text: "shed" } })
+    }
+    std.sys.Net.close_quiet(move peer)
+    fake_broker(listener, 1)
+}
+
+/// Refuses one connection at `HELLO` with `ERROR(code)` and closes its listener.
+priv fn fake_code_once_broker(move listener: std.os.Fd, code: arteria.wire.Code) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        let corr = hello.corr
+        peer_send(peer, arteria.wire.Frame { corr, body: .Error { code, text: "shed" } })
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Sends an old-generation delivery `tag = 1` then closes. The next connection sends fresh
+/// deliveries with the same numeric tag `1` plus tag `2`, and reports received settlements on
+/// a follow-up delivery after `PING`.
+priv fn fake_stale_generation_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let first: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer1) = move first else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox1 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer1, mut inbox1) is .Some(hello) {
+        let corr = hello.corr
+        peer_send(peer1, welcome_with(corr, 1_114_112, 256, 10_000))
+        peer_send(peer1, delivery_frame(1, "old"))
+    }
+    std.sys.Net.close_quiet(move peer1)
+
+    let second: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer2) = move second else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox2 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer2, mut inbox2) is .Some(hello) {
+        let corr = hello.corr
+        peer_send(peer2, welcome_with(corr, 1_114_112, 256, 10_000))
+        peer_send(peer2, delivery_frame(1, "new1"))
+        peer_send(peer2, delivery_frame(2, "new2"))
+    }
+    let acks: u64 = 0
+    let nacks: u64 = 0
+    let extends: u64 = 0
+    loop {
+        let next = peer_read(peer2, mut inbox2)
+        let .Some(f) = next else { break }
+        let corr = f.corr
+        match move f.body {
+            .Ack(tags) => acks += tags.len(),
+            .Nack { .. } => nacks += 1,
+            .Extend { .. } => extends += 1,
+            .Ping => {
+                peer_send(peer2, arteria.wire.Frame { corr, body: .Pong })
+                let text = "acks=${acks} nacks=${nacks} extends=${extends}"
+                peer_send(peer2, delivery_frame(100, text))
+            },
+            .Close { .. } => break,
+            _ => {},
+        }
+    }
+    std.sys.Net.close_quiet(move peer2)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Welcomes one connection, sends a delivery with tag 1 and immediately closes.
+priv fn fake_one_delivery_then_eof_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        let corr = hello.corr
+        peer_send(peer, welcome_with(corr, 1_114_112, 256, 10_000))
+        peer_send(peer, delivery_frame(1, "old"))
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
 }
 
 /// Refuses the first connection at HELLO with CLOSE(Busy), then serves the second normally.
@@ -221,6 +384,73 @@ priv fn fake_ping_answer_broker(move listener: std.os.Fd) needs { std.sys.Net } 
             .Close { .. } => break,
             _ => {},
         }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Accepts one connection with a 20 ms heartbeat, waits past three heartbeats, sends a broker
+/// `PING`, waits for the `PONG`, sends one delivery and then waits for the client to close.
+priv fn fake_idle_ping_then_delivery_broker(move listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        peer_send(peer, welcome_with(hello.corr, 1_114_112, 256, 20))
+        std.sys.Clock.sleep(std.time.nanos(90_000_000))
+        peer_send(peer, arteria.wire.Frame { corr: 0, body: .Ping })
+        if peer_read(peer, mut inbox) is .Some(f) {
+            if f.body is .Pong {
+                peer_send(peer, arteria.wire.Frame {
+                    corr: 0,
+                    body: .Deliver(arteria.wire.Delivery {
+                        tag: 7,
+                        subscription: "s",
+                        topic: "T",
+                        id: arteria.wire.Id { hi: 1, lo: 2 },
+                        key: "k",
+                        body: std.bytes.of_str("hello"),
+                    }),
+                })
+            }
+        }
+        peer_eof(peer, mut inbox)
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Accepts one connection, welcomes it, sends a `PING`, sends a delivery after the `PONG`, then
+/// closes abruptly after reading the client's next frame (its `ACK`).
+priv fn fake_poll_ping_deliver_then_close_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        peer_send(peer, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        peer_send(peer, arteria.wire.Frame { corr: 0, body: .Ping })
+        if peer_read(peer, mut inbox) is .Some(f) {
+            if f.body is .Pong {
+                peer_send(peer, arteria.wire.Frame {
+                    corr: 0,
+                    body: .Deliver(arteria.wire.Delivery {
+                        tag: 9,
+                        subscription: "s",
+                        topic: "T",
+                        id: arteria.wire.Id { hi: 3, lo: 4 },
+                        key: "k",
+                        body: std.bytes.of_str("pinged"),
+                    }),
+                })
+            }
+        }
+        let _ = peer_read(peer, mut inbox)
     }
     std.sys.Net.close_quiet(move peer)
     std.sys.Net.close_quiet(move listener)
@@ -352,6 +582,164 @@ priv fn fake_error_flood_broker(move listener: std.os.Fd, count: u64) needs { st
     std.sys.Net.close_quiet(move listener)
 }
 
+/// Sends `count` delivery frames (`tag = first + i`, body `"<prefix><tag>"`) in one socket
+/// write so a flood arrives before the client can react to the first frame.
+priv fn peer_send_deliveries(peer: std.os.Fd, first: u64, count: u64, prefix: str) needs { std.sys.Net } {
+    let out = std.bytes.Bytes.with_capacity(count * 64)
+    for i in 0..count {
+        let tag = first + i
+        let body = "${prefix}${tag}"
+        let encoded: Result<(), arteria.wire.Error> = try arteria.wire.encode(delivery_frame(tag, body), mut out)
+        if encoded.is_err() { return }
+    }
+    let _sent: bool = try {
+        std.sys.Net.send(peer, out.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Welcomes one connection, immediately sends `count` deliveries, then answers `PING`s until the
+/// client closes. Used to verify normal FIFO buffering under the pending cap.
+priv fn fake_buffered_deliveries_broker(move listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        peer_send(peer, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        peer_send_deliveries(peer, 1, count, "d")
+    }
+    loop {
+        let next = peer_read(peer, mut inbox)
+        let .Some(f) = next else { break }
+        let corr = f.corr
+        match move f.body {
+            .Ping => peer_send(peer, arteria.wire.Frame { corr, body: .Pong }),
+            .Close { .. } => break,
+            _ => {},
+        }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// On the first `PUBLISH`, floods `count` deliveries without a `CONFIRM`, then closes. The client
+/// is expected to fail closed at its pending cap rather than buffer the flood.
+priv fn fake_overflow_deliveries_broker(move listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        peer_send(peer, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        loop {
+            let next = peer_read(peer, mut inbox)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .Publish(messages) => {
+                    peer_send_deliveries(peer, 1, count, "m")
+                    break
+                },
+                .Ping => peer_send(peer, arteria.wire.Frame { corr, body: .Pong }),
+                .Close { .. } => break,
+                _ => if corr != 0 { peer_send(peer, arteria.wire.Frame { corr, body: .Ok }) },
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// First connection handles declarations, subscribe and publish, then floods `cap + 1` deliveries
+/// and drops. The second connection expects the replayed declarations/subscription, redelivers all
+/// `cap + 1` unacknowledged deliveries, and sends a sentinel delivery only after receiving every
+/// `ACK`.
+priv fn fake_pending_overflow_redelivery_broker(move listener: std.os.Fd, cap: u64) needs { std.sys.Net } {
+    let first: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer1) = move first else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox1 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer1, mut inbox1) is .Some(hello) {
+        peer_send(peer1, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        loop {
+            let next = peer_read(peer1, mut inbox1)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { .. } => peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }),
+                .DeclareSubscription { .. } => peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }),
+                .Subscribe { .. } => peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }),
+                .Publish(messages) => {
+                    peer_send_deliveries(peer1, 1, cap + 1, "m")
+                    break
+                },
+                .Ping => peer_send(peer1, arteria.wire.Frame { corr, body: .Pong }),
+                .Close { .. } => break,
+                _ => if corr != 0 { peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }) },
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move peer1)
+
+    let second: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer2) = move second else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox2 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer2, mut inbox2) is .Some(hello) {
+        peer_send(peer2, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let subscribed = false
+        while !subscribed {
+            let next = peer_read(peer2, mut inbox2)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { .. } => peer_send(peer2, arteria.wire.Frame { corr, body: .Ok }),
+                .DeclareSubscription { .. } => peer_send(peer2, arteria.wire.Frame { corr, body: .Ok }),
+                .Subscribe { .. } => {
+                    peer_send(peer2, arteria.wire.Frame { corr, body: .Ok })
+                    subscribed = true
+                },
+                .Ping => peer_send(peer2, arteria.wire.Frame { corr, body: .Pong }),
+                .Close { .. } => break,
+                _ => if corr != 0 { peer_send(peer2, arteria.wire.Frame { corr, body: .Ok }) },
+            }
+        }
+        if subscribed {
+            peer_send_deliveries(peer2, 1, cap + 1, "m")
+            let acked: u64 = 0
+            let sentinel = false
+            loop {
+                let next = peer_read(peer2, mut inbox2)
+                let .Some(f) = next else { break }
+                let corr = f.corr
+                match move f.body {
+                    .Ack(tags) => {
+                        acked += tags.len()
+                        if !sentinel && acked >= cap + 1 {
+                            peer_send(peer2, delivery_frame(99, "acked"))
+                            sentinel = true
+                        }
+                    },
+                    .Ping => peer_send(peer2, arteria.wire.Frame { corr, body: .Pong }),
+                    .Close { .. } => break,
+                    _ => {},
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move peer2)
+    std.sys.Net.close_quiet(move listener)
+}
+
 /// A peer with a small `max_frame` that enforces it on every incoming frame and confirms
 /// publishes and answers pings.
 priv fn fake_small_frame_broker(move listener: std.os.Fd, limit: u32) needs { std.sys.Net } {
@@ -385,6 +773,355 @@ priv fn fake_small_frame_broker(move listener: std.os.Fd, limit: u32) needs { st
         continue
     }
     std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Accepts `count` `DeclareTopic` frames on the second connection before sending any reply.
+/// The first connection answers declarations and sheds with `CLOSE(Busy)` on `PING`; the second
+/// verifies `T0..T<count-1>` arrive in order with fresh correlation ids, then answers `PING`s.
+/// Any duplicate or unexpected frame after setup is refused with `ERROR(Conflict)`.
+priv fn fake_pipeline_replay_broker(move listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let first: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer1) = move first else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox1 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer1, mut inbox1) is .Some(hello) {
+        peer_send(peer1, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let shed = false
+        while !shed {
+            let next = peer_read(peer1, mut inbox1)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { .. } => peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }),
+                .Ping => {
+                    peer_send(peer1, arteria.wire.Frame { corr: 0, body: .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" } })
+                    shed = true
+                },
+                .Close { .. } => break,
+                _ => if corr != 0 { peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }) },
+            }
+        }
+    }
+    peer_eof(peer1, mut inbox1)
+    std.sys.Net.close_quiet(move peer1)
+
+    let second: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer2) = move second else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox2 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer2, mut inbox2) is .Some(hello) {
+        peer_send(peer2, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let corrs: Vec<u32> = []
+        let ok = true
+        let got: u64 = 0
+        while got < count && ok {
+            let next = peer_read(peer2, mut inbox2)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { name, .. } => {
+                    if corr == 0 || name != "T${got}" || corrs.contains(corr) {
+                        ok = false
+                    } else {
+                        corrs.push(corr)
+                        got += 1
+                    }
+                },
+                .Close { .. } => ok = false,
+                _ => ok = false,
+            }
+        }
+        if ok && got == count {
+            for c in corrs {
+                peer_send(peer2, arteria.wire.Frame { corr: c, body: .Ok })
+            }
+            loop {
+                let next = peer_read(peer2, mut inbox2)
+                let .Some(f) = next else { break }
+                let corr = f.corr
+                match move f.body {
+                    .Ping => peer_send(peer2, arteria.wire.Frame { corr, body: .Pong }),
+                    .Close { .. } => break,
+                    _ => {
+                        peer_send(peer2, arteria.wire.Frame {
+                            corr,
+                            body: .Error { code: .Conflict, text: "unexpected frame" },
+                        })
+                        break
+                    },
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move peer2)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Accepts one connection: the first pipelined batch of three declarations answers
+/// OK, ERROR(Conflict), OK, then later declarations are answered OK in batches of three and
+/// `PING` is answered with `PONG`.
+priv fn fake_declare_conflict_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        peer_send(peer, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let corrs: Vec<u32> = []
+        let names: Vec<str> = []
+        while corrs.len() < 3 {
+            let next = peer_read(peer, mut inbox)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { name, .. } => {
+                    corrs.push(corr)
+                    names.push(name)
+                },
+                .Close { .. } => break,
+                _ => {},
+            }
+        }
+        if corrs.len() == 3 && names[0] == "A" && names[1] == "B" && names[2] == "C" {
+            for i in 0..3 {
+                let corr = corrs[i]
+                if i == 1 {
+                    peer_send(peer, arteria.wire.Frame {
+                        corr,
+                        body: .Error { code: .Conflict, text: "topic B refused" },
+                    })
+                } else {
+                    peer_send(peer, arteria.wire.Frame { corr, body: .Ok })
+                }
+            }
+            let batch: Vec<u32> = []
+            loop {
+                let next = peer_read(peer, mut inbox)
+                let .Some(f) = next else { break }
+                let corr = f.corr
+                match move f.body {
+                    .Ping => peer_send(peer, arteria.wire.Frame { corr, body: .Pong }),
+                    .Close { .. } => break,
+                    .DeclareTopic { .. } => {
+                        batch.push(corr)
+                        if batch.len() == 3 {
+                            for c in batch { peer_send(peer, arteria.wire.Frame { corr: c, body: .Ok }) }
+                            batch.clear()
+                        }
+                    },
+                    _ => if corr != 0 { peer_send(peer, arteria.wire.Frame { corr, body: .Ok }) },
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// Accepts one connection and withholds replies to `count` `DeclareTopic` frames until all
+/// arrive, proving cold-start batch declarations are pipelined. Later duplicate declarations are
+/// refused with `ERROR(Conflict)`; `PING` is answered with `PONG`.
+priv fn fake_pipelined_declare_broker(move listener: std.os.Fd, count: u64) needs { std.sys.Net } {
+    let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer) = move accepted else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer, mut inbox) is .Some(hello) {
+        peer_send(peer, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let corrs: Vec<u32> = []
+        let got: u64 = 0
+        let ok = true
+        while got < count && ok {
+            let next = peer_read(peer, mut inbox)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { name, .. } => {
+                    if corr == 0 || name != "T${got}" || corrs.contains(corr) {
+                        ok = false
+                    } else {
+                        corrs.push(corr)
+                        got += 1
+                    }
+                },
+                .Close { .. } => ok = false,
+                _ => ok = false,
+            }
+        }
+        if ok && got == count {
+            for corr in corrs {
+                peer_send(peer, arteria.wire.Frame { corr, body: .Ok })
+            }
+            loop {
+                let next = peer_read(peer, mut inbox)
+                let .Some(f) = next else { break }
+                let corr = f.corr
+                match move f.body {
+                    .Ping => peer_send(peer, arteria.wire.Frame { corr, body: .Pong }),
+                    .Close { .. } => break,
+                    .DeclareTopic { .. } => {
+                        peer_send(peer, arteria.wire.Frame {
+                            corr,
+                            body: .Error { code: .Conflict, text: "duplicate declaration" },
+                        })
+                    },
+                    _ => if corr != 0 { peer_send(peer, arteria.wire.Frame { corr, body: .Ok }) },
+                }
+            }
+        }
+    }
+    std.sys.Net.close_quiet(move peer)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// First connection accepts exactly one declaration and sheds on `PING`; the second expects
+/// exactly one replayed declaration and rejects duplicates with `ERROR(Conflict)`.
+priv fn fake_single_declare_replay_broker(move listener: std.os.Fd) needs { std.sys.Net } {
+    let first: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer1) = move first else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox1 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer1, mut inbox1) is .Some(hello) {
+        peer_send(peer1, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let declares: u64 = 0
+        loop {
+            let next = peer_read(peer1, mut inbox1)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { .. } => {
+                    declares += 1
+                    if declares > 1 {
+                        peer_send(peer1, arteria.wire.Frame {
+                            corr,
+                            body: .Error { code: .Conflict, text: "duplicate declaration" },
+                        })
+                    } else {
+                        peer_send(peer1, arteria.wire.Frame { corr, body: .Ok })
+                    }
+                },
+                .Ping => {
+                    peer_send(peer1, arteria.wire.Frame { corr: 0, body: .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" } })
+                    break
+                },
+                .Close { .. } => break,
+                _ => if corr != 0 { peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }) },
+            }
+        }
+    }
+    peer_eof(peer1, mut inbox1)
+    std.sys.Net.close_quiet(move peer1)
+
+    let second: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer2) = move second else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox2 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer2, mut inbox2) is .Some(hello) {
+        peer_send(peer2, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let declares: u64 = 0
+        loop {
+            let next = peer_read(peer2, mut inbox2)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { .. } => {
+                    declares += 1
+                    if declares > 1 {
+                        peer_send(peer2, arteria.wire.Frame {
+                            corr,
+                            body: .Error { code: .Conflict, text: "duplicate declaration" },
+                        })
+                    } else {
+                        peer_send(peer2, arteria.wire.Frame { corr, body: .Ok })
+                    }
+                },
+                .Ping => peer_send(peer2, arteria.wire.Frame { corr, body: .Pong }),
+                .Close { .. } => break,
+                _ => if corr != 0 { peer_send(peer2, arteria.wire.Frame { corr, body: .Ok }) },
+            }
+        }
+    }
+    peer_eof(peer2, mut inbox2)
+    std.sys.Net.close_quiet(move peer2)
+    std.sys.Net.close_quiet(move listener)
+}
+
+/// First connection declares normally and sheds on `PING`. Then `failures` connections each read
+/// `declares` pipelined declarations and answer OK except ERROR(`code`) for the last one.
+priv fn fake_replay_failure_broker(move listener: std.os.Fd, failures: u64, declares_per_attempt: u64, code: arteria.wire.Code) needs { std.sys.Net } {
+    let first: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+    let .Some(peer1) = move first else {
+        std.sys.Net.close_quiet(move listener)
+        return
+    }
+    let inbox1 = std.bytes.Bytes.with_capacity(4096)
+    if peer_read(peer1, mut inbox1) is .Some(hello) {
+        peer_send(peer1, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+        let shed = false
+        while !shed {
+            let next = peer_read(peer1, mut inbox1)
+            let .Some(f) = next else { break }
+            let corr = f.corr
+            match move f.body {
+                .DeclareTopic { .. } => peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }),
+                .Ping => {
+                    peer_send(peer1, arteria.wire.Frame { corr: 0, body: .Close { code: arteria.wire.Code.Busy.to_u16(), text: "broker busy" } })
+                    shed = true
+                },
+                .Close { .. } => break,
+                _ => if corr != 0 { peer_send(peer1, arteria.wire.Frame { corr, body: .Ok }) },
+            }
+        }
+    }
+    peer_eof(peer1, mut inbox1)
+    std.sys.Net.close_quiet(move peer1)
+
+    for _ in 0..failures {
+        let accepted: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+        let .Some(peer) = move accepted else { break }
+        let inbox = std.bytes.Bytes.with_capacity(4096)
+        if peer_read(peer, mut inbox) is .Some(hello) {
+            peer_send(peer, welcome_with(hello.corr, 1_114_112, 256, 10_000))
+            let corrs: Vec<u32> = []
+            let got: u64 = 0
+            while got < declares_per_attempt {
+                let next = peer_read(peer, mut inbox)
+                let .Some(f) = next else { break }
+                if f.body is .DeclareTopic { .. } {
+                    corrs.push(f.corr)
+                    got += 1
+                } else if f.body is .Close { .. } {
+                    break
+                }
+            }
+            for i in 0..corrs.len() {
+                let corr = corrs[i]
+                if i + 1 == corrs.len() {
+                    peer_send(peer, arteria.wire.Frame {
+                        corr,
+                        body: .Error { code, text: "replay refused" },
+                    })
+                } else {
+                    peer_send(peer, arteria.wire.Frame { corr, body: .Ok })
+                }
+            }
+        }
+        peer_eof(peer, mut inbox)
+        std.sys.Net.close_quiet(move peer)
+    }
     std.sys.Net.close_quiet(move listener)
 }
 
@@ -438,6 +1175,90 @@ test "idle connections send PING and a PONG keeps the watchdog quiet" {
             assert !conn.is_broken()
             conn.close()
             assert ok
+        }
+    }
+}
+
+test "a buffered PING after idle past three heartbeats keeps the connection alive" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_idle_ping_then_delivery_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config { nodes: [addr.clone()], name: "offline", token: "tok" }
+            let conn = Conn.open(addr, cfg)?
+            pause_ms(120)
+            let got: Result<Option<arteria.wire.Delivery>, Error> = try conn.next_delivery(.Some(1_000))
+            let ok = match move got {
+                .Ok(.Some(d)) => d.tag == 7 && d.body == std.bytes.of_str("hello"),
+                _ => false,
+            }
+            assert ok
+            assert !conn.is_broken()
+            conn.close()
+        }
+    }
+}
+
+test "poll_keepalive drains a buffered PING and survives a dead connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_poll_ping_deliver_then_close_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config { nodes: [addr], name: "offline", token: "tok", reconnect_min_ms: 1_000, reconnect_max_ms: 2_000 }
+            let c = Client.new(cfg)
+            c.poll_keepalive()
+            assert c.is_connected()
+            pause_ms(80)
+            c.poll_keepalive()
+            let found: Option<arteria.wire.Delivery> = .None
+            let attempts: u64 = 0
+            while found.is_none() && attempts < 50 {
+                pause_ms(10)
+                c.poll_keepalive()
+                let next: Result<Option<arteria.wire.Delivery>, Error> = try c.next_delivery(.Some(0))
+                match move next {
+                    .Ok(.Some(d)) => found = .Some(d),
+                    .Ok(.None) => {},
+                    .Err(_) => {},
+                }
+                attempts += 1
+            }
+            let got = match move found {
+                .Some(d) => d.tag == 9 && d.body == std.bytes.of_str("pinged"),
+                .None => false,
+            }
+            assert got
+            let acked: Result<(), Error> = try c.ack(9)
+            match move acked {
+                .Ok(_) => {},
+                .Err(_) => assert false,
+            }
+            pause_ms(20)
+            let idle: u64 = 0
+            while c.is_connected() && idle < 100 {
+                c.poll_keepalive()
+                if c.is_connected() { pause_ms(5) }
+                idle += 1
+            }
+            assert !c.is_connected()
+            assert c.retry_at_ns > std.sys.Clock.now()
+            c.poll_keepalive()
+            assert !c.is_connected()
+            Client.close(move c)
         }
     }
 }
@@ -619,6 +1440,272 @@ test "unsolicited broker errors are capped" {
     }
 }
 
+test "buffered deliveries at the pending cap stay FIFO through a request pump" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_buffered_deliveries_broker(std.os.from_raw(listener_raw), 3) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config { nodes: [addr.clone()], name: "offline", token: "tok", max_pending_deliveries: 3 }
+            let conn = Conn.open(addr, cfg)?
+            let ran: Result<(), Error> = try {
+                conn.ping()?
+                assert !conn.is_broken()
+                assert conn.pending.len() == 3
+                for i in 1..=3 {
+                    let .Some(d) = conn.next_delivery(.Some(0))? else { fail Error.Protocol("missing buffered delivery") }
+                    assert d.tag == i
+                    assert d.body == std.bytes.of_str("d${i}")
+                }
+                assert conn.pending.is_empty()
+            }
+            conn.close()
+            match move ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "overflowing pending deliveries during publish_window fails closed at the cap" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_overflow_deliveries_broker(std.os.from_raw(listener_raw), 5) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config { nodes: [addr.clone()], name: "offline", token: "tok", max_pending_deliveries: 3 }
+            let conn = Conn.open(addr, cfg)?
+            let messages: Vec<arteria.wire.Message> = [arteria.wire.Message {
+                topic: "T",
+                id: arteria.wire.Id { hi: 1, lo: 1 },
+                body: std.bytes.of_str("publish"),
+            }]
+            let result: Result<Vec<arteria.wire.Outcome>, Error> = try conn.publish_window(move messages, 10)
+            match move result {
+                .Err(Error.Protocol(text)) => assert text.contains("pending") && text.contains("cap of 3"),
+                _ => assert false,
+            }
+            assert conn.is_broken()
+            assert conn.pending.len() == 3
+            conn.close()
+        }
+    }
+}
+
+test "Client reconnects after pending overflow and receives all unacknowledged deliveries" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let cap: u64 = 3
+            let server = fork { fake_pending_overflow_redelivery_broker(std.os.from_raw(listener_raw), cap) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config {
+                nodes: [addr],
+                name: "offline",
+                token: "tok",
+                max_pending_deliveries: cap,
+                reconnect_min_ms: 1,
+                reconnect_max_ms: 5,
+            }
+            let c = Client.new(cfg)
+            let ran: Result<(), Error> = try {
+                c.declare_topic("T", 0)?
+                let topics: Vec<str> = ["T"]
+                c.declare_subscription("s", topics)?
+                c.subscribe("s", 8)?
+                let published: Result<arteria.wire.Outcome, Error> = try c.publish(arteria.wire.Message {
+                    topic: "T",
+                    id: arteria.wire.Id { hi: 1, lo: 1 },
+                    body: std.bytes.of_str("publish"),
+                })
+                match move published {
+                    .Err(Error.Protocol(text)) => assert text.contains("pending") && text.contains("cap of 3"),
+                    _ => assert false,
+                }
+                assert !c.is_connected()
+                for i in 1..=cap + 1 {
+                    let .Some(d) = c.next_delivery(.Some(2_000))? else { fail Error.Protocol("missing redelivered delivery") }
+                    assert d.tag == i
+                    assert d.body == std.bytes.of_str("m${i}")
+                    c.ack(d.tag)?
+                }
+                let .Some(done) = c.next_delivery(.Some(2_000))? else { fail Error.Protocol("missing ACK sentinel") }
+                assert done.tag == 99 && done.body == std.bytes.of_str("acked")
+                c.ack(done.tag)?
+            }
+            Client.close(move c)
+            match move ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "publish_batch_ref reuses borrowed messages across calls" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_broker(std.os.from_raw(listener_raw), 1) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr], name: "borrowed", token: "tok" })
+            let ran: Result<(), Error> = try {
+                let messages: Vec<arteria.wire.Message> = [
+                    arteria.wire.Message { topic: "T", key: "a", id: arteria.wire.Id { hi: 1, lo: 1 }, body: std.bytes.of_str("one") },
+                    arteria.wire.Message { topic: "T", key: "b", id: arteria.wire.Id { hi: 1, lo: 2 }, body: std.bytes.of_str("two") },
+                ]
+                let first = c.publish_batch_ref(messages.view_of())?
+                let second = c.publish_batch_ref(messages.view_of())?
+                assert first.len() == 2 && second.len() == 2
+                for o in first { assert o.code == 0 }
+                for o in second { assert o.code == 0 }
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "declare_topics pipelines unseen topics and skips duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let count: u64 = 64
+            let server = fork { fake_pipelined_declare_broker(std.os.from_raw(listener_raw), count) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr], name: "declares", token: "tok" })
+            let ran: Result<(), Error> = try {
+                let specs: Vec<TopicSpec> = [TopicSpec {
+                    name: "T${i}",
+                    partitions: 1,
+                    min_age_ms: 60_000,
+                } for i in 0..count]
+                c.declare_topics(specs.view_of())?
+                assert c.declares.len() == count
+                c.declare_topics(specs.view_of())?
+                assert c.declares.len() == count
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "declare_topics rolls back a refused batch and keeps the connection usable" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_declare_conflict_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr], name: "conflict", token: "tok" })
+            let ran: Result<(), Error> = try {
+                let specs: Vec<TopicSpec> = [
+                    TopicSpec { name: "A", partitions: 1 },
+                    TopicSpec { name: "B", partitions: 1 },
+                    TopicSpec { name: "C", partitions: 1 },
+                ]
+                let failed: Result<(), Error> = try c.declare_topics(specs.view_of())
+                match failed {
+                    .Err(Error.Broker(.Conflict, _)) => {},
+                    .Err(e) => fail e,
+                    .Ok(_) => assert false,
+                }
+                assert c.declares.len() == 0
+                // The other pipelined replies were drained before returning, so the next RPC works.
+                c.ping()?
+                c.declare_topics(specs.view_of())?
+                assert c.declares.len() == 3
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "publish_batch_ref splits at max_frame without consuming borrowed messages" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_small_frame_broker(std.os.from_raw(listener_raw), 220) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr], name: "borrowed-split", token: "tok", max_batch: 100 })
+            let ran: Result<(), Error> = try {
+                let body = std.bytes.of_str(std.text.repeat("x", 60))
+                let messages: Vec<arteria.wire.Message> = [arteria.wire.Message {
+                    topic: "T",
+                    id: arteria.wire.Id { hi: 1, lo: n },
+                    body: body.clone(),
+                } for n in 0..5]
+                let outcomes = c.publish_batch_ref(messages.view_of())?
+                assert outcomes.len() == 5
+                for i in 0..outcomes.len() { assert outcomes[i].offset == i }
+                assert messages.len() == 5 && messages[4].body.len() == 60
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
 test "topic declarations carry min_age_ms" {
     let d = Declaration.Topic { name: "T", partitions: 2, max_bytes: 100, max_age_ms: 300, min_age_ms: 400 }
     assert body_of(d) == arteria.wire.Body.DeclareTopic { name: "T", partitions: 2, max_bytes: 100, max_age_ms: 300, min_age_ms: 400 }
@@ -731,7 +1818,7 @@ test "Client send, credit, ack_many, extend, ping and unsubscribe against a scri
             }
             let (listener, port) = pair
             let listener_raw = std.os.into_raw(move listener)
-            let server = fork { fake_broker(std.os.from_raw(listener_raw), 1) }
+            let server = fork { fake_subscribe_delivery_broker(std.os.from_raw(listener_raw)) }
             defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
             let c = Client.new(Config { nodes: [Address { host: "127.0.0.1", port }], name: "offline", token: "tok" })
             let ran: Result<(), Error> = try {
@@ -740,12 +1827,402 @@ test "Client send, credit, ack_many, extend, ping and unsubscribe against a scri
                 assert outcome.code == 0 && outcome.partition == 0 && outcome.offset == 0
                 assert c.is_connected()
                 c.subscribe("s", 4)?
+                let .Some(first) = c.next_delivery(.Some(1_000))? else { fail Error.Protocol("missing first delivery") }
+                let .Some(second) = c.next_delivery(.Some(1_000))? else { fail Error.Protocol("missing second delivery") }
+                assert first.tag == 1 && second.tag == 2
                 c.credit("s", 8)?
-                let tags: Vec<u64> = [1, 2]
+                c.extend(first.tag, 5_000)?
+                let tags: Vec<u64> = [first.tag, second.tag]
                 c.ack_many(move tags)?
-                c.extend(1, 5_000)?
                 c.ping()?
                 c.unsubscribe("s")?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "Busy and Full broker codes are retryable" {
+    assert retryable(Error.Broker(.Busy, "busy"))
+    assert retryable(Error.Broker(.Full, "full"))
+    assert retryable(Error.Broker(.ShuttingDown, "stopping"))
+    assert retryable(Error.Broker(.Internal, "internal"))
+    assert retryable(Error.Io("reset"))
+    assert retryable(Error.Closed(0, "closed"))
+    assert !retryable(Error.Broker(.UnknownTopic, "missing"))
+    assert !retryable(Error.Protocol("bad frame"))
+    assert !retryable(Error.Config("bad"))
+}
+
+test "ERROR(Busy) and ERROR(Full) at connect retry onto a healthy node" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        let codes: Vec<arteria.wire.Code> = [.Busy, .Full]
+        for code in codes {
+            scope {
+                let .Some(pair) = loopback_listener() else {
+                    assert false
+                    return
+                }
+                let (listener, port) = pair
+                let listener_raw = std.os.into_raw(move listener)
+                let server = fork { fake_code_then_ok_broker(std.os.from_raw(listener_raw), code) }
+                defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+                let addr = Address { host: "127.0.0.1", port }
+                let c = Client.new(Config { nodes: [addr.clone(), addr], name: "offline", token: "tok" })
+                let ran: Result<(), Error> = try c.ping()
+                Client.close(move c)
+                match ran {
+                    .Ok(_) => {},
+                    .Err(e) => fail e,
+                }
+            }
+        }
+    }
+}
+
+test "a single-node ERROR(Full) backs off instead of reconnecting immediately" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_code_once_broker(std.os.from_raw(listener_raw), .Full) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config { nodes: [addr], name: "offline", token: "tok", reconnect_min_ms: 1_000, reconnect_max_ms: 2_000 }
+            let c = Client.new(cfg)
+            let before = std.sys.Clock.now()
+            let first: Result<(), Error> = try c.ping()
+            match move first {
+                .Err(Error.Io(_)) => {},
+                _ => assert false,
+            }
+            assert c.retry_at_ns > before
+            assert !c.is_connected()
+            let second: Result<(), Error> = try c.ping()
+            match move second {
+                .Err(Error.Io(msg)) => assert msg.contains("retrying in"),
+                _ => assert false,
+            }
+            assert !c.is_connected()
+            Client.close(move c)
+        }
+    }
+}
+
+test "a delivery from an old connection generation cannot settle a new connection's tag" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_stale_generation_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config { nodes: [addr], name: "offline", token: "tok", reconnect_min_ms: 1, reconnect_max_ms: 10 }
+            let c = Client.new(cfg)
+            let ran: Result<(), Error> = try {
+                let .Some(old) = c.next_delivery_bound(.Some(1_000))? else { fail Error.Protocol("missing old delivery") }
+                let old_gen = old.generation
+                let old_tag = old.delivery.tag
+                assert old_tag == 1 && old.delivery.body == std.bytes.of_str("old")
+                let .Some(fresh) = c.next_delivery_bound(.Some(1_000))? else { fail Error.Protocol("missing fresh delivery") }
+                assert fresh.generation != old_gen
+                assert fresh.delivery.tag == 1 && fresh.delivery.body == std.bytes.of_str("new1")
+                let fresh_gen = fresh.generation
+                let fresh_tag = fresh.delivery.tag
+                let .Some(second) = c.next_delivery_bound(.Some(1_000))? else { fail Error.Protocol("missing second delivery") }
+                assert second.generation == fresh_gen && second.delivery.tag == 2
+                // Old-generation settlements must be refused and never written to connection 2.
+                let stale_ack: Result<(), Error> = try c.ack_bound(old)
+                assert refused_stale(stale_ack)
+                let stale_nack: Result<(), Error> = try c.nack_at(old_gen, old_tag, false, "stale", 0)
+                assert refused_stale(stale_nack)
+                let stale_extend: Result<(), Error> = try c.extend_at(old_gen, old_tag, 5_000)
+                assert refused_stale(stale_extend)
+                // The current generation still settles normally.
+                c.extend_bound(fresh, 5_000)?
+                c.ack_bound(fresh)?
+                c.nack_bound(second, false, "retry", 10)?
+                // A settled tag cannot be acked again.
+                let settled: Vec<u64> = [fresh_tag]
+                let duplicate_ack: Result<(), Error> = try c.ack_many(move settled)
+                assert refused_stale(duplicate_ack)
+                c.ping()?
+                let .Some(report) = c.next_delivery(.Some(1_000))? else { fail Error.Protocol("missing settlement report") }
+                assert report.body == std.bytes.of_str("acks=1 nacks=1 extends=1")
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "reconnect replay pipelines all declarations before awaiting replies" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let count: u64 = 4
+            let server = fork { fake_pipeline_replay_broker(std.os.from_raw(listener_raw), count) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr.clone(), addr], name: "offline", token: "tok" })
+            let ran: Result<(), Error> = try {
+                for i in 0..count {
+                    c.declare_topic_with("T$i", 1, 0, 0, 0)?
+                }
+                assert c.declares.len() == count
+                let shed = try { c.ping()?; false } catch {
+                    Error.Closed(code, _) => code == arteria.wire.Code.Busy.to_u16(),
+                    Error.Io(_) => false,
+                    Error.Broker(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert shed
+                // The peer withholds every declaration reply until it receives all four frames.
+                // A serial replay would wait for the first reply and deadlock here.
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "320 declaration replay is pipelined, ordered and fast" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let count: u64 = 320
+            let server = fork { fake_pipeline_replay_broker(std.os.from_raw(listener_raw), count) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr.clone(), addr], name: "offline", token: "tok" })
+            let ran: Result<u64, Error> = try {
+                for i in 0..count {
+                    c.declare_topic_with("T$i", 1, 0, 0, 0)?
+                }
+                assert c.declares.len() == count
+                let shed = try { c.ping()?; false } catch {
+                    Error.Closed(code, _) => code == arteria.wire.Code.Busy.to_u16(),
+                    Error.Io(_) => false,
+                    Error.Broker(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert shed
+                let started = std.sys.Clock.now()
+                c.ping()?
+                std.sys.Clock.now() - started
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(elapsed) => assert elapsed < 2_000_000_000,
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "duplicate declarations do not accumulate or send duplicates" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_single_declare_replay_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr.clone(), addr], name: "offline", token: "tok" })
+            let ran: Result<(), Error> = try {
+                c.declare_topic_with("T", 1, 0, 0, 0)?
+                for _ in 0..5 {
+                    c.declare_topic_with("T", 1, 0, 0, 0)?
+                }
+                assert c.declares.len() == 1
+                let shed = try { c.ping()?; false } catch {
+                    Error.Closed(code, _) => code == arteria.wire.Code.Busy.to_u16(),
+                    Error.Io(_) => false,
+                    Error.Broker(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert shed
+                // The peer rejects any second declaration on either connection.
+                c.ping()?
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "a refused declaration fails setup and rotates to the next node" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_replay_failure_broker(std.os.from_raw(listener_raw), 1, 3, .Conflict) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let c = Client.new(Config { nodes: [addr.clone(), addr], name: "offline", token: "tok" })
+            let ran: Result<(), Error> = try {
+                for i in 0..3 {
+                    c.declare_topic_with("T$i", 1, 0, 0, 0)?
+                }
+                let shed = try { c.ping()?; false } catch {
+                    Error.Closed(code, _) => code == arteria.wire.Code.Busy.to_u16(),
+                    Error.Io(_) => false,
+                    Error.Broker(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert shed
+                let before = c.node
+                let failed = try { c.ping()?; false } catch {
+                    Error.Broker(code, _) => {
+                        assert code == arteria.wire.Code.Conflict
+                        true
+                    },
+                    Error.Io(_) => false,
+                    Error.Closed(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert failed
+                assert !c.is_connected()
+                assert c.node == (before + 1) % 2
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "a retryable declaration failure during replay rotates and backs off" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_replay_failure_broker(std.os.from_raw(listener_raw), 2, 3, .Internal) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config {
+                nodes: [addr.clone(), addr],
+                name: "offline",
+                token: "tok",
+                reconnect_min_ms: 50,
+                reconnect_max_ms: 400,
+            }
+            let c = Client.new(cfg)
+            let ran: Result<(), Error> = try {
+                for i in 0..3 {
+                    c.declare_topic_with("T$i", 1, 0, 0, 0)?
+                }
+                let shed = try { c.ping()?; false } catch {
+                    Error.Closed(code, _) => code == arteria.wire.Code.Busy.to_u16(),
+                    Error.Io(_) => false,
+                    Error.Broker(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert shed
+                let before = std.sys.Clock.now()
+                let failed = try { c.ping()?; false } catch {
+                    Error.Io(msg) => msg.contains("no broker node reachable"),
+                    Error.Broker(_, _) => false,
+                    Error.Closed(_, _) => false,
+                    Error.Protocol(_) => false,
+                    Error.Config(_) => false,
+                }
+                assert failed
+                assert !c.is_connected()
+                assert c.retry_at_ns > before
+                assert c.backoff_ms == 100
+            }
+            Client.close(move c)
+            match ran {
+                .Ok(_) => {},
+                .Err(e) => fail e,
+            }
+        }
+    }
+}
+
+test "stale tags are refused without dialing a new connection" {
+    provide { std.sys.Host, std.tasks.PoolTasks, tls.Unaudited } {
+        scope {
+            let .Some(pair) = loopback_listener() else {
+                assert false
+                return
+            }
+            let (listener, port) = pair
+            let listener_raw = std.os.into_raw(move listener)
+            let server = fork { fake_one_delivery_then_eof_broker(std.os.from_raw(listener_raw)) }
+            defer { let _ = std.tasks.Task.join<(), std.tasks.NoError>(move server) }
+            let addr = Address { host: "127.0.0.1", port }
+            let cfg = Config { nodes: [addr], name: "offline", token: "tok", reconnect_min_ms: 1_000, reconnect_max_ms: 2_000 }
+            let c = Client.new(cfg)
+            let ran: Result<(), Error> = try {
+                let .Some(old) = c.next_delivery(.Some(1_000))? else { fail Error.Protocol("missing old delivery") }
+                assert old.tag == 1
+                let tries: u64 = 0
+                while c.is_connected() && tries < 100 {
+                    pause_ms(5)
+                    c.poll_keepalive()
+                    tries += 1
+                }
+                assert !c.is_connected()
+                let ack: Result<(), Error> = try c.ack(old.tag)
+                assert refused_stale(ack)
+                assert !c.is_connected()
+                let nack: Result<(), Error> = try c.nack(old.tag, false, "stale", 0)
+                assert refused_stale(nack)
+                assert !c.is_connected()
             }
             Client.close(move c)
             match ran {

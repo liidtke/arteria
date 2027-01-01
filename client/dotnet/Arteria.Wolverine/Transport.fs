@@ -12,6 +12,7 @@ open System.Collections.Concurrent
 open System.Collections.Generic
 open System.Runtime.CompilerServices
 open System.Text
+open System.Threading
 open System.Threading.Tasks
 open Arteria
 open Arteria.Wire
@@ -56,6 +57,10 @@ type ArteriaSubscriptionSettings() =
   /// subscription goes to the default subscription (`ArteriaSettings.SubscriptionName`).
   member val MessageTypes = ResizeArray<Type>() with get
 
+  /// Message topics bound to this subscription. Useful when one message type (for example a
+  /// shared CDC change DTO) maps to several topics sharded across subscriptions.
+  member val Topics = ResizeArray<string>() with get
+
   member internal _.Resolve(defaultCredit: uint32, defaultMode: Mode, defaultRetry: Retry) =
     ((if hasCredit then credit else defaultCredit),
      (if hasMode then mode else defaultMode),
@@ -64,6 +69,9 @@ type ArteriaSubscriptionSettings() =
 /// How the transport connects and consumes.
 type ArteriaSettings() =
   let subscriptions = ConcurrentDictionary<string, ArteriaSubscriptionSettings>()
+  let topicTypes = Dictionary<string, Type>(StringComparer.Ordinal)
+  let typeTopics = Dictionary<Type, ResizeArray<string>>()
+  let mapLock = obj()
 
   member val Client = ClientOptions.Default with get, set
   /// The app's default subscription; empty takes `WolverineOptions.ServiceName`. Handled message
@@ -85,6 +93,10 @@ type ArteriaSettings() =
   member val RetryInBroker = true with get, set
   /// How long startup waits for the first connection.
   member val ConnectTimeout = TimeSpan.FromSeconds 10.0 with get, set
+  /// Maximum concurrent topic declarations while a listener starts.
+  member val DeclarationConcurrency = 16 with get, set
+  /// Maximum time shutdown waits for in-flight deliveries to settle.
+  member val ShutdownTimeout = TimeSpan.FromSeconds 30.0 with get, set
   /// Optional incoming delivery transform, run before the envelope is mapped and dispatched:
   /// applications can hydrate CDC `ref` payloads or rewrite headers here. The default returns
   /// the delivery unchanged.
@@ -115,6 +127,54 @@ type ArteriaSettings() =
     | true, settings -> settings.Resolve(this.Credit, this.Mode, this.Retry)
     | _ -> (this.Credit, this.Mode, this.Retry)
 
+  /// Add a topic mapping for a message type. Additive so several topics (tables) sharing one
+  /// DTO type keep all of their listener bindings; a single mapping behaves as before.
+  member _.MapTypeToTopic(messageType: Type, topic: string) =
+    if isNull messageType then nullArg (nameof messageType)
+
+    if String.IsNullOrWhiteSpace topic then invalidArg (nameof topic) "a topic name is required"
+
+    lock mapLock (fun () ->
+      match typeTopics.TryGetValue messageType with
+      | true, topics ->
+        if not (topics.Contains topic) then topics.Add topic
+      | _ -> typeTopics[messageType] <- ResizeArray<string>([ topic ]))
+
+  member this.MapTypeToTopic<'T>(topic: string) = this.MapTypeToTopic(typeof<'T>, topic)
+
+  /// Declare the CLR type dispatched for deliveries arriving on `topic`.
+  member _.MapTopicToType(topic: string, messageType: Type) =
+    if String.IsNullOrWhiteSpace topic then invalidArg (nameof topic) "a topic name is required"
+
+    if isNull messageType then nullArg (nameof messageType)
+    lock mapLock (fun () -> topicTypes[topic] <- messageType)
+
+  member this.MapTopicToType<'T>(topic: string) = this.MapTopicToType(topic, typeof<'T>)
+
+  /// Route deliveries on `topic` to a named subscription.
+  member this.MapTopicToSubscription(topic: string, subscription: string) =
+    if String.IsNullOrWhiteSpace topic then invalidArg (nameof topic) "a topic name is required"
+
+    if String.IsNullOrWhiteSpace subscription then
+      invalidArg (nameof subscription) "a subscription name is required"
+
+    let settings = this.AddSubscription subscription
+
+    lock mapLock (fun () ->
+      if not (settings.Topics.Contains topic) then settings.Topics.Add topic)
+
+  member internal _.GetTypeTopics(messageType: Type) : string list =
+    lock mapLock (fun () ->
+      match typeTopics.TryGetValue messageType with
+      | true, topics -> List.ofSeq topics
+      | _ -> [])
+
+  member internal _.TryGetTopicType(topic: string) : Type option =
+    lock mapLock (fun () ->
+      match topicTypes.TryGetValue topic with
+      | true, t -> Some t
+      | _ -> None)
+
 module Naming =
   /// The Arteria topic for a Wolverine message type name: characters a topic name may not hold
   /// become `_`, and a name may not start with `.`.
@@ -128,6 +188,16 @@ module Naming =
     if s.Length > 200 then s.Substring(0, 200) else s
 
   let topicForType (t: Type) = topicFor (t.ToMessageTypeName())
+
+/// A delivery transform or handler can settle a delivery directly by throwing these.
+type DeliveryAckException() =
+  inherit Exception("ack without dispatch")
+
+type DeliveryRetryException(reason: string) =
+  inherit Exception(reason)
+
+type DeliveryDeadLetterException(reason: string) =
+  inherit Exception(reason)
 
 /// Outgoing envelope headers, collected for a PUBLISH.
 type OutgoingHeaders() =
@@ -172,7 +242,9 @@ type ArteriaTransport() =
   inherit TransportBase<ArteriaEndpoint>("arteria", "Arteria", [||])
   let topics = ConcurrentDictionary<string, ArteriaTopic>()
   let subscriptions = ConcurrentDictionary<string, ArteriaSubscription>()
+  let listeners = ConcurrentDictionary<ArteriaListener, byte>()
   let mutable client: ArteriaClient option = None
+  let mutable disposed = 0
 
   member val Settings: ArteriaSettings = ArteriaSettings() with get
 
@@ -192,6 +264,11 @@ type ArteriaTransport() =
 
   member this.Subscription(name: string) : ArteriaSubscription =
     subscriptions.GetOrAdd(name, fun n -> ArteriaSubscription(this, n))
+
+  member internal _.TrackListener(listener: ArteriaListener) = listeners.TryAdd(listener, 0uy) |> ignore
+
+  member internal _.UntrackListener(listener: ArteriaListener) =
+    listeners.TryRemove listener |> ignore
 
   override this.InitializeAsync(runtime) =
     ValueTask(
@@ -219,10 +296,21 @@ type ArteriaTransport() =
     | _ -> this.Topic name :> ArteriaEndpoint
 
   interface IAsyncDisposable with
-    member _.DisposeAsync() =
-      match client with
-      | Some c -> c.DisposeAsync()
-      | None -> ValueTask.CompletedTask
+    member this.DisposeAsync() =
+      ValueTask(
+        task {
+          if Interlocked.Exchange(&disposed, 1) = 0 then
+            for KeyValue(listener, _) in listeners do
+              try
+                do! listener.StopAsync()
+              with _ ->
+                ()
+
+            match client with
+            | Some c -> do! c.DisposeAsync().AsTask()
+            | None -> ()
+        }
+      )
 
 /// A subscription endpoint: bound to the topics of the message types assigned to it.
 and ArteriaSubscription(transport: ArteriaTransport, name: string) as this =
@@ -244,6 +332,7 @@ and ArteriaSubscription(transport: ArteriaTransport, name: string) as this =
     ValueTask<IListener>(
       task {
         let l = ArteriaListener(this, transport, receiver)
+        transport.TrackListener l
         do! l.StartAsync()
         return l :> IListener
       }
@@ -314,8 +403,14 @@ and ArteriaTopic(transport: ArteriaTransport, name: string) as this =
       )
 
 /// Receives one subscription and settles deliveries as Wolverine finishes them.
-and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, receiver: IReceiver) =
+and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, receiver: IReceiver) as this =
   let mapper = ArteriaMapper(endpoint)
+  let lifecycle = obj()
+  let mutable accepting = true
+  let mutable inFlight = 0
+  let mutable drained: TaskCompletionSource option = None
+  let mutable stopTask: Task option = None
+  let mutable settlementsBlocked = false
 
   let toEnvelope (connection: Connection) (d: Delivery) =
     let e = ArteriaEnvelope(d.tag, connection)
@@ -323,21 +418,119 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
     e.Data <- d.body
     e.Destination <- endpoint.Uri
 
-    if String.IsNullOrEmpty e.MessageType then
-      match d.headers |> List.tryFind (fun h -> h.key = "type") with
-      | Some h -> e.MessageType <- h.value
-      | None -> ()
+    match transport.Settings.TryGetTopicType d.topic with
+    | Some messageType -> e.SetMessageType messageType
+    | None ->
+      if String.IsNullOrEmpty e.MessageType then
+        match d.headers |> List.tryFind (fun h -> h.key = "type") with
+        | Some h -> e.MessageType <- h.value
+        | None -> ()
 
     e
+
+  let settleBestEffort (settle: unit -> Task) =
+    task {
+      let mutable started: Task option = None
+
+      lock lifecycle (fun () ->
+        if not settlementsBlocked then
+          try
+            started <- Some(settle ())
+          with _ ->
+            ())
+
+      match started with
+      | Some t ->
+        try
+          do! t
+        with _ ->
+          ()
+      | None -> ()
+    }
+
+  let waitWith (timeout: TimeSpan) (cancellationToken: CancellationToken) (t: Task) =
+    if timeout = Timeout.InfiniteTimeSpan then
+      t.WaitAsync(cancellationToken)
+    else
+      t.WaitAsync(timeout, cancellationToken)
+
+  let stopCore (timeout: TimeSpan) (cancellationToken: CancellationToken) =
+    task {
+      let settings = transport.Settings
+
+      try
+        try
+          try
+            let stop = transport.Client.StopConsuming endpoint.SubscriptionName
+            do! waitWith timeout cancellationToken stop
+          with
+          | :? TimeoutException ->
+            settings.Client.log $"timed out stopping subscription '{endpoint.SubscriptionName}'"
+          | :? OperationCanceledException -> ()
+          | ex ->
+            settings.Client.log $"error stopping subscription '{endpoint.SubscriptionName}': {ex.Message}"
+        finally
+          lock lifecycle (fun () -> accepting <- false)
+
+        let mutable continueDrain = true
+
+        while continueDrain do
+          let wait =
+            lock lifecycle (fun () ->
+              if inFlight = 0 then
+                continueDrain <- false
+                None
+              else
+                match drained with
+                | Some tcs -> Some tcs.Task
+                | None ->
+                  let tcs = TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)
+                  drained <- Some tcs
+                  Some tcs.Task)
+
+          match wait with
+          | Some w ->
+            try
+              do! waitWith timeout cancellationToken w
+            with
+            | :? TimeoutException ->
+              settings.Client.log $"timed out draining {inFlight} in-flight deliveries for '{endpoint.SubscriptionName}'"
+              continueDrain <- false
+            | :? OperationCanceledException -> continueDrain <- false
+          | None -> ()
+      finally
+        lock lifecycle (fun () ->
+          accepting <- false
+          settlementsBlocked <- true)
+    }
 
   member this.StartAsync() =
     task {
       let client = transport.Client
       let topics = List.ofSeq endpoint.Topics
       let (credit, mode, retry) = endpoint.ResolvedSettings
+      let concurrency = max 1 transport.Settings.DeclarationConcurrency
 
-      for t in topics do
-        do! client.DeclareTopicAsync(t, transport.Settings.Partitions)
+      if topics.Length <= 1 || concurrency = 1 then
+        for t in topics do
+          do! client.DeclareTopicAsync(t, transport.Settings.Partitions)
+      else
+        use gate = new SemaphoreSlim(min concurrency topics.Length, min concurrency topics.Length)
+
+        let declarations =
+          topics
+          |> Seq.map (fun t ->
+            task {
+              do! gate.WaitAsync()
+
+              try
+                do! client.DeclareTopicAsync(t, transport.Settings.Partitions)
+              finally
+                gate.Release() |> ignore
+            }
+            :> Task)
+
+        do! Task.WhenAll declarations
 
       do! client.DeclareSubscriptionAsync(endpoint.SubscriptionName, topics, mode, retry)
 
@@ -345,28 +538,96 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
         client.ConsumeWithConnection(
           endpoint.SubscriptionName,
           credit,
-          fun connection d ->
-            Task.Run(fun () ->
-              task {
-                let mutable tag = d.tag
-
-                try
-                  let! transformed = transport.Settings.TransformDelivery.Invoke d
-                  tag <- transformed.tag
-                  let e = toEnvelope connection transformed
-                  do! receiver.ReceivedAsync(this, e :> Envelope)
-                with ex ->
-                  transport.Settings.Client.log $"receive failed: {ex.Message}"
-
-                  try
-                    do! transport.Client.NackOnAsync(connection, tag, false, $"{ex.GetType().Name}: {ex.Message}")
-                  with _ ->
-                    ()
-              }
-              :> Task)
-            |> ignore
+          fun connection d -> this.DispatchTracked(connection, d)
         )
     }
+
+  member private this.ProcessDelivery(connection: Connection, delivery: Delivery) : Task =
+    task {
+      let client = transport.Client
+      let settings = transport.Settings
+      let mutable tag = delivery.tag
+
+      try
+        try
+          let! transformed = settings.TransformDelivery.Invoke delivery
+          tag <- transformed.tag
+          let e = toEnvelope connection transformed
+          do! receiver.ReceivedAsync(this, e :> Envelope)
+        with
+        | :? DeliveryAckException ->
+          do! settleBestEffort (fun () -> client.AckOnAsync(connection, tag))
+        | :? DeliveryRetryException as e ->
+          do! settleBestEffort (fun () -> client.NackOnAsync(connection, tag, false, e.Message))
+        | :? DeliveryDeadLetterException as e ->
+          do! settleBestEffort (fun () -> client.NackOnAsync(connection, tag, true, e.Message))
+        | ex ->
+          settings.Client.log $"receive failed: {ex.Message}"
+
+          do!
+            settleBestEffort (fun () ->
+              client.NackOnAsync(connection, tag, false, $"{ex.GetType().Name}: {ex.Message}"))
+      with ex ->
+        settings.Client.log $"receive failed: {ex.Message}"
+    }
+
+  member private this.DispatchTracked(connection: Connection, delivery: Delivery) =
+    let mutable started: Task option = None
+
+    lock lifecycle (fun () ->
+      if accepting then
+        inFlight <- inFlight + 1
+        started <- Some(Task.Run(Func<Task>(fun () -> this.ProcessDelivery(connection, delivery)))))
+
+    match started with
+    | Some work ->
+      task {
+        try
+          do! work
+        with _ ->
+          ()
+
+        let mutable signal: TaskCompletionSource option = None
+
+        lock lifecycle (fun () ->
+          inFlight <- inFlight - 1
+
+          if inFlight = 0 then
+            match drained with
+            | Some tcs ->
+              drained <- None
+              signal <- Some tcs
+            | None -> ())
+
+        match signal with
+        | Some tcs -> tcs.TrySetResult() |> ignore
+        | None -> ()
+      }
+      |> ignore
+    | None -> ()
+
+  member private this.StopOnce(timeout: TimeSpan, cancellationToken: CancellationToken) =
+    lock lifecycle (fun () ->
+      match stopTask with
+      | Some t -> t
+      | None ->
+        let t = stopCore timeout cancellationToken
+        stopTask <- Some t
+        t)
+
+  member this.StopAsync() : Task =
+    this.StopOnce(transport.Settings.ShutdownTimeout, CancellationToken.None)
+
+  member this.StopAsync(cancellationToken: CancellationToken) : Task =
+    this.StopOnce(transport.Settings.ShutdownTimeout, cancellationToken)
+
+  member this.StopAsync(timeout: TimeSpan) : Task =
+    this.StopOnce(timeout, CancellationToken.None)
+
+  member this.DisposeAsync() : ValueTask = ValueTask(this.StopAsync())
+
+  interface IAsyncDisposable with
+    member this.DisposeAsync() = ValueTask(this.StopAsync())
 
   interface IListener with
     member _.Address = endpoint.Uri
@@ -374,31 +635,43 @@ and ArteriaListener(endpoint: ArteriaSubscription, transport: ArteriaTransport, 
 
     member _.CompleteAsync(envelope) =
       match envelope with
-      | :? ArteriaEnvelope as e -> ValueTask(transport.Client.AckOnAsync(e.Connection, e.Tag))
+      | :? ArteriaEnvelope as e ->
+        ValueTask(
+          settleBestEffort (fun () -> transport.Client.AckOnAsync(e.Connection, e.Tag))
+        )
       | _ -> ValueTask.CompletedTask
 
     member _.DeferAsync(envelope) =
       match envelope with
-      | :? ArteriaEnvelope as e -> ValueTask(transport.Client.NackOnAsync(e.Connection, e.Tag, false, "deferred"))
+      | :? ArteriaEnvelope as e ->
+        ValueTask(
+          settleBestEffort (fun () -> transport.Client.NackOnAsync(e.Connection, e.Tag, false, "deferred"))
+        )
       | _ -> ValueTask.CompletedTask
 
-    member _.StopAsync() =
-      ValueTask(transport.Client.StopConsuming endpoint.SubscriptionName)
-
-    member this.DisposeAsync() = (this :> IListener).StopAsync()
+    member _.StopAsync() = ValueTask(this.StopAsync())
 
   interface ISupportDeadLetterQueue with
     member _.NativeDeadLetterQueueEnabled = true
 
     member _.MoveToErrorsAsync(envelope, ex) =
-      let dead =
-        match ex with
-        | DeadLetter _ -> true
-        | _ -> not transport.Settings.RetryInBroker
+      let settle () =
+        match envelope with
+        | :? ArteriaEnvelope as e ->
+          match ex with
+          | :? DeliveryAckException -> transport.Client.AckOnAsync(e.Connection, e.Tag)
+          | _ ->
+            let dead =
+              match ex with
+              | :? DeliveryDeadLetterException -> true
+              | :? DeliveryRetryException -> false
+              | DeadLetter _ -> true
+              | _ -> not transport.Settings.RetryInBroker
 
-      match envelope with
-      | :? ArteriaEnvelope as e -> transport.Client.NackOnAsync(e.Connection, e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
-      | _ -> Task.CompletedTask
+            transport.Client.NackOnAsync(e.Connection, e.Tag, dead, $"{ex.GetType().Name}: {ex.Message}")
+        | _ -> Task.CompletedTask
+
+      settleBestEffort settle
 
 /// A subscription for `messageType` marked as coming from a routing convention, like the ones
 /// Wolverine's own conventions add (`Subscription.ForConventionalType` is internal in 6.63).
@@ -413,8 +686,9 @@ module private Subscriptions =
 
     s
 
-/// Sends each message type no local handler takes to its topic, and binds every handled type to
-/// its subscription: a named subscription that lists it, else the default subscription.
+/// Sends each message type no local handler takes to its topic(s), and binds every handled type
+/// (or mapped topic) to its subscription: a topic mapped to a named subscription, else a named
+/// subscription that lists the type, else the default subscription.
 type ArteriaRoutingConvention(transport: ArteriaTransport) =
   let handled = HashSet<Type>()
 
@@ -427,6 +701,18 @@ type ArteriaRoutingConvention(transport: ArteriaTransport) =
         | true, other when other <> name ->
           invalidOp $"message type {t.FullName} is assigned to subscriptions '{other}' and '{name}'; a message type may belong to only one subscription"
         | _ -> map[t] <- name
+
+    map
+
+  let topicSubscriptions =
+    let map = Dictionary<string, string>(StringComparer.Ordinal)
+
+    for KeyValue(name, settings) in transport.Settings.NamedSubscriptions do
+      for topic in settings.Topics do
+        match map.TryGetValue topic with
+        | true, other when other <> name ->
+          invalidOp $"topic '{topic}' is assigned to subscriptions '{other}' and '{name}'; a topic may belong to only one subscription"
+        | _ -> map[topic] <- name
 
     map
 
@@ -457,32 +743,50 @@ type ArteriaRoutingConvention(transport: ArteriaTransport) =
           invalidOp $"subscription '{name}' names message type {t.FullName}, but this host has no handler for it"
 
       for KeyValue(name, settings) in transport.Settings.NamedSubscriptions do
-        if name <> defaultName && settings.MessageTypes.Count = 0 then
-          invalidOp $"subscription '{name}' has no MessageTypes; add at least one or remove it"
+        if name <> defaultName && settings.MessageTypes.Count = 0 && settings.Topics.Count = 0 then
+          invalidOp $"subscription '{name}' has no MessageTypes or Topics; add at least one or remove it"
 
       for t in external do
-        let name =
-          match typeSubscriptions.TryGetValue t with
-          | true, n -> n
-          | _ -> defaultName
+        let mapped =
+          match transport.Settings.GetTypeTopics t with
+          | [] -> [ Naming.topicForType t ]
+          | topics -> topics
 
-        let sub = transport.Subscription name
-        sub.Topics.Add(Naming.topicForType t) |> ignore
-        sub.IsListener <- true
+        for topic in mapped do
+          let name =
+            match topicSubscriptions.TryGetValue topic with
+            | true, n -> n
+            | _ ->
+              match typeSubscriptions.TryGetValue t with
+              | true, n -> n
+              | _ -> defaultName
+
+          let sub = transport.Subscription name
+          sub.Topics.Add topic |> ignore
+          sub.IsListener <- true
 
     member _.DiscoverSenders(messageType, runtime) =
       if handled.Contains messageType then
         Seq.empty
       else
-        let topic = transport.Topic(Naming.topicForType messageType)
+        let mapped =
+          match transport.Settings.GetTypeTopics messageType with
+          | [] -> [ Naming.topicForType messageType ]
+          | topics -> topics
 
-        // A subscription marks the endpoint as a sender, so `AllSenders` policies (the Works
-        // outbox's inline send and failure handling) apply when Wolverine compiles it.
-        lock topic (fun () ->
-          if not (topic.Subscriptions |> Seq.exists (fun s -> s.Matches messageType)) then
-            topic.Subscriptions.Add(Subscriptions.conventional messageType))
+        mapped
+        |> Seq.map (fun name ->
+          let topic = transport.Topic name
 
-        Seq.singleton (runtime.Endpoints.GetOrBuildSendingAgent(topic.Uri).Endpoint)
+          // A subscription marks the endpoint as a sender, so `AllSenders` policies (the Works
+          // outbox's inline send and failure handling) apply when Wolverine compiles it.
+          lock topic (fun () ->
+            if not (topic.Subscriptions |> Seq.exists (fun s -> s.Matches messageType)) then
+              topic.Subscriptions.Add(Subscriptions.conventional messageType))
+
+          runtime.Endpoints.GetOrBuildSendingAgent(topic.Uri).Endpoint)
+        |> Seq.toList
+        |> List.toSeq
 
 [<Extension>]
 type ArteriaExtensions =

@@ -32,6 +32,15 @@ priv fn body_of(d: Declaration) -> arteria.wire.Body {
     }
 }
 
+/// A delivery bound to the connection generation that delivered it. Settling a bound delivery
+/// or its `(generation, tag)` pair refuses stale tags instead of sending them on a newer
+/// connection whose numeric tags may have restarted.
+@derive(Eq, Show)
+pub struct BoundDelivery {
+    pub delivery: arteria.wire.Delivery,
+    pub generation: u64,
+}
+
 /// A connection that starts at a random node in `cfg.nodes`, moves to the next node when shed
 /// or disconnected, replays its declares and consumers after a reconnect and waits with
 /// exponential backoff. Close it with `Client.close`.
@@ -45,6 +54,10 @@ pub linear struct Client {
     /// Monotonic time before which this client does not dial again.
     priv retry_at_ns: u64,
     priv backoff_ms: u64,
+    /// Monotonic id of the currently bound connection. Tags are scoped to one generation.
+    priv generation: u64,
+    /// Delivery tags received on the current connection and not yet settled.
+    priv outstanding: Set<u64>,
 }
 
 pub fn Client.new(cfg: Config) -> Client needs { std.sys.Random } {
@@ -60,6 +73,8 @@ pub fn Client.new(cfg: Config) -> Client needs { std.sys.Random } {
         node: start,
         retry_at_ns: 0,
         backoff_ms: backoff,
+        generation: 0,
+        outstanding: [],
     }
 }
 
@@ -81,6 +96,8 @@ priv fn retryable(e: Error) -> bool {
         .Broker(code, _) => match code {
             .ShuttingDown => true,
             .Internal => true,
+            .Busy => true,
+            .Full => true,
             _ => false,
         },
         .Config(_) | .Protocol(_) => false,
@@ -109,14 +126,16 @@ priv fn rotate_node(mut c: Client) {
     if n > 1 { c.node = (c.node + 1) % n }
 }
 
-/// A `CLOSE` (including `Busy` and `ShuttingDown`) moves to the next node without waiting for
-/// the reconnect backoff when there is another node; a single node backs off instead of
-/// reconnecting in a tight loop. Other transport failures use the backoff.
+/// A `CLOSE` (including `Busy` and `ShuttingDown`) or a `Busy`/`Full` load-shedding error moves
+/// to the next node without waiting for the reconnect backoff when there is another node; a
+/// single node backs off instead of reconnecting in a tight loop. Other transport failures use
+/// the backoff. Any dropped connection forgets its outstanding delivery tags.
 priv fn after_transport_error(mut c: Client, e: Error) needs { std.sys.Clock, std.sys.Random } {
+    c.outstanding = []
     let shed = if e is .Closed(_, _) {
         true
     } else if e is .Broker(code, _) {
-        code == .Busy || code == .ShuttingDown
+        code == .Busy || code == .ShuttingDown || code == .Full
     } else { false }
     if shed {
         rotate_node(mut c)
@@ -144,6 +163,7 @@ priv fn take_live(mut c: Client) -> Conn fails { Error } {
 
 /// Closes the current connection if there is one and forgets it.
 priv fn drop_conn(mut c: Client) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    c.outstanding = []
     let old = take_conn(mut c)
     match move old {
         .Some(conn) => conn.close(),
@@ -163,13 +183,23 @@ priv fn put_conn(mut c: Client, move live: Conn) needs { std.sys.Net, std.sys.Po
 priv fn replay(mut conn: Conn, declares: [Declaration], consumers: [Consumer])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { Error }
 {
-    for d in declares {
-        let reply = conn.request(body_of(d))?
-        if reply != .Ok { fail Error.Protocol("declare was answered with a frame other than OK") }
+    if !declares.is_empty() {
+        let bodies: Vec<arteria.wire.Body> = Vec.with_capacity(declares.len())
+        for d in declares { bodies.push(body_of(d)) }
+        let replies = conn.request_pipeline(move bodies)?
+        for reply in replies {
+            if reply != .Ok { fail Error.Protocol("declare was answered with a frame other than OK") }
+        }
     }
-    for consumer in consumers {
-        let reply = conn.request(.Subscribe { subscription: consumer.subscription.clone(), credit: consumer.credit })?
-        if reply != .Ok { fail Error.Protocol("subscribe was answered with a frame other than OK") }
+    if !consumers.is_empty() {
+        let bodies: Vec<arteria.wire.Body> = Vec.with_capacity(consumers.len())
+        for consumer in consumers {
+            bodies.push(.Subscribe { subscription: consumer.subscription.clone(), credit: consumer.credit })
+        }
+        let replies = conn.request_pipeline(move bodies)?
+        for reply in replies {
+            if reply != .Ok { fail Error.Protocol("subscribe was answered with a frame other than OK") }
+        }
     }
 }
 
@@ -195,6 +225,8 @@ priv fn open_once(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll,
                         c.node = i
                         c.retry_at_ns = 0
                         c.backoff_ms = std.num.min(c.cfg.reconnect_min_ms, c.cfg.reconnect_max_ms)
+                        if c.generation == std.u64.MAX { c.generation = 1 } else { c.generation += 1 }
+                        c.outstanding = []
                         return
                     },
                     .Err(e) => {
@@ -258,10 +290,35 @@ priv fn request_on(mut c: Client, move body: arteria.wire.Body) -> arteria.wire.
     }
 }
 
-/// Sends one corr-0 frame on the current connection, taking it out of `c` like `request_on`.
-priv fn send_on(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
+/// Sends a batch of request bodies pipelined on the current connection, taking it out of `c`
+/// like `request_on` and returning replies in request order.
+priv fn request_pipeline_on(mut c: Client, move bodies: Vec<arteria.wire.Body>) -> Vec<arteria.wire.Body>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     ensure_fast(mut c)?
+    let live = take_live(mut c)?
+    let result: Result<Vec<arteria.wire.Body>, Error> = try live.request_pipeline(move bodies)
+    match result {
+        .Ok(replies) => {
+            put_conn(mut c, move live)
+            replies
+        },
+        .Err(e) => {
+            if is_fatal(e) || live.is_broken() {
+                live.close()
+                after_transport_error(mut c, e)
+            } else {
+                put_conn(mut c, move live)
+            }
+            fail e.clone()
+        },
+    }
+}
+
+/// Sends one corr-0 frame on the current connection without dialing a replacement, taking it out
+/// of `c` like `request_on`.
+priv fn send_current(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
     let live = take_live(mut c)?
     let result: Result<(), Error> = try live.send(move body)
     match result {
@@ -278,11 +335,60 @@ priv fn send_on(mut c: Client, move body: arteria.wire.Body) needs { std.sys.Net
     }
 }
 
+/// Settles one tag only when it belongs to `generation` and is still outstanding on the live
+/// connection. Stale tags fail with a retryable `Closed` error and are never sent.
+priv fn settle_one(
+    mut c: Client,
+    generation: u64,
+    tag: u64,
+    remove: bool,
+    move body: arteria.wire.Body,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    if c.conn.is_none() || generation != c.generation {
+        fail Error.Closed(0, "stale connection generation $generation for tag $tag")
+    }
+    if !c.outstanding.contains(tag) {
+        fail Error.Closed(0, "tag $tag is not outstanding on connection generation $generation")
+    }
+    send_current(mut c, move body)?
+    if remove { let _ = c.outstanding.remove(tag) }
+}
+
+/// Settles one delivery tag with a retry or dead-letter action only if it belongs to `generation`.
+priv fn settle_nack(
+    mut c: Client,
+    generation: u64,
+    tag: u64,
+    dead: bool,
+    reason: str,
+    delay_ms: u32,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    let action: arteria.wire.Action = if dead { .Dead } else { .Retry }
+    settle_one(mut c, generation, tag, true, .Nack {
+        tag,
+        action,
+        delay_ms,
+        reason: reason.clone(),
+    })?
+}
+
 priv fn consumer_index(c: Client, subscription: str) -> Option<u64> {
     for i in 0..c.consumers.len() {
         if c.consumers[i].subscription == subscription { return .Some(i) }
     }
     .None
+}
+
+/// One topic declaration for [[Client.declare_topics]]. Zero limits take broker defaults.
+@derive(Eq, Show)
+pub struct TopicSpec {
+    pub name: str
+    pub partitions: u16 = 0
+    pub max_bytes: u64 = 0
+    pub max_age_ms: u64 = 0
+    pub min_age_ms: u64 = 0
 }
 
 /// Declares topic `name` (`0` partitions takes the broker default) and sends it now. The
@@ -304,6 +410,52 @@ pub fn Client.declare_topic_with(mut c: Client, name: str, partitions: u16, max_
         min_age_ms,
     }
     declare(mut c, d)?
+}
+
+/// Declares many topics in one pipelined write, sending only unseen declarations. The new
+/// declarations are remembered for reconnect replay; a refusal from the broker rolls the batch
+/// back, while a transport failure leaves them queued for the reconnect replay.
+pub fn Client.declare_topics(mut c: Client, specs: [TopicSpec]) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
+{
+    if specs.len() == 0 { return }
+    ensure_fast(mut c)?
+    let added = Vec.with_capacity<Declaration>(specs.len())
+    let bodies = Vec.with_capacity<arteria.wire.Body>(specs.len())
+    for i in 0..specs.len() {
+        let spec = specs[i]
+        let d = Declaration.Topic {
+            name: spec.name.clone(),
+            partitions: spec.partitions,
+            max_bytes: spec.max_bytes,
+            max_age_ms: spec.max_age_ms,
+            min_age_ms: spec.min_age_ms,
+        }
+        if c.declares.contains(d) || added.contains(d) { continue }
+        added.push(d.clone())
+        bodies.push(body_of(d))
+    }
+    let count = added.len()
+    if count == 0 { return }
+    for d in move added { c.declares.push(d) }
+    let sent: Result<Vec<arteria.wire.Body>, Error> = try request_pipeline_on(mut c, move bodies)
+    match sent {
+        .Ok(replies) => {
+            for reply in replies {
+                if reply != .Ok {
+                    for _ in 0..count { let _ = c.declares.try_pop() }
+                    fail Error.Protocol("declare was answered with frame kind ${reply.kind()}")
+                }
+            }
+        },
+        .Err(e) => {
+            // A broker refusal did not create any of the rolled-back declarations; a transport
+            // failure keeps them queued so the reconnect replay sends the batch again.
+            if !is_fatal(e) {
+                for _ in 0..count { let _ = c.declares.try_pop() }
+            }
+            fail e
+        },
+    }
 }
 
 /// Declares a subscription bound to `topics` and sends it now; remembered for reconnects.
@@ -340,41 +492,35 @@ pub fn Client.declare_subscription(mut c: Client, name: str, topics: [str]) need
 priv fn declare(mut c: Client, d: Declaration) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     ensure_fast(mut c)?
-    let existed = c.declares.contains(d)
-    if !existed { c.declares.push(d.clone()) }
+    if c.declares.contains(d) { return }
+    c.declares.push(d.clone())
     let sent: Result<arteria.wire.Body, Error> = try request_on(mut c, body_of(d))
     match sent {
         .Ok(.Ok) => {},
         .Ok(other) => {
-            if !existed { let _ = c.declares.try_pop() }
+            let _ = c.declares.try_pop()
             fail Error.Protocol("declare was answered with frame kind ${other.kind()}")
         },
         .Err(e) => {
             // A refusal from the broker (Conflict, Denied, ...) did not create it: forget it.
             // A transport failure keeps it so the next reconnect replays it.
-            if !is_fatal(e) {
-                if !existed {
-                    let _ = c.declares.try_pop()
-                } else {
-                    // Already existed; keep the earlier declaration.
-                }
-            }
+            if !is_fatal(e) { let _ = c.declares.try_pop() }
             fail e.clone()
         },
     }
 }
 
-/// Queues messages in batches of one `PUBLISH` frame and returns the broker's `CONFIRM`
-/// outcomes in the same order. A non-zero `code` refuses that message only; callers that need
-/// an all-or-error call use `publish` or inspect the outcomes.
-pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Message>) -> Vec<arteria.wire.Outcome>
+/// Queues borrowed messages in batches of one `PUBLISH` frame and returns the broker's
+/// `CONFIRM` outcomes in the same order. Bodies are encoded directly from the caller's slice and
+/// never copied, so a caller can reuse or retry the same messages after a transport failure.
+pub fn Client.publish_batch_ref(mut c: Client, messages: [arteria.wire.Message]) -> Vec<arteria.wire.Outcome>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     if messages.is_empty() { return [] }
     ensure_fast(mut c)?
     let batch = c.cfg.max_batch
     let live = take_live(mut c)?
-    let result: Result<Vec<arteria.wire.Outcome>, Error> = try live.publish_window(move messages, batch)
+    let result: Result<Vec<arteria.wire.Outcome>, Error> = try live.publish_window_ref(messages, batch)
     match result {
         .Ok(outcomes) => {
             put_conn(mut c, move live)
@@ -390,6 +536,13 @@ pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Messa
             fail e.clone()
         },
     }
+}
+
+/// Owning compatibility wrapper around [[Client.publish_batch_ref]].
+pub fn Client.publish_batch(mut c: Client, move messages: Vec<arteria.wire.Message>) -> Vec<arteria.wire.Outcome>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
+{
+    c.publish_batch_ref(messages.view_of())?
 }
 
 /// Publishes one message and returns its outcome once the broker stored it; a refused message
@@ -519,9 +672,9 @@ pub fn Client.unsubscribe(mut c: Client, subscription: str) needs { std.sys.Net,
     }
 }
 
-/// Waits for the next delivery, reconnecting with exponential backoff when the connection is lost.
-/// Returns `None` when `timeout_ms` passes (`None` waits forever).
-pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<arteria.wire.Delivery>
+/// Like `next_delivery`, but binds the delivery to the connection generation that delivered it
+/// so stale-generation settlements can be refused with `ack_bound`/`nack_bound`/`extend_bound`.
+pub fn Client.next_delivery_bound(mut c: Client, timeout_ms: Option<u64>) -> Option<BoundDelivery>
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
     let deadline: Option<u64> = match timeout_ms {
@@ -574,7 +727,8 @@ pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<ar
         match received {
             .Ok(.Some(d)) => {
                 put_conn(mut c, move live)
-                return .Some(d)
+                let _ = c.outstanding.insert(d.tag)
+                return .Some(BoundDelivery { delivery: d, generation: c.generation })
             },
             .Ok(.None) => {
                 put_conn(mut c, move live)
@@ -594,32 +748,140 @@ pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<ar
     }
 }
 
-pub fn Client.ack(mut c: Client, tag: u64) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
+/// Waits for the next delivery, reconnecting with exponential backoff when the connection is lost.
+/// Returns `None` when `timeout_ms` passes (`None` waits forever).
+pub fn Client.next_delivery(mut c: Client, timeout_ms: Option<u64>) -> Option<arteria.wire.Delivery>
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
 {
-    send_on(mut c, .Ack([tag]))?
+    let got = c.next_delivery_bound(timeout_ms)?
+    match move got {
+        .Some(bound) => {
+            let BoundDelivery { delivery, .. } = move bound
+            .Some(delivery)
+        },
+        .None => .None,
+    }
 }
 
-pub fn Client.ack_many(mut c: Client, move tags: Vec<u64>) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
+/// Non-blocking keepalive pump: drains any ready frames on the current connection (answering
+/// broker `PING`s, buffering deliveries recording `corr = 0` errors), and drops a dead connection
+/// with the transport backoff so the next operation reconnects. With no connection and the
+/// reconnect deadline elapsed, tries one non-throwing reconnect. Never fails.
+pub fn Client.poll_keepalive(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
+    if c.conn.is_some() {
+        let held = take_conn(mut c)
+        match move held {
+            .Some(live) => {
+                let outcome: Result<(), Error> = try { poll_ready_frames(mut live)?; .Ok(()) } catch { e => .Err(e) }
+                match outcome {
+                    .Ok(_) => put_conn(mut c, move live),
+                    .Err(e) => {
+                        live.close()
+                        after_transport_error(mut c, e)
+                    },
+                }
+            },
+            .None => {},
+        }
+        return
+    }
+    let now = std.sys.Clock.now()
+    if now >= c.retry_at_ns {
+        let attempt: Result<(), Error> = try open_once(mut c)
+        match attempt {
+            .Ok(_) => {},
+            .Err(e) => if !retryable(e) { note_failure(mut c) },
+        }
+    }
+}
+
+/// Acknowledges `tag` only if it belongs to the current connection generation and is still
+/// outstanding; stale tags fail with `Closed` instead of being sent on a new connection.
+pub fn Client.ack(mut c: Client, tag: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
 {
-    send_on(mut c, .Ack(move tags))?
+    let generation = c.generation
+    settle_one(mut c, generation, tag, true, .Ack([tag]))?
+}
+
+/// Acknowledges `tag` bound to the explicit connection `generation`.
+pub fn Client.ack_at(mut c: Client, generation: u64, tag: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    settle_one(mut c, generation, tag, true, .Ack([tag]))?
+}
+
+/// Acknowledges a delivery only on the connection generation that delivered it.
+pub fn Client.ack_bound(mut c: Client, bound: BoundDelivery) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    let generation = bound.generation
+    let tag = bound.delivery.tag
+    settle_one(mut c, generation, tag, true, .Ack([tag]))?
+}
+
+pub fn Client.ack_many(mut c: Client, move tags: Vec<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    let generation = c.generation
+    c.ack_many_at(generation, move tags)?
+}
+
+/// Acknowledges a batch of tags only when every tag is outstanding on `generation`.
+pub fn Client.ack_many_at(mut c: Client, generation: u64, move tags: Vec<u64>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    if c.conn.is_none() || generation != c.generation {
+        fail Error.Closed(0, "stale connection generation $generation for ACK batch")
+    }
+    for i in 0..tags.len() {
+        let tag = tags[i]
+        if !c.outstanding.contains(tag) {
+            fail Error.Closed(0, "tag $tag is not outstanding on connection generation $generation")
+        }
+    }
+    let settled = tags.clone()
+    send_current(mut c, .Ack(move tags))?
+    for i in 0..settled.len() {
+        let _ = c.outstanding.remove(settled[i])
+    }
 }
 
 /// Nacks `tag`: `dead = true` dead-letters it, otherwise retries after `delay_ms` (0 uses the
-/// subscription's backoff).
-pub fn Client.nack(mut c: Client, tag: u64, dead: bool, reason: str, delay_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
+/// subscription's backoff). Refuses stale tags from an older connection generation.
+pub fn Client.nack(mut c: Client, tag: u64, dead: bool, reason: str, delay_ms: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
 {
-    let action: arteria.wire.Action = if dead { .Dead } else { .Retry }
-    send_on(mut c, .Nack {
-        tag,
-        action,
-        delay_ms,
-        reason: reason.clone(),
-    })?
+    let generation = c.generation
+    settle_nack(mut c, generation, tag, dead, reason, delay_ms)?
 }
 
-pub fn Client.extend(mut c: Client, tag: u64, lease_ms: u32) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }
+/// Nacks `tag` bound to the explicit connection `generation`.
+pub fn Client.nack_at(mut c: Client, generation: u64, tag: u64, dead: bool, reason: str, delay_ms: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
 {
-    send_on(mut c, .Extend { tag, lease_ms })?
+    settle_nack(mut c, generation, tag, dead, reason, delay_ms)?
+}
+
+/// Nacks a delivery only on the connection generation that delivered it.
+pub fn Client.nack_bound(mut c: Client, bound: BoundDelivery, dead: bool, reason: str, delay_ms: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    let generation = bound.generation
+    let tag = bound.delivery.tag
+    settle_nack(mut c, generation, tag, dead, reason, delay_ms)?
+}
+
+pub fn Client.extend(mut c: Client, tag: u64, lease_ms: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    let generation = c.generation
+    settle_one(mut c, generation, tag, false, .Extend { tag, lease_ms })?
+}
+
+/// Extends `tag` bound to the explicit connection `generation`.
+pub fn Client.extend_at(mut c: Client, generation: u64, tag: u64, lease_ms: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    settle_one(mut c, generation, tag, false, .Extend { tag, lease_ms })?
+}
+
+/// Extends a delivery lease only on the connection generation that delivered it.
+pub fn Client.extend_bound(mut c: Client, bound: BoundDelivery, lease_ms: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } fails { Error }
+{
+    let generation = bound.generation
+    let tag = bound.delivery.tag
+    settle_one(mut c, generation, tag, false, .Extend { tag, lease_ms })?
 }
 
 pub fn Client.ping(mut c: Client) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Random, std.sys.TlsRoots, tls.Tls } fails { Error }

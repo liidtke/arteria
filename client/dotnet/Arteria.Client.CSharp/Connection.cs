@@ -23,6 +23,13 @@ public sealed class ConnectionOptions
     public string ServerName { get; set; } = "";
     public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(5);
     public TimeSpan WriteTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    /// <summary>
+    /// How often to send a client PING when the broker disabled heartbeats (WELCOME heartbeat 0).
+    /// Zero disables the client watchdog.
+    /// </summary>
+    public TimeSpan ClientHeartbeatInterval { get; set; } = TimeSpan.FromSeconds(30);
+    /// <summary>How long to wait for PONG before failing the connection. Zero uses the interval.</summary>
+    public TimeSpan ClientHeartbeatTimeout { get; set; } = TimeSpan.FromSeconds(10);
 
     public static ConnectionOptions Default => new();
 
@@ -37,6 +44,8 @@ public sealed class ConnectionOptions
         ServerName = ServerName,
         ConnectTimeout = ConnectTimeout,
         WriteTimeout = WriteTimeout,
+        ClientHeartbeatInterval = ClientHeartbeatInterval,
+        ClientHeartbeatTimeout = ClientHeartbeatTimeout,
     };
 }
 
@@ -109,23 +118,44 @@ public sealed class Connection : IAsyncDisposable
     private readonly Stream _stream;
     private readonly Session _session;
     private readonly TimeSpan _writeTimeout;
+    private readonly TimeSpan _pingInterval;
+    private readonly TimeSpan _pingTimeout;
     private readonly byte[] _initial;
     private readonly ConcurrentDictionary<uint, TaskCompletionSource<Body>> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly SemaphoreSlim _publishWindow;
     private readonly CancellationTokenSource _stop = new();
+    private readonly CancellationToken _stopToken;
     private readonly TaskCompletionSource<Exception> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private readonly object _handleLock = new();
+    private bool _disposeRequested;
+    private bool _writeLockDisposed;
+    private bool _windowDisposed;
+    private int _writeUsers;
+    private int _windowUsers;
     private uint _nextCorr;
     private Action<Delivery> _onDelivery = _ => { };
     private Action<Code, string> _onError = (_, _) => { };
 
-    private Connection(TcpClient client, Stream stream, Session session, TimeSpan writeTimeout, byte[] initial)
+    private Connection(
+        TcpClient client,
+        Stream stream,
+        Session session,
+        TimeSpan writeTimeout,
+        TimeSpan pingInterval,
+        TimeSpan pingTimeout,
+        byte[] initial)
     {
         _client = client;
         _stream = stream;
         _session = session;
         _writeTimeout = writeTimeout;
+        _pingInterval = pingInterval;
+        _pingTimeout = pingTimeout > TimeSpan.Zero
+            ? pingTimeout
+            : pingInterval > TimeSpan.Zero ? pingInterval : TimeSpan.FromSeconds(10);
         _initial = initial;
+        _stopToken = _stop.Token;
         var max = Math.Max(1, checked((int)session.MaxInflight));
         _publishWindow = new SemaphoreSlim(max, max);
     }
@@ -133,8 +163,7 @@ public sealed class Connection : IAsyncDisposable
     public Session Session => _session;
     public Task<Exception> Closed => _closed.Task;
     public bool IsOpen => !_closed.Task.IsCompleted;
-    internal SemaphoreSlim PublishWindow => _publishWindow;
-    internal CancellationToken StopToken => _stop.Token;
+    internal CancellationToken StopToken => _stopToken;
 
     public Action<Delivery> OnDelivery
     {
@@ -152,7 +181,7 @@ public sealed class Connection : IAsyncDisposable
         {
             return;
         }
-        _stop.Cancel();
+        try { _stop.Cancel(); } catch (ObjectDisposedException) { }
         foreach (var pair in _pending)
         {
             if (_pending.TryRemove(pair.Key, out var tcs))
@@ -162,31 +191,197 @@ public sealed class Connection : IAsyncDisposable
         }
         try { _stream.Dispose(); } catch { }
         try { _client.Dispose(); } catch { }
+        DisposeHandles();
+    }
+
+    private void DisposeHandles()
+    {
+        lock (_handleLock)
+        {
+            if (_disposeRequested)
+            {
+                return;
+            }
+            _disposeRequested = true;
+        }
+        try { _stop.Dispose(); } catch { }
+        DisposeSemaphoresIfIdle();
+    }
+
+    private void DisposeSemaphoresIfIdle()
+    {
+        var disposeWrite = false;
+        var disposeWindow = false;
+        lock (_handleLock)
+        {
+            if (_disposeRequested)
+            {
+                if (!_writeLockDisposed && _writeUsers == 0)
+                {
+                    _writeLockDisposed = true;
+                    disposeWrite = true;
+                }
+                if (!_windowDisposed && _windowUsers == 0)
+                {
+                    _windowDisposed = true;
+                    disposeWindow = true;
+                }
+            }
+        }
+        // SemaphoreSlim.Dispose while WaitAsync waiters are pending can leave them incomplete;
+        // only dispose once every waiter/user has left.
+        if (disposeWrite)
+        {
+            try { _writeLock.Dispose(); } catch { }
+        }
+        if (disposeWindow)
+        {
+            try { _publishWindow.Dispose(); } catch { }
+        }
+    }
+
+    internal async ValueTask AcquirePublishPermitAsync(CancellationToken token)
+    {
+        lock (_handleLock)
+        {
+            if (_disposeRequested)
+            {
+                throw ClosedError();
+            }
+            _windowUsers++;
+        }
+        try
+        {
+            await _publishWindow.WaitAsync(token).ConfigureAwait(false);
+        }
+        catch
+        {
+            ExitWindow();
+            throw;
+        }
+    }
+
+    internal void ReleasePublishPermit()
+    {
+        try
+        {
+            try { _publishWindow.Release(); } catch (ObjectDisposedException) { }
+        }
+        finally
+        {
+            ExitWindow();
+        }
+    }
+
+    private void ExitWindow()
+    {
+        lock (_handleLock)
+        {
+            _windowUsers--;
+        }
+        DisposeSemaphoresIfIdle();
+    }
+
+    private Exception ClosedError() =>
+        _closed.Task.IsCompletedSuccessfully
+            ? _closed.Task.Result
+            : new BrokerException(Code.Protocol, "connection closed");
+
+    private CancellationTokenSource CreateTimeout(TimeSpan maximum)
+    {
+        try
+        {
+            var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stopToken);
+            if (maximum > TimeSpan.Zero)
+            {
+                timeout.CancelAfter(maximum);
+            }
+            return timeout;
+        }
+        catch (ObjectDisposedException)
+        {
+            throw ClosedError();
+        }
     }
 
     private async Task WriteAsync(Frame frame)
     {
-        var bytes = WireCodec.Encode(frame);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-        if (_writeTimeout > TimeSpan.Zero)
+        if (_closed.Task.IsCompleted)
         {
-            timeout.CancelAfter(_writeTimeout);
+            throw _closed.Task.Result;
+        }
+        lock (_handleLock)
+        {
+            if (_disposeRequested)
+            {
+                throw ClosedError();
+            }
+            _writeUsers++;
         }
         try
         {
-            await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+            var bytes = WireCodec.Encode(frame);
+            using var timeout = CreateTimeout(_writeTimeout);
             try
             {
-                await _stream.WriteAsync(bytes, 0, bytes.Length, timeout.Token).ConfigureAwait(false);
+                await _writeLock.WaitAsync(timeout.Token).ConfigureAwait(false);
+                try
+                {
+                    await _stream.WriteAsync(bytes, 0, bytes.Length, timeout.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    try { _writeLock.Release(); } catch (ObjectDisposedException) { }
+                }
             }
-            finally
+            catch (OperationCanceledException) when (_stopToken.IsCancellationRequested)
             {
-                _writeLock.Release();
+                // The connection was stopped/failed; do not report that as a write timeout.
+                throw ClosedError();
+            }
+            catch (OperationCanceledException)
+            {
+                var timeoutError = new BrokerException(Code.Protocol, "write timed out");
+                Fail(timeoutError);
+                throw timeoutError;
+            }
+            catch (ObjectDisposedException)
+            {
+                var closed = ClosedError();
+                Fail(closed);
+                throw closed;
+            }
+            catch (Exception e)
+            {
+                Fail(e);
+                throw;
             }
         }
-        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+        finally
         {
-            throw new BrokerException(Code.Protocol, "write timed out");
+            lock (_handleLock)
+            {
+                _writeUsers--;
+            }
+            DisposeSemaphoresIfIdle();
+        }
+    }
+
+    private void SendPong(uint corr)
+    {
+        _ = SendPongAsync(corr);
+    }
+
+    private async Task SendPongAsync(uint corr)
+    {
+        try
+        {
+            await WriteAsync(new Frame(corr, new Pong())).ConfigureAwait(false);
+        }
+        catch
+        {
+            // WriteAsync fails the connection; observe the error here so the read loop keeps
+            // reading and no background task exception goes unobserved.
         }
     }
 
@@ -195,7 +390,8 @@ public sealed class Connection : IAsyncDisposable
         switch (frame.Body)
         {
             case Ping:
-                await WriteAsync(new Frame(frame.Corr, new Pong())).ConfigureAwait(false);
+                // Answer PONG off the read loop: a blocked write must not stall incoming frames.
+                SendPong(frame.Corr);
                 break;
             case Deliver d:
                 _onDelivery(d.Delivery);
@@ -229,7 +425,7 @@ public sealed class Connection : IAsyncDisposable
         var silence = _session.Heartbeat > TimeSpan.Zero ? _session.Heartbeat * 3.0 : TimeSpan.Zero;
         try
         {
-            while (!_stop.IsCancellationRequested)
+            while (!_stopToken.IsCancellationRequested)
             {
                 var n = WireCodec.FrameLenAt(buf, start, count - start, _session.MaxFrame);
                 if (n is not null)
@@ -253,11 +449,7 @@ public sealed class Connection : IAsyncDisposable
                 {
                     Array.Resize(ref buf, buf.Length * 2);
                 }
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(_stop.Token);
-                if (silence > TimeSpan.Zero)
-                {
-                    timeout.CancelAfter(silence);
-                }
+                using var timeout = CreateTimeout(silence);
                 var got = await _stream.ReadAsync(buf.AsMemory(count), timeout.Token).ConfigureAwait(false);
                 if (got == 0)
                 {
@@ -266,9 +458,44 @@ public sealed class Connection : IAsyncDisposable
                 count += got;
             }
         }
-        catch (OperationCanceledException) when (!_stop.IsCancellationRequested)
+        catch (OperationCanceledException) when (!_stopToken.IsCancellationRequested)
         {
             Fail(new BrokerException(Code.Protocol, "no frame from the broker in three heartbeats"));
+        }
+        catch (Exception e)
+        {
+            Fail(e);
+        }
+    }
+
+    private async Task PingWatchdogAsync()
+    {
+        try
+        {
+            while (!_stopToken.IsCancellationRequested)
+            {
+                await Task.Delay(_pingInterval, _stopToken).ConfigureAwait(false);
+                var ping = PingAsync();
+                _ = ping.ContinueWith(
+                    static t => _ = t.Exception,
+                    CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+                    TaskScheduler.Default);
+                try
+                {
+                    await ping.WaitAsync(_pingTimeout, _stopToken).ConfigureAwait(false);
+                }
+                catch (TimeoutException)
+                {
+                    Fail(new BrokerException(
+                        Code.Protocol,
+                        $"no PONG from the broker in {_pingTimeout}"));
+                    return;
+                }
+            }
+        }
+        catch (OperationCanceledException)
+        {
         }
         catch (Exception e)
         {
@@ -279,6 +506,10 @@ public sealed class Connection : IAsyncDisposable
     private void Start()
     {
         _ = Task.Run(ReadLoopAsync);
+        if (_session.Heartbeat <= TimeSpan.Zero && _pingInterval > TimeSpan.Zero)
+        {
+            _ = Task.Run(PingWatchdogAsync);
+        }
     }
 
     /// <summary>
@@ -422,12 +653,13 @@ public sealed class Connection : IAsyncDisposable
     public static async Task<Connection> ConnectAsync(ConnectionOptions options, CancellationToken cancel = default)
     {
         var client = new TcpClient { NoDelay = true };
+        Stream? stream = null;
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancel);
             timeout.CancelAfter(options.ConnectTimeout);
             await client.ConnectAsync(options.Host, options.Port, timeout.Token).ConfigureAwait(false);
-            Stream stream = options.Tls
+            stream = options.Tls
                 ? await OpenTlsStreamAsync(client.GetStream(), options, timeout.Token).ConfigureAwait(false)
                 : client.GetStream();
             var hello = WireCodec.Encode(new Frame(1, new Hello(WireConstants.Version, 0, options.Name, options.Token)));
@@ -466,7 +698,14 @@ public sealed class Connection : IAsyncDisposable
                     {
                         Buffer.BlockCopy(buf, consumed, trailing, 0, trailing.Length);
                     }
-                    var c = new Connection(client, stream, session, options.WriteTimeout, trailing);
+                    var c = new Connection(
+                        client,
+                        stream,
+                        session,
+                        options.WriteTimeout,
+                        options.ClientHeartbeatInterval,
+                        options.ClientHeartbeatTimeout,
+                        trailing);
                     c.Start();
                     return c;
                 case Error error:
@@ -480,6 +719,7 @@ public sealed class Connection : IAsyncDisposable
         }
         catch
         {
+            try { stream?.Dispose(); } catch { }
             client.Dispose();
             throw;
         }

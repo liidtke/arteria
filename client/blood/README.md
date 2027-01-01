@@ -30,23 +30,46 @@ roots) and `tls_server_name` on `Config`, and provide `tls.Unaudited` at the pro
 - `Conn` is the single connection: `HELLO`/`WELCOME`, request/reply correlation, heartbeats,
   and `next_delivery` with a timeout. Waits send a client `PING` after `heartbeat_ms` idle and
   fail if the broker stays silent for three heartbeats (or `read_timeout_ms` when
-  `heartbeat_ms = 0`); writes use `write_timeout_ms` on both plain TCP and TLS. `Client` wraps
-  it with reconnects and jittered exponential backoff.
+  `heartbeat_ms = 0`); writes use `write_timeout_ms` on both plain TCP and TLS. Unsolicited
+  `DELIVER` frames pumped while another request waits are buffered in order up to
+  `Config.max_pending_deliveries` (default 4096). Exceeding the cap marks the connection broken
+  and fails with `Error.Protocol` instead of dropping or ACKing anything; the unacknowledged
+  deliveries are redelivered by the broker after reconnect. `Client` wraps the connection with
+  reconnects and jittered exponential backoff.
 - `Client` is linear. Declarations and consumers are remembered and replayed on every new
-  connection. The client starts at a random node in `Config.nodes` and rotates to the next on a
+  connection: all declaration frames are pipelined with distinct correlation ids before their
+  replies are awaited, then all consumer subscriptions are pipelined after the declarations
+  succeed. Repeating an identical declaration is a no-op, so it neither grows the replay list nor
+  sends a duplicate frame. The client starts at a random node in `Config.nodes` and rotates to the next on a
   dropped connection or `CLOSE(ShuttingDown)`/`CLOSE(Busy)`, with exponential backoff
-  (`reconnect_min_ms` doubling to `reconnect_max_ms`). `declare_topic_with` sets `max_bytes`,
+  (`reconnect_min_ms` doubling to `reconnect_max_ms`). `Busy` and `Full` broker errors are
+  retryable and reconnect/rotate with that same backoff (a single node backs off instead of
+  spinning). `declare_topic_with` sets `max_bytes`,
   `max_age_ms` and `min_age_ms` (the retention floor that keeps sealed segments for replay even
-  after every subscription ACKs them).
+  after every subscription ACKs them). `declare_topics` takes a slice of `TopicSpec` and pipelines
+  every unseen declaration in one write (remembered for replay; a broker refusal rolls the batch
+  back while a transport failure keeps it queued). `Client.poll_keepalive` is a non-blocking pump for idle
+  loops: it drains ready frames (answering broker `PING`s, buffering deliveries and recording
+  `corr = 0` errors), drops a dead connection with the normal backoff, and tries one reconnect
+  once the backoff deadline has elapsed; it never fails.
 - `publish` sends one message and returns after `CONFIRM`; a refusal fails with
-  `Error.Broker`. `publish_batch` splits an explicit batch into `PUBLISH` frames of at most
-  `Config.max_batch` messages and the broker's `max_frame` encoded bytes (refusing a single
-  oversized message before sending anything), keeps up to the broker's `max_inflight` messages
-  unconfirmed and collects the per-message `Outcome`s in order. `publish` and declares fail at
-  once during the reconnect backoff, so an outbox can keep the message; `next_delivery` waits
-  through reconnects and returns `None` when its timeout passes.
+  `Error.Broker`. `publish_batch` / `publish_batch_ref` split an explicit batch into `PUBLISH`
+  frames of at most `Config.max_batch` messages and the broker's `max_frame` encoded bytes
+  (refusing a single oversized message before sending anything), keep up to the broker's
+  `max_inflight` messages unconfirmed and collect the per-message `Outcome`s in order. The
+  `_ref` variant borrows `[Message]` and encodes straight from the caller's slice without copying
+  bodies, so a failed attempt can reuse the same messages for a retry. `publish` and declares
+  fail at once during the reconnect backoff, so an outbox can keep the message; `next_delivery`
+  waits through reconnects and returns `None` when its timeout passes.
 - After `next_delivery`, settle the delivery with `ack`, `nack` (retry or dead-letter) or
-  `extend`, and change a consumer's window with `credit`.
+  `extend`, and change a consumer's window with `credit`. Delivery tags are scoped to the
+  connection generation that delivered them: `ack`/`ack_many`/`nack`/`extend` only accept tags
+  still outstanding on the current connection and fail with a retryable `Closed` error for
+  stale or unknown tags instead of dialing a new connection and reusing an old numeric tag.
+  For a generation-bound handle use `next_delivery_bound` with `ack_bound`/`nack_bound`/
+  `extend_bound` (or the `*_at(generation, tag, ...)` variants); a delivery from an old
+  connection is refused even when a new connection has a tag with the same number. Outstanding
+  tags are forgotten whenever the connection drops or reconnects.
 - `Client.send` publishes a message with a fresh v7 id and default headers; `Client.take_error`
   drains up to the 1024 newest `corr = 0` broker errors such as a refused `ACK`.
 - **Several subscriptions on one connection:** `subscribe` can be called for several subscription

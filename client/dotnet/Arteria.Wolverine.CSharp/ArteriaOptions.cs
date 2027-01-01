@@ -9,6 +9,12 @@ public sealed class ArteriaSubscriptionOptions
     public Mode? Mode { get; set; }
     public Retry? Retry { get; set; }
     public List<Type> MessageTypes { get; } = new();
+    /// <summary>
+    /// Message topics routed to this subscription. Useful when one message type (for example a
+    /// shared CDC change DTO) is mapped to several topics that should be sharded across
+    /// subscriptions by table tier or domain.
+    /// </summary>
+    public List<string> Topics { get; } = new();
 
     internal ResolvedSubscription Resolve(uint defaultCredit, Mode defaultMode, Retry defaultRetry) =>
         new(Credit ?? defaultCredit, Mode ?? defaultMode, Retry ?? defaultRetry);
@@ -27,11 +33,18 @@ public class ArteriaOptions
     public ushort Partitions { get; set; }
     public bool RetryInBroker { get; set; } = true;
     public TimeSpan ConnectTimeout { get; set; } = TimeSpan.FromSeconds(10);
+    /// <summary>Maximum concurrent topic declarations while a listener starts.</summary>
+    public int DeclarationConcurrency { get; set; } = 16;
+    /// <summary>
+    /// Maximum time shutdown waits for in-flight deliveries to settle before returning.
+    /// <see cref="Timeout.InfiniteTimeSpan"/> waits indefinitely.
+    /// </summary>
+    public TimeSpan ShutdownTimeout { get; set; } = TimeSpan.FromSeconds(30);
     public Func<Delivery, Task<Delivery>>? TransformDelivery { get; set; }
 
     private readonly ConcurrentDictionary<string, ArteriaSubscriptionOptions> _subscriptions = new();
     private readonly Dictionary<string, Type> _topicTypes = new(StringComparer.Ordinal);
-    private readonly Dictionary<Type, string> _typeTopics = new();
+    private readonly Dictionary<Type, List<string>> _typeTopics = new();
     private readonly object _mapLock = new();
 
     internal Func<ArteriaClient>? ClientFactory { get; set; }
@@ -60,21 +73,54 @@ public class ArteriaOptions
             ? settings.Resolve(Credit, Mode, Retry)
             : new ResolvedSubscription(Credit, Mode, Retry);
 
-    /// <summary>Override the topic name for a message type.</summary>
+    /// <summary>
+    /// Add a topic mapping for a message type. Mappings are additive so several tables sharing
+    /// one DTO type keep all of their listener bindings; a single mapping behaves as before.
+    /// </summary>
     public void MapTypeToTopic(Type messageType, string topic)
     {
+        ArgumentNullException.ThrowIfNull(messageType);
+        ArgumentException.ThrowIfNullOrWhiteSpace(topic);
         lock (_mapLock)
         {
-            _typeTopics[messageType] = topic;
+            if (!_typeTopics.TryGetValue(messageType, out var topics))
+            {
+                topics = new List<string>();
+                _typeTopics[messageType] = topics;
+            }
+            if (!topics.Contains(topic, StringComparer.Ordinal))
+            {
+                topics.Add(topic);
+            }
         }
     }
 
     /// <summary>Declare the CLR type dispatched for deliveries arriving on <paramref name="topic"/>.</summary>
     public void MapTopicToType(string topic, Type messageType)
     {
+        ArgumentException.ThrowIfNullOrWhiteSpace(topic);
+        ArgumentNullException.ThrowIfNull(messageType);
         lock (_mapLock)
         {
             _topicTypes[topic] = messageType;
+        }
+    }
+
+    /// <summary>Route deliveries on <paramref name="topic"/> to a named subscription.</summary>
+    public void MapTopicToSubscription(string topic, string subscription)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(topic);
+        if (string.IsNullOrWhiteSpace(subscription))
+        {
+            throw new ArgumentException("a subscription name is required", nameof(subscription));
+        }
+        var settings = AddSubscription(subscription);
+        lock (_mapLock)
+        {
+            if (!settings.Topics.Contains(topic, StringComparer.Ordinal))
+            {
+                settings.Topics.Add(topic);
+            }
         }
     }
 
@@ -85,7 +131,23 @@ public class ArteriaOptions
     {
         lock (_mapLock)
         {
-            return _typeTopics.TryGetValue(messageType, out topic!);
+            if (_typeTopics.TryGetValue(messageType, out var topics) && topics.Count > 0)
+            {
+                topic = topics[0];
+                return true;
+            }
+            topic = null!;
+            return false;
+        }
+    }
+
+    internal IReadOnlyList<string> GetTypeTopics(Type messageType)
+    {
+        lock (_mapLock)
+        {
+            return _typeTopics.TryGetValue(messageType, out var topics)
+                ? topics.ToArray()
+                : Array.Empty<string>();
         }
     }
 

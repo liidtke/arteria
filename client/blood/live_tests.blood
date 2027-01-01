@@ -225,14 +225,14 @@ test "live: corr 0 broker errors are captured for take_error" {
             name: "live-blood",
             token: test_token(),
         }
-        let client = Client.new(cfg)
+        let conn = Conn.open(Address.parse(target)?, cfg)?
         let ran: Result<Option<arteria.wire.Error>, Error> = try {
-            client.ack(9_999_999)?
-            client.ping()?
-            client.ping()?
-            client.take_error()
+            conn.send(.Ack([9_999_999]))?
+            conn.ping()?
+            conn.ping()?
+            conn.take_error()
         }
-        Client.close(move client)
+        conn.close()
         match ran {
             .Ok(.Some(e)) => assert e.code == .UnknownTag,
             .Ok(.None) => fail Error.Protocol("no corr 0 error was recorded"),

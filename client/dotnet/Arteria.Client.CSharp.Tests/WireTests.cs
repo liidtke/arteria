@@ -118,6 +118,19 @@ public class WireTests
     }
 
     [Test]
+    public void DeclareSubscription_equality_compares_topics_by_value()
+    {
+        var retry = new Retry(1, Backoff.Fixed, 10, 20, 30);
+        var a = new DeclareSubscription("sub", new[] { "a", "b" }, Mode.Ordered, retry);
+        var b = new DeclareSubscription("sub", new List<string> { "a", "b" }, Mode.Ordered, retry);
+        Assert.That(a, Is.EqualTo(b));
+        Assert.That(a.GetHashCode(), Is.EqualTo(b.GetHashCode()));
+        Assert.That(a, Is.Not.EqualTo(new DeclareSubscription("sub", new[] { "b", "a" }, Mode.Ordered, retry)));
+        Assert.That(a, Is.Not.EqualTo(new DeclareSubscription("sub", new[] { "a" }, Mode.Ordered, retry)));
+        Assert.That(a, Is.Not.EqualTo(new DeclareSubscription("sub", new[] { "a", "b" }, Mode.Shared, retry)));
+    }
+
+    [Test]
     public void Ids_round_trip_through_guid_and_nodes_parse()
     {
         var g = Guid.Parse("01020304-0506-0708-090a-0b0c0d0e0f10");
